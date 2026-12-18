@@ -1,0 +1,11 @@
+[package]
+name = "iroh-spike"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+iroh = "1.7.0"
+n0-error = { version = "1.0.0", features = ["anyhow"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "time"] }

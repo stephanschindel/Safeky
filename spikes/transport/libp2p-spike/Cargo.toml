@@ -1,0 +1,11 @@
+[package]
+name = "libp2p-spike"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+futures = "0.3"
+libp2p = { version = "0.57.1", features = ["tokio", "quic", "ping"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

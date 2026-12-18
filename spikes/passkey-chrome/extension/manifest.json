@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Safeky Passkey Spike",
+  "version": "0.0.1",
+  "description": "M0 spike: verify chrome.webAuthenticationProxy request flow.",
+  "permissions": ["webAuthenticationProxy", "storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Safeky Passkey Spike",
+    "default_popup": "popup.html"
+  }
+}

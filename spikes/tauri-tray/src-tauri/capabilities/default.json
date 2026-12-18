@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Minimal capability for the Safeky Tauri spike window.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
