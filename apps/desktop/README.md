@@ -6,17 +6,20 @@ Native Desktop-Shell für Windows, macOS und Linux mit gemeinsamem Rust-Core, Pa
 
 ## Starten und bauen
 
-Voraussetzungen: Rust 1.91+, Node.js 20+ (nur für die Tauri-CLI), WebView2 (Windows) bzw. WebKitGTK (Linux) / WKWebView (macOS).
+Voraussetzungen: Rust 1.91+, Node.js 20+ (nur für die Tauri-CLI), WebView2 (Windows) bzw. WebKitGTK 4.1 (Linux) / WKWebView (macOS). Plattformspezifische Systempakete, Bundle-Ausgaben, Signierungshinweise und der CI-Workflow stehen in [`BUILDING.md`](BUILDING.md).
 
 ```powershell
 cd apps/desktop
 npm install
 npm run dev              # Entwicklungsmodus mit Hot-Reload der Tauri-CLI
 npm run build:debug      # Debug-Binary ohne Installer: src-tauri/target/debug/safeky-desktop.exe
-npx tauri build          # Release-Bundle (NSIS/MSI bzw. Plattform-Bundle); MSIX folgt in M6
+npm run build            # Host-Release-Bundle (Windows NSIS, macOS app/dmg, Linux deb/AppImage)
+npm run build:win        # Windows NSIS
+npm run build:mac        # macOS Universal (arm64 + x86_64) App + DMG
+npm run build:linux      # Linux deb + AppImage
 ```
 
-Backend-Tests (Vault-CRUD, Pairing, Sync, Widerruf, Epochenrotation, QR/Adresshinweise):
+Backend-Tests (Vault-CRUD, Pairing, Sync, Widerruf, Epochenrotation, Backup/Import/Export, QR/Adresshinweise):
 
 ```powershell
 cd apps/desktop/src-tauri
@@ -24,7 +27,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/desktop/src-tauri"]` in der Root-`Cargo.toml`), nutzt aber die Core-Crates per Pfad.
+Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/desktop/src-tauri"]` in der Root-`Cargo.toml`), nutzt aber die Core-Crates per Pfad. Plattformspezifische Tauri-Konfigurationen: `tauri.windows.conf.json`, `tauri.macos.conf.json`, `tauri.linux.conf.json`. GitHub-Actions-Workflow: [`.github/workflows/desktop-build.yml`](../../.github/workflows/desktop-build.yml) (Linux deb+AppImage, macOS Universal, Windows NSIS).
 
 ## Funktionen (Alpha-Stand)
 
@@ -56,7 +59,8 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 - Ordner werden lokal gespeichert; die Ordner-Metadaten selbst werden noch nicht über den Sync-Kern synchronisiert (Items tragen zwar ihre Ordner-ID, Peer-Geräte kennen den Ordnernamen ggf. nicht). Ordner-Hierarchien/Umbenennen/Löschen in der GUI fehlen.
 - Passkeys, Anhänge, Karten- und Identitätsdaten werden in der Detailansicht nur lesend angezeigt (inkl. Custom Fields und Tags); Anlegen/Bearbeiten, Passkey-Provider und Anhangs-Blobs fehlen in der GUI noch.
 - Backup-Merge arbeitet auf Item-Ebene (updated_at-Vergleich bei Option „neuere Version übernehmen“), nicht auf kausalem Feld-Merge; Backup/Restore enthält keine Sync-Geräteliste (Sync-Store wird bei inkompatiblen Schlüsseln neu aufgebaut).
-- Kein Windows-Passkey-Provider/MSIX und keine macOS-App-Extension (M6); nur Windows-Build und Start wurden in dieser Umgebung geprüft, macOS/Linux-Builds sind offen.
+- Kein Windows-Passkey-Provider/MSIX und keine macOS-App-Extension (M6). Windows-Build und Start sind lokal geprüft; macOS-/Linux-Buildkonfiguration, plattformspezifische Tauri-Configs und CI-Workflow sind vorhanden, plattformspezifische Smoke-Tests (Tray, Dateidialoge, Gatekeeper/Notarisierung, Paketinstallation) stehen noch aus.
+- Linux-Tray benötigt einen AppIndicator-Host; ohne Tray startet die App trotzdem und schließt normal beim Fenster-Schließen. Unix-Dateiberechtigungen werden auf `0700` (Datenverzeichnis) und `0600` (Vault, Sync-Store, Settings, Backups/Exporte) gesetzt.
 - Echte Cross-NAT-/CGNAT-/IPv6-/Android-Feldtests stehen aus; mDNS-Tests sind nicht als automatisierter LAN-Test beansprucht.
 
 ## Verifikation (Windows 11, Build 26200)

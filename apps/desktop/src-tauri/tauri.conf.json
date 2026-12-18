@@ -27,10 +27,18 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Safeky contributors",
+    "copyright": "Copyright (C) 2026 Safeky contributors",
+    "license": "GPL-3.0-or-later",
+    "category": "Utility",
+    "shortDescription": "Local-first P2P password manager",
+    "longDescription": "Safeky is a local-first, peer-to-peer password manager with post-quantum hybrid cryptography, encrypted vaults, TOTP, passkeys and direct device sync without a central server.",
     "icon": [
       "icons/32x32.png",
+      "icons/64x64.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.png",
       "icons/icon.icns",
       "icons/icon.ico"
     ]

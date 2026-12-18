@@ -81,10 +81,35 @@ pub struct AppPaths {
     pub settings_path: PathBuf,
 }
 
+#[cfg(unix)]
+fn restrict_dir_permissions(path: &PathBuf) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_path: &PathBuf) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &PathBuf) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions(_path: &PathBuf) -> Result<(), String> {
+    Ok(())
+}
+
 impl AppPaths {
     pub fn new(data_dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&data_dir)
             .map_err(|err| format!("App-Datenverzeichnis {}: {err}", data_dir.display()))?;
+        restrict_dir_permissions(&data_dir)?;
         Ok(Self {
             vault_path: data_dir.join("vault.safeky"),
             db_path: data_dir.join("sync.db"),
@@ -185,6 +210,7 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
         fs::remove_file(path).map_err(|err| format!("{}: {err}", path.display()))?;
     }
     fs::rename(&tmp, path).map_err(|err| format!("{}: {err}", path.display()))?;
+    restrict_file_permissions(path)?;
     Ok(())
 }
 
@@ -199,7 +225,9 @@ fn load_vault_file(path: &PathBuf) -> Result<VaultFile, String> {
 }
 
 fn open_db(path: &PathBuf) -> Result<Connection, String> {
-    Connection::open(path).map_err(|err| format!("{}: {err}", path.display()))
+    let conn = Connection::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let _ = restrict_file_permissions(path);
+    Ok(conn)
 }
 
 pub fn endpoint_config_from_settings(settings: &Settings) -> Result<EndpointConfig, String> {
@@ -299,6 +327,7 @@ pub struct AppState {
     pub inner: Mutex<StateData>,
     pub sync_busy: AtomicBool,
     pub quitting: AtomicBool,
+    pub tray_available: AtomicBool,
     pub last_sync: std::sync::Mutex<Option<SyncStatusInfo>>,
     pub last_activity: std::sync::Mutex<std::time::Instant>,
 }
@@ -315,6 +344,7 @@ impl AppState {
             }),
             sync_busy: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
             last_sync: std::sync::Mutex::new(None),
             last_activity: std::sync::Mutex::new(std::time::Instant::now()),
         })
@@ -2717,6 +2747,25 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_directories_and_sensitive_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unix-perms");
+        let paths = AppPaths::new(dir.clone()).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let file = dir.join("secret.bin");
+        atomic_write(&file, b"data").unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -479,7 +479,11 @@ async fn sync_now(state: State<'_, AppState>) -> Result<AppStatus, String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    #[cfg(target_os = "macos")]
+    let builder = tauri::Builder::default().menu(|app| Menu::default(app));
+    #[cfg(not(target_os = "macos"))]
+    let builder = tauri::Builder::default();
+    builder
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -489,53 +493,74 @@ fn main() {
             let state = AppState::new(paths)?;
             app.manage(state);
 
-            let icon = app
-                .default_window_icon()
-                .cloned()
-                .ok_or_else(|| std::io::Error::other("missing default window icon"))?;
-            let show_item = MenuItem::with_id(app, "show", "Fenster anzeigen", true, None::<&str>)?;
-            let sync_item =
-                MenuItem::with_id(app, "sync", "Jetzt synchronisieren", true, None::<&str>)?;
-            let lock_item = MenuItem::with_id(app, "lock", "Sperren", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &sync_item, &lock_item, &quit_item])?;
-            TrayIconBuilder::with_id("main-tray")
-                .icon(icon)
-                .tooltip("Safeky – gesperrt")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => show_main_window(app),
-                    "sync" => {
-                        let app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            run_sync_from_tray(app).await;
-                        });
-                    }
-                    "lock" => {
-                        let app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            run_lock_from_tray(app).await;
-                        });
-                    }
-                    "quit" => {
-                        let state = app.state::<AppState>();
-                        state.quitting.store(true, Ordering::SeqCst);
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            // Tray support is best-effort: minimal Linux desktops may not
+            // provide an AppIndicator host. The app still works without a tray
+            // and then exits normally when the window is closed.
+            let tray_result = (|| -> tauri::Result<()> {
+                let icon = match app.default_window_icon().cloned() {
+                    Some(icon) => icon,
+                    None => tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?,
+                };
+                let show_item =
+                    MenuItem::with_id(app, "show", "Fenster anzeigen", true, None::<&str>)?;
+                let sync_item =
+                    MenuItem::with_id(app, "sync", "Jetzt synchronisieren", true, None::<&str>)?;
+                let lock_item =
+                    MenuItem::with_id(app, "lock", "Sperren", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
+                let menu =
+                    Menu::with_items(app, &[&show_item, &sync_item, &lock_item, &quit_item])?;
+                TrayIconBuilder::with_id("main-tray")
+                    .icon(icon)
+                    .tooltip("Safeky – gesperrt")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "show" => show_main_window(app),
+                        "sync" => {
+                            let app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                run_sync_from_tray(app).await;
+                            });
+                        }
+                        "lock" => {
+                            let app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                run_lock_from_tray(app).await;
+                            });
+                        }
+                        "quit" => {
+                            let state = app.state::<AppState>();
+                            state.quitting.store(true, Ordering::SeqCst);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray.app_handle());
+                        }
+                    })
+                    .build(app)?;
+                Ok(())
+            })();
+            match tray_result {
+                Ok(()) => {
+                    app.state::<AppState>()
+                        .tray_available
+                        .store(true, Ordering::SeqCst);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warnung: Tray-Symbol konnte nicht erstellt werden ({err}); Fenster-Schließen beendet die App."
+                    );
+                }
+            }
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -549,8 +574,13 @@ fn main() {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
                 if !state.quitting.load(Ordering::SeqCst) {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    if state.tray_available.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        state.quitting.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
                 }
             }
         })
@@ -597,6 +627,19 @@ fn main() {
             export_plaintext,
             sync_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Safeky");
+        .build(tauri::generate_context!())
+        .expect("error while building Safeky")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } = event
+                && !has_visible_windows
+            {
+                show_main_window(app_handle);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }

@@ -6,7 +6,13 @@
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build:debug": "tauri build --debug --no-bundle"
+    "build": "tauri build",
+    "build:debug": "tauri build --debug --no-bundle",
+    "build:linux": "tauri build --bundles deb,appimage",
+    "build:mac": "tauri build --target universal-apple-darwin",
+    "build:mac:host": "tauri build",
+    "build:win": "tauri build --bundles nsis",
+    "check:contrast": "node scripts/check-contrast.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1"
