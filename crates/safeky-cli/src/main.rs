@@ -27,6 +27,8 @@ VERWENDUNG:
   safeky list <vault.safeky>
   safeky show <vault.safeky> <item-id>
   safeky delete <vault.safeky> <item-id>
+  safeky import <vault.safeky> <datei> --format bitwarden-json|csv
+  safeky export <vault.safeky> <ziel> --format bitwarden-json|csv
   safeky reset-passphrase <vault.safeky>
   safeky help
 
@@ -62,6 +64,8 @@ fn run() -> CliResult<()> {
         "list" => cmd_list(args.collect()),
         "show" => cmd_show(args.collect()),
         "delete" => cmd_delete(args.collect()),
+        "import" => cmd_import(args.collect()),
+        "export" => cmd_export(args.collect()),
         "reset-passphrase" => cmd_reset_passphrase(args.collect()),
         other => Err(format!("unbekannter Befehl {other:?}; siehe `safeky help`").into()),
     }
@@ -453,6 +457,93 @@ fn cmd_delete(args: Vec<String>) -> CliResult<()> {
     }
     save_unlocked(&path, &unlocked)?;
     println!("Eintrag gelöscht: {}", hex(id.as_bytes()));
+    Ok(())
+}
+
+fn cmd_import(args: Vec<String>) -> CliResult<()> {
+    let parsed = parse_args(args, &["format"])?;
+    if parsed.positionals.len() != 2 {
+        return Err(
+            "Verwendung: safeky import <vault.safeky> <datei> --format bitwarden-json|csv".into(),
+        );
+    }
+    let vault_path = PathBuf::from(&parsed.positionals[0]);
+    let import_path = PathBuf::from(&parsed.positionals[1]);
+    let format = required_flag(&parsed, "format")?;
+    let input = fs::read(&import_path).map_err(|e| format!("{}: {e}", import_path.display()))?;
+    let now = now_secs();
+    let result = match format {
+        "bitwarden-json" => safeky_import::import_bitwarden_json(&input, now)?,
+        "csv" => safeky_import::import_csv(&input, now)?,
+        other => {
+            return Err(format!(
+                "unbekanntes Importformat {other:?}; unterstützt: bitwarden-json, csv"
+            )
+            .into());
+        }
+    };
+
+    let mut unlocked = unlock_vault(&vault_path)?;
+    let folder_count = result.folders.len();
+    for folder in result.folders {
+        if let Err(err) = unlocked.add_folder(folder) {
+            eprintln!("Warnung: Ordner übersprungen: {err}");
+        }
+    }
+    let mut imported_items = 0usize;
+    for item in result.items {
+        match unlocked.add_item(item) {
+            Ok(()) => imported_items += 1,
+            Err(err) => eprintln!("Warnung: Eintrag übersprungen: {err}"),
+        }
+    }
+    save_unlocked(&vault_path, &unlocked)?;
+    println!(
+        "Import abgeschlossen: {imported_items} Einträge, {folder_count} Ordner, {} Warnungen",
+        result.warnings.len()
+    );
+    for warning in result.warnings {
+        eprintln!("Warnung: {warning}");
+    }
+    Ok(())
+}
+
+fn cmd_export(args: Vec<String>) -> CliResult<()> {
+    let parsed = parse_args(args, &["format"])?;
+    if parsed.positionals.len() != 2 {
+        return Err(
+            "Verwendung: safeky export <vault.safeky> <ziel> --format bitwarden-json|csv".into(),
+        );
+    }
+    let vault_path = PathBuf::from(&parsed.positionals[0]);
+    let target = PathBuf::from(&parsed.positionals[1]);
+    let format = required_flag(&parsed, "format")?;
+    let unlocked = unlock_vault(&vault_path)?;
+    let items: Vec<_> = unlocked.items().cloned().collect();
+    let folders: Vec<_> = unlocked.folders().cloned().collect();
+    let output = match format {
+        "bitwarden-json" => safeky_export::export_bitwarden_json(&items, &folders)?,
+        "csv" => safeky_export::export_csv(&items, &folders)?,
+        other => {
+            return Err(format!(
+                "unbekanntes Exportformat {other:?}; unterstützt: bitwarden-json, csv"
+            )
+            .into());
+        }
+    };
+    fs::write(&target, &output.bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+    eprintln!(
+        "WARNUNG: {} enthält Klartext-Geheimnisse. Nach dem Umzug sicher löschen und nicht in Backups oder Cloud-Speicher liegen lassen.",
+        target.display()
+    );
+    println!(
+        "Export geschrieben: {} ({} Bytes)",
+        target.display(),
+        output.bytes.len()
+    );
+    for warning in output.warnings {
+        eprintln!("Warnung: {warning}");
+    }
     Ok(())
 }
 

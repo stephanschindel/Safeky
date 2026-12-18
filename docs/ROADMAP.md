@@ -29,7 +29,8 @@ Stand: 18. Dezember 2026
 | [`crypto-spec.md`](crypto-spec.md) | Krypto-Suite, Schlüsselhierarchie, Envelopes, Key Lifecycle | Entwurf v0.1, Review ausstehend |
 | [`sync-protocol.md`](sync-protocol.md) | Paarung, Merge-Modell, Sync-Sitzung, Widerruf | Entwurf v0.1, Review ausstehend |
 | [`threat-model.md`](threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken | Entwurf v0.1, Review ausstehend |
-| [`vault-format.md`](vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Grenzwerte, Golden Vector | Entwurf v0.1 |
+| [`vault-format.md`](vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Container, Grenzwerte, Golden Vector | Entwurf v0.1 |
+| [`import-export.md`](import-export.md) | Import-/Exportformate, Mapping, Sicherheitsregeln, offene Formate | Entwurf v0.1 |
 | [`adr/`](adr/README.md) | ADRs 0001–0005 akzeptiert; weitere Entscheidungen offen | laufend |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md), [`../SECURITY.md`](../SECURITY.md) | Beiträge, DCO, Schwachstellenmeldung | Entwurf |
 
@@ -258,6 +259,10 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 ### M2 – Desktop-Alpha (lokal, Tauri)
 
+**Status:** begonnen – Import-/Export-Kern und CLI-Anbindung vorhanden, Desktop-UI noch offen.
+
+- **Umgesetzt (M2-Vorarbeit):** [`safeky-import`](../crates/safeky-import/src/lib.rs) (Bitwarden JSON unverschlüsselt, flexibles CSV für Chrome/Edge/LastPass/1Password/generisch) und [`safeky-export`](../crates/safeky-export/src/lib.rs) (Bitwarden JSON, CSV) mit Tests; CLI `import`/`export`; Spezifikation in [`import-export.md`](import-export.md).
+- **Offen:** KDBX- und 1PUX-Import, verschlüsselter Bitwarden-Import, `.safeky`-Merge-Import, Anhänge/Passkeys, ISO-8601-Zeitstempel-Parsing.
 - Tauri-App für Windows, macOS und Linux.
 - Onboarding, Master-Passwort, Recovery-Code, Entsperren, Auto-Lock.
 - Items, Passwort-Generator, TOTP, Ordner, Anhänge, Passwort-Historie.

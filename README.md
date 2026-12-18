@@ -41,8 +41,9 @@ Im Mittelpunkt stehen:
   - [`crates/safeky-crypto`](crates/safeky-crypto/src/lib.rs) – Entwurf von AEAD, Argon2id/HKDF, Hybrid-KEM (X25519 + ML-KEM-768) und Hybrid-Signatur (Ed25519 + ML-DSA-65) mit 26 Tests; Benchmark in [`spikes/crypto-benchmark.md`](spikes/crypto-benchmark.md). **Kein Produktionscode; Audit ausstehend.**
   - [`crates/safeky-model`](crates/safeky-model/src/lib.rs) – kanonisches CBOR-Profil (RFC 8949) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`docs/vault-format.md`](docs/vault-format.md).
   - [`crates/safeky-vault`](crates/safeky-vault/src/lib.rs) – lokaler verschlüsselter Single-File-Container: Passphrase-/Recovery-Wrap des RootKeys, VaultKey, ItemKeys, verschlüsselte Item-Records, Ordner-Metadaten; 7 Unit- + 6 Integrationstests. Formatbeschreibung in [`docs/vault-format.md`](docs/vault-format.md).
-  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `delete`, `reset-passphrase`.
-- **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX, Importeure), inkrementeller SQLite-Record-Store, Sync-Metadaten/Signaturen, Import/Export, UI und Plattform-Apps, unabhängiges Audit.
+  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `delete`, `import`, `export`, `reset-passphrase`.
+  - [`crates/safeky-import`](crates/safeky-import/src/lib.rs) und [`crates/safeky-export`](crates/safeky-export/src/lib.rs) – Bitwarden JSON (unverschlüsselt), flexibles CSV (Chrome/Edge, LastPass, 1Password CSV, generisch) sowie Export nach Bitwarden JSON/CSV; Details in [`docs/import-export.md`](docs/import-export.md).
+- **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX), KDBX-/1PUX-Import, inkrementeller SQLite-Record-Store, Sync-Metadaten/Signaturen, Desktop-/Mobile-UI und Plattform-Apps, unabhängiges Audit.
 
 ## Lokaler Vault ausprobieren (M1-Entwurf)
 
@@ -52,6 +53,8 @@ cargo run -p safeky-cli -- add-login demo.safeky --title "Example" --username al
 cargo run -p safeky-cli -- add-note demo.safeky --title "Notiz" --notes "Hallo"
 cargo run -p safeky-cli -- list demo.safeky
 cargo run -p safeky-cli -- show demo.safeky <item-id>
+cargo run -p safeky-cli -- import demo.safeky bitwarden-export.json --format bitwarden-json
+cargo run -p safeky-cli -- export demo.safeky export.json --format bitwarden-json
 cargo run -p safeky-cli -- reset-passphrase demo.safeky
 ```
 
@@ -89,7 +92,8 @@ Passphrasen und Login-Passwörter werden verdeckt abgefragt. `init` zeigt den Re
 | [`docs/crypto-spec.md`](docs/crypto-spec.md) | Krypto-Suite, Schlüsselhierarchie, Envelopes, Key Lifecycle (Entwurf) |
 | [`docs/sync-protocol.md`](docs/sync-protocol.md) | Paarung, Merge-Modell, Sync-Sitzung, Widerruf (Entwurf) |
 | [`docs/threat-model.md`](docs/threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken (Entwurf) |
-| [`docs/vault-format.md`](docs/vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Grenzwerte, Golden Vector |
+| [`docs/vault-format.md`](docs/vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Container, Grenzwerte, Golden Vector |
+| [`docs/import-export.md`](docs/import-export.md) | Import-/Exportformate, Mapping-Tabellen, Sicherheitsregeln, offene Formate |
 | [`docs/adr/`](docs/adr/README.md) | Architecture Decision Records |
 | [`docs/README.md`](docs/README.md) | Dokumentationsindex, Konventionen, Umsetzungsstand |
 | [`spikes/README.md`](spikes/README.md) | M0-Spikes: Transport, Tauri, Passkey- und Plattformstatus |

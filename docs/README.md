@@ -13,7 +13,8 @@ Diese Dokumentation beschreibt die geplante Architektur, die Sicherheitsannahmen
 | [`crypto-spec.md`](crypto-spec.md) | Krypto-Suite, Schlüsselhierarchie, Envelopes, Key Lifecycle | Entwurf v0.1, Review ausstehend |
 | [`sync-protocol.md`](sync-protocol.md) | Paarung, Merge-Modell, Sync-Sitzung, Widerruf | Entwurf v0.1, Review ausstehend |
 | [`threat-model.md`](threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken | Entwurf v0.1, Review ausstehend |
-| [`vault-format.md`](vault-format.md) | Kanonisches CBOR-Profil, Item-/Ordner-Payloads, Grenzwerte, Golden Vector | Entwurf v0.1 |
+| [`vault-format.md`](vault-format.md) | Kanonisches CBOR-Profil, Item-/Ordner-Payloads, Container, Grenzwerte, Golden Vector | Entwurf v0.1 |
+| [`import-export.md`](import-export.md) | Unterstützte Import-/Exportformate, Mapping, Sicherheitsregeln, offene Formate | Entwurf v0.1 |
 | [`adr/README.md`](adr/README.md) | Architecture Decision Records und Index | laufend |
 | [`../README.md`](../README.md) | Projektüberblick und Einstieg | Entwurf |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Beiträge, DCO, ADR-Prozess | Entwurf |
@@ -35,6 +36,7 @@ Diese Dokumentation beschreibt die geplante Architektur, die Sicherheitsannahmen
 - **M1-Crypto (Entwurf):** [`crates/safeky-crypto`](../crates/safeky-crypto/src/lib.rs) – AEAD, Argon2id/HKDF, Hybrid-KEM (X25519 + ML-KEM-768) und Hybrid-Signatur (Ed25519 + ML-DSA-65) gemäß [`crypto-spec.md`](crypto-spec.md); Benchmark unter [`spikes/crypto-benchmark.md`](../spikes/crypto-benchmark.md). Kein Produktionscode, Audit ausstehend.
 - **M1-Modell & CBOR:** [`crates/safeky-model`](../crates/safeky-model/src/lib.rs) – strikt kanonisches CBOR (RFC 8949 Kernprofil) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`vault-format.md`](vault-format.md).
 - **M1-Vault & CLI (Entwurf):** [`crates/safeky-vault`](../crates/safeky-vault/src/lib.rs) – lokaler Single-File-Container mit RootKey/VaultKey/ItemKeys, Recovery-Code, verschlüsselten Item-Records und Ordnern (13 Tests); [`crates/safeky-cli`](../crates/safeky-cli/src/main.rs) – interaktives Entwicklungs-CLI `safeky` für die wichtigsten lokalen Operationen. Kein Sync-Format, kein Produktionscode.
+- **M2 Import/Export (Beginn):** [`crates/safeky-import`](../crates/safeky-import/src/lib.rs) (Bitwarden JSON, flexibles CSV für Chrome/Edge, LastPass, 1Password CSV, generisch) und [`crates/safeky-export`](../crates/safeky-export/src/lib.rs) (Bitwarden JSON, CSV); CLI-Befehle `import` und `export`. Details und offene Formate in [`import-export.md`](import-export.md).
 
 ## Noch geplante Detaildokumente
 
@@ -42,7 +44,6 @@ Diese Dokumente sind M0-Arbeitsergebnisse und werden nach den Spikes und Reviews
 
 | Dokument | Inhalt | Meilenstein |
 |---|---|---|
-| `import-export.md` | Formatmatrix, Mapping-Tabellen, Fehlerfälle je Importeur | M2 |
 | `pairing.md` | Detailliertes Paarungsprotokoll inklusive QR-/Datei-Formaten | M3 |
 | `test-strategy.md` | Testpyramide, Fuzzing, Chaos-Tests, Plattformmatrix | M1 |
 | `release-process.md` | Signierung, reproduzierbare Builds, Store-Veröffentlichung | M7 |

@@ -1,0 +1,16 @@
+[package]
+name = "safeky-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+csv = "1.4.0"
+safeky-model = { path = "../safeky-model" }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+safeky-import = { path = "../safeky-import" }
