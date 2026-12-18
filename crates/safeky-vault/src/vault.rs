@@ -491,6 +491,50 @@ fn meta_from_value(value: Value) -> Result<(String, BTreeMap<FolderId, Folder>),
 }
 
 // ---------------------------------------------------------------------------
+// Sync key material
+// ---------------------------------------------------------------------------
+
+/// Key material exported from an unlocked vault to the sync layer. It is
+/// deliberately only obtainable from an unlocked vault; `Debug` is redacted
+/// and the type must never be serialized or logged.
+#[derive(Clone)]
+pub struct VaultSyncKeys {
+    vault_id: VaultId,
+    epoch: u64,
+    root_key: SymmetricKey,
+    vault_key: SymmetricKey,
+}
+
+impl VaultSyncKeys {
+    pub fn vault_id(&self) -> VaultId {
+        self.vault_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn root_key(&self) -> &SymmetricKey {
+        &self.root_key
+    }
+
+    pub fn vault_key(&self) -> &SymmetricKey {
+        &self.vault_key
+    }
+}
+
+impl std::fmt::Debug for VaultSyncKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultSyncKeys")
+            .field("vault_id", &self.vault_id)
+            .field("epoch", &self.epoch)
+            .field("root_key", &"[REDACTED]")
+            .field("vault_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // VaultFile
 // ---------------------------------------------------------------------------
 
@@ -562,6 +606,68 @@ impl VaultFile {
             name: name.to_owned(),
             folders: BTreeMap::new(),
             items: BTreeMap::new(),
+        };
+        Ok((unlocked.seal()?, recovery_code))
+    }
+
+    /// Build a vault container from key material received during device
+    /// pairing. The caller supplies a fresh local passphrase and gets a fresh
+    /// recovery code; the new device wraps the paired RootKey under both local
+    /// wraps and re-encrypts all imported items under the paired VaultKey.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_paired(
+        passphrase: &[u8],
+        name: &str,
+        vault_id: VaultId,
+        epoch: u64,
+        root_key: SymmetricKey,
+        vault_key: SymmetricKey,
+        items: Vec<Item>,
+        params: Argon2Params,
+    ) -> Result<(Self, RecoveryCode), VaultError> {
+        if passphrase.is_empty() {
+            return Err(VaultError::Format("passphrase must not be empty".into()));
+        }
+        params.validate().map_err(VaultError::Crypto)?;
+        if name.len() > MAX_VAULT_NAME_LEN {
+            return Err(VaultError::Format(format!(
+                "vault name exceeds {MAX_VAULT_NAME_LEN} bytes"
+            )));
+        }
+        let salt = random_array::<SALT_LEN>()?;
+        let recovery_salt = random_array::<SALT_LEN>()?;
+        let kdf = KdfHeader::new(params, salt);
+        let recovery_kdf = KdfHeader::new(params, recovery_salt);
+        let recovery_code = RecoveryCode::generate()?;
+        let wrapped_root_key = wrap_root_with_passphrase(passphrase, &kdf, vault_id, &root_key)?;
+        let recovery_wrapped_root_key =
+            wrap_root_with_recovery(recovery_code.secret(), &recovery_kdf, vault_id, &root_key)?;
+        let file = Self {
+            vault_id,
+            kdf,
+            wrapped_root_key,
+            recovery_kdf,
+            recovery_wrapped_root_key,
+            epoch,
+            wrapped_vault_key: Vec::new(),
+            meta: Vec::new(),
+            items: Vec::new(),
+        };
+        let mut item_map = BTreeMap::new();
+        for item in items {
+            item.validate()?;
+            let id = item.id;
+            if item_map.insert(id, item).is_some() {
+                return Err(VaultError::DuplicateItemId(id));
+            }
+        }
+        let unlocked = UnlockedVault {
+            file,
+            root_key,
+            vault_key,
+            name: name.to_owned(),
+            folders: BTreeMap::new(),
+            items: item_map,
         };
         Ok((unlocked.seal()?, recovery_code))
     }
@@ -784,8 +890,90 @@ impl UnlockedVault {
         self.file.vault_id
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.file.epoch
+    }
+
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Export the vault's key material for the P2P sync layer. Only callable
+    /// on an unlocked vault.
+    pub fn sync_keys(&self) -> VaultSyncKeys {
+        VaultSyncKeys {
+            vault_id: self.file.vault_id,
+            epoch: self.file.epoch,
+            root_key: self.root_key.clone(),
+            vault_key: self.vault_key.clone(),
+        }
+    }
+
+    /// Rotate RootKey and VaultKey into a new epoch after a device revocation.
+    /// Both the passphrase and recovery-code wraps are replaced with fresh
+    /// salts, so the next [`Self::seal`] re-encrypts every item with a fresh
+    /// ItemKey under the new VaultKey. The recovery code itself stays valid.
+    pub fn rotate_keys(
+        &mut self,
+        new_epoch: u64,
+        new_root_key: SymmetricKey,
+        new_vault_key: SymmetricKey,
+        passphrase: &[u8],
+        recovery: &RecoveryCode,
+        params: Argon2Params,
+    ) -> Result<(), VaultError> {
+        if passphrase.is_empty() {
+            return Err(VaultError::Format("passphrase must not be empty".into()));
+        }
+        params.validate().map_err(VaultError::Crypto)?;
+        if new_epoch <= self.file.epoch {
+            return Err(VaultError::Format(format!(
+                "new epoch {new_epoch} must be greater than current epoch {}",
+                self.file.epoch
+            )));
+        }
+        let salt = random_array::<SALT_LEN>()?;
+        let recovery_salt = random_array::<SALT_LEN>()?;
+        let kdf = KdfHeader::new(params, salt);
+        let recovery_kdf = KdfHeader::new(params, recovery_salt);
+        let wrapped_root_key =
+            wrap_root_with_passphrase(passphrase, &kdf, self.file.vault_id, &new_root_key)?;
+        let recovery_wrapped_root_key = wrap_root_with_recovery(
+            recovery.secret(),
+            &recovery_kdf,
+            self.file.vault_id,
+            &new_root_key,
+        )?;
+        self.file.kdf = kdf;
+        self.file.wrapped_root_key = wrapped_root_key;
+        self.file.recovery_kdf = recovery_kdf;
+        self.file.recovery_wrapped_root_key = recovery_wrapped_root_key;
+        self.file.epoch = new_epoch;
+        self.root_key = new_root_key;
+        self.vault_key = new_vault_key;
+        Ok(())
+    }
+
+    /// Replace all items with the merged result from the sync layer. Item keys
+    /// are regenerated on the next [`Self::seal`]. Folders stay unchanged.
+    pub fn replace_items(
+        &mut self,
+        items: impl IntoIterator<Item = Item>,
+    ) -> Result<(), VaultError> {
+        let mut next = BTreeMap::new();
+        for item in items {
+            item.validate()?;
+            let id = item.id;
+            if next.insert(id, item).is_some() {
+                return Err(VaultError::DuplicateItemId(id));
+            }
+        }
+        self.items = next;
+        Ok(())
+    }
+
+    pub fn items_snapshot(&self) -> Vec<Item> {
+        self.items.values().cloned().collect()
     }
 
     pub fn folders(&self) -> impl Iterator<Item = &Folder> {

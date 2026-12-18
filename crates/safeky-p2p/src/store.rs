@@ -2,13 +2,14 @@
 //! SQLite persistence for [`SyncNode`](crate::SyncNode).
 //!
 //! The database holds only non-secret metadata in plaintext (format, vault id,
-//! epoch), public peer identities, and AEAD-encrypted blobs:
+//! epoch, the public signed device list), and AEAD-encrypted blobs:
 //! - device identity: encrypted with a key derived from the VaultKey,
 //! - item documents: each encrypted with a separate store key and AAD bound
-//!   to vault id, epoch and item id.
+//!   to vault id, epoch and item id,
+//! - a root-key verifier bound to the RootKey.
 //!
-//! The VaultKey itself is never written to the database; callers unlock the
-//! vault first and pass the key to [`SyncNode::load_sqlite`].
+//! RootKey and VaultKey are never written to the database; callers unlock the
+//! vault first and pass both keys to [`SyncNode::load_sqlite`].
 
 use std::collections::BTreeMap;
 
@@ -16,11 +17,10 @@ use safeky_crypto::aead::{self, SealedBytes, SymmetricKey};
 use safeky_crypto::kdf::derive_subkey;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{
-    DeviceIdentity, DevicePublicIdentity, P2pError, SyncNode, decode_item_doc, encode_item_doc,
-};
+use crate::{DeviceIdentity, DeviceList, P2pError, SyncNode, decode_item_doc, encode_item_doc};
 
-const STORE_FORMAT: &[u8] = b"safeky-sync-store-v1";
+const STORE_FORMAT: &[u8] = b"safeky-sync-store-v2";
+const ROOT_CHECK_PLAINTEXT: &[u8] = b"safeky-sync-root-check-v1";
 
 fn storage(err: impl std::fmt::Display) -> P2pError {
     P2pError::Storage(err.to_string())
@@ -31,10 +31,6 @@ fn ensure_schema(conn: &Connection) -> Result<(), P2pError> {
         "CREATE TABLE IF NOT EXISTS meta (
              key TEXT PRIMARY KEY,
              value BLOB NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS peers (
-             device_id BLOB PRIMARY KEY,
-             identity BLOB NOT NULL
          );
          CREATE TABLE IF NOT EXISTS items (
              item_id BLOB PRIMARY KEY,
@@ -49,6 +45,13 @@ fn identity_aad(vault_id: &[u8; 16], epoch: u64) -> Vec<u8> {
     aad.extend_from_slice(b"safeky-sync-store-identity-v1");
     aad.extend_from_slice(vault_id);
     aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+fn root_check_aad(vault_id: &[u8; 16]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(28 + 16);
+    aad.extend_from_slice(b"safeky-sync-store-root-check-v1");
+    aad.extend_from_slice(vault_id);
     aad
 }
 
@@ -92,20 +95,30 @@ impl SyncNode {
         ensure_schema(conn)?;
         let tx = conn.transaction().map_err(storage)?;
 
-        let identity_key = derive_subkey(&self.vault_key, &self.vault_id, "wrap-device-identity")?;
+        let identity_key =
+            derive_subkey(self.vault_key(), &self.vault_id(), "wrap-device-identity")?;
         let sealed_identity = aead::seal(
             &identity_key,
             &self.identity.to_bytes(),
-            &identity_aad(&self.vault_id, self.epoch),
+            &identity_aad(&self.vault_id(), self.epoch()),
         )?;
-        let item_key = derive_subkey(&self.vault_key, &self.vault_id, "sync-store-item")?;
+        let root_check_key =
+            derive_subkey(self.root_key(), &self.vault_id(), "sync-store-root-check")?;
+        let root_check = aead::seal(
+            &root_check_key,
+            ROOT_CHECK_PLAINTEXT,
+            &root_check_aad(&self.vault_id()),
+        )?;
+        let item_key = derive_subkey(self.vault_key(), &self.vault_id(), "sync-store-item")?;
 
         tx.execute("DELETE FROM meta", []).map_err(storage)?;
         for (key, value) in [
             ("format", STORE_FORMAT.to_vec()),
-            ("vault_id", self.vault_id.to_vec()),
-            ("epoch", self.epoch.to_be_bytes().to_vec()),
+            ("vault_id", self.vault_id().to_vec()),
+            ("epoch", self.epoch().to_be_bytes().to_vec()),
             ("wrapped_identity", sealed_identity.to_bytes()),
+            ("root_key_check", root_check.to_bytes()),
+            ("device_list", self.device_list().to_bytes()?),
         ] {
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -114,22 +127,16 @@ impl SyncNode {
             .map_err(storage)?;
         }
 
-        tx.execute("DELETE FROM peers", []).map_err(storage)?;
-        for peer in self.peers.values() {
-            tx.execute(
-                "INSERT INTO peers (device_id, identity) VALUES (?1, ?2)",
-                params![peer.device_id().to_vec(), peer.to_bytes()],
-            )
-            .map_err(storage)?;
-        }
-
         tx.execute("DELETE FROM items", []).map_err(storage)?;
-        for (item_id, doc) in &self.items {
+        for item_id in self.item_ids() {
+            let doc = self
+                .item(item_id)
+                .ok_or_else(|| P2pError::Format("item disappeared during save".into()))?;
             let plaintext = encode_item_doc(doc)?;
             let sealed = aead::seal(
                 &item_key,
                 &plaintext,
-                &item_aad(&self.vault_id, self.epoch, item_id),
+                &item_aad(&self.vault_id(), self.epoch(), item_id),
             )?;
             tx.execute(
                 "INSERT INTO items (item_id, sealed) VALUES (?1, ?2)",
@@ -142,10 +149,14 @@ impl SyncNode {
         Ok(())
     }
 
-    /// Load a node from SQLite using the unlocked VaultKey. Fails if the store
-    /// is uninitialised, the key is wrong, or any encrypted blob was tampered
-    /// with.
-    pub fn load_sqlite(conn: &mut Connection, vault_key: &SymmetricKey) -> Result<Self, P2pError> {
+    /// Load a node from SQLite using the unlocked RootKey and VaultKey. Fails
+    /// if the store is uninitialised, either key is wrong, or any encrypted
+    /// blob or the device list was tampered with.
+    pub fn load_sqlite(
+        conn: &mut Connection,
+        root_key: &SymmetricKey,
+        vault_key: &SymmetricKey,
+    ) -> Result<Self, P2pError> {
         ensure_schema(conn)?;
         let format = get_meta(conn, "format")?
             .ok_or_else(|| P2pError::Format("sync store is not initialised".into()))?;
@@ -160,9 +171,28 @@ impl SyncNode {
             &get_meta(conn, "epoch")?
                 .ok_or_else(|| P2pError::Format("sync store has no epoch".into()))?,
         )?;
+
+        // Verify the RootKey against the stored root-key check.
+        let root_check = get_meta(conn, "root_key_check")?
+            .ok_or_else(|| P2pError::Format("sync store has no root key check".into()))?;
+        let root_check_key = derive_subkey(root_key, &vault_id, "sync-store-root-check")?;
+        let sealed_check = SealedBytes::from_bytes(&root_check)?;
+        let plain = aead::open(&root_check_key, &sealed_check, &root_check_aad(&vault_id))?;
+        if plain.as_slice() != ROOT_CHECK_PLAINTEXT {
+            return Err(P2pError::Format("sync store root key mismatch".into()));
+        }
+
+        let device_list_bytes = get_meta(conn, "device_list")?
+            .ok_or_else(|| P2pError::Format("sync store has no device list".into()))?;
+        let device_list = DeviceList::from_bytes(&device_list_bytes)?;
+        if device_list.vault_id() != vault_id {
+            return Err(P2pError::Format(
+                "stored device list vault id mismatch".into(),
+            ));
+        }
+
         let wrapped_identity = get_meta(conn, "wrapped_identity")?
             .ok_or_else(|| P2pError::Format("sync store has no device identity".into()))?;
-
         let identity_key = derive_subkey(vault_key, &vault_id, "wrap-device-identity")?;
         let sealed_identity = SealedBytes::from_bytes(&wrapped_identity)?;
         let identity_plain = aead::open(
@@ -171,21 +201,6 @@ impl SyncNode {
             &identity_aad(&vault_id, epoch),
         )?;
         let identity = DeviceIdentity::from_bytes(&identity_plain)?;
-
-        let mut peers = BTreeMap::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT identity FROM peers")
-                .map_err(storage)?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .map_err(storage)?;
-            for row in rows {
-                let bytes = row.map_err(storage)?;
-                let peer = DevicePublicIdentity::from_bytes(&bytes)?;
-                peers.insert(peer.device_id(), peer);
-            }
-        }
 
         let item_key = derive_subkey(vault_key, &vault_id, "sync-store-item")?;
         let mut items = BTreeMap::new();
@@ -214,11 +229,13 @@ impl SyncNode {
 
         Ok(Self {
             identity,
+            root_key: root_key.clone(),
             vault_key: vault_key.clone(),
             vault_id,
             epoch,
             items,
-            peers,
+            device_list,
+            peer_contexts: BTreeMap::new(),
         })
     }
 }
@@ -230,28 +247,34 @@ mod tests {
     use safeky_crypto::aead::SymmetricKey;
     use safeky_model::cbor::Value;
 
-    fn node(identity: DeviceIdentity, vault_key: SymmetricKey, vault_id: [u8; 16]) -> SyncNode {
-        SyncNode::new(identity, vault_key, vault_id, 0)
+    fn pair_identities(
+        alice: &DeviceIdentity,
+        bob: &DeviceIdentity,
+        vault_id: [u8; 16],
+    ) -> DeviceList {
+        let list = DeviceList::bootstrap(alice, "alice", vault_id).unwrap();
+        list.add_device(alice, bob.public_identity(), "bob")
+            .unwrap()
     }
 
     #[test]
     fn sqlite_roundtrip_encrypts_and_persists_two_nodes() {
+        let root_key = SymmetricKey::generate().unwrap();
         let vault_key = SymmetricKey::generate().unwrap();
         let vault_id = [7u8; 16];
-        let mut alice = node(
-            DeviceIdentity::generate().unwrap(),
+        let alice_id = DeviceIdentity::generate().unwrap();
+        let bob_id = DeviceIdentity::generate().unwrap();
+        let list = pair_identities(&alice_id, &bob_id, vault_id);
+        let mut alice = SyncNode::from_device_list(
+            alice_id,
+            root_key.clone(),
             vault_key.clone(),
-            vault_id,
-        );
-        let mut bob = node(
-            DeviceIdentity::generate().unwrap(),
-            vault_key.clone(),
-            vault_id,
-        );
-        let alice_public = alice.public_identity();
-        let bob_public = bob.public_identity();
-        alice.register_peer(&bob_public).unwrap();
-        bob.register_peer(&alice_public).unwrap();
+            0,
+            list.clone(),
+        )
+        .unwrap();
+        let bob = SyncNode::from_device_list(bob_id, root_key.clone(), vault_key.clone(), 0, list)
+            .unwrap();
         alice
             .create_item([1u8; 16], "title", Value::text("SQLite secret"))
             .unwrap();
@@ -270,29 +293,35 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert!(!stored[0].windows(12).any(|w| w == b"SQLite secret"));
 
-        let mut alice_loaded = SyncNode::load_sqlite(&mut conn_alice, &vault_key).unwrap();
+        let mut alice_loaded =
+            SyncNode::load_sqlite(&mut conn_alice, &root_key, &vault_key).unwrap();
         assert_eq!(alice_loaded.device_id(), alice.device_id());
         assert_eq!(alice_loaded.vault_id(), alice.vault_id());
+        assert_eq!(alice_loaded.epoch(), 0);
+        assert_eq!(alice_loaded.device_list().revision(), 2);
+        assert_eq!(alice_loaded.device_list().active_entries().count(), 2);
         assert_eq!(alice_loaded.item_count(), 1);
         assert_eq!(
             alice_loaded.item(&[1u8; 16]).unwrap().field_values("title"),
             vec![&Value::text("SQLite secret")]
         );
 
-        // Wrong VaultKey fails closed.
-        let wrong_key = SymmetricKey::generate().unwrap();
-        assert!(SyncNode::load_sqlite(&mut conn_alice, &wrong_key).is_err());
+        // Wrong keys fail closed.
+        let wrong_root = SymmetricKey::generate().unwrap();
+        let wrong_vault = SymmetricKey::generate().unwrap();
+        assert!(SyncNode::load_sqlite(&mut conn_alice, &wrong_root, &vault_key).is_err());
+        assert!(SyncNode::load_sqlite(&mut conn_alice, &root_key, &wrong_vault).is_err());
 
         // Bob is persisted separately, loaded, synced, and both are persisted again.
         let mut conn_bob = Connection::open_in_memory().unwrap();
         bob.save_sqlite(&mut conn_bob).unwrap();
-        let mut bob_loaded = SyncNode::load_sqlite(&mut conn_bob, &vault_key).unwrap();
+        let mut bob_loaded = SyncNode::load_sqlite(&mut conn_bob, &root_key, &vault_key).unwrap();
         alice_loaded.sync_with(&mut bob_loaded).unwrap();
         alice_loaded.save_sqlite(&mut conn_alice).unwrap();
         bob_loaded.save_sqlite(&mut conn_bob).unwrap();
 
-        let alice_reloaded = SyncNode::load_sqlite(&mut conn_alice, &vault_key).unwrap();
-        let bob_reloaded = SyncNode::load_sqlite(&mut conn_bob, &vault_key).unwrap();
+        let alice_reloaded = SyncNode::load_sqlite(&mut conn_alice, &root_key, &vault_key).unwrap();
+        let bob_reloaded = SyncNode::load_sqlite(&mut conn_bob, &root_key, &vault_key).unwrap();
         assert_eq!(alice_reloaded.item_count(), 1);
         assert_eq!(bob_reloaded.item_count(), 1);
         assert_eq!(
@@ -307,6 +336,42 @@ mod tests {
                 params![[1u8; 16].to_vec()],
             )
             .unwrap();
-        assert!(SyncNode::load_sqlite(&mut conn_alice, &vault_key).is_err());
+        assert!(SyncNode::load_sqlite(&mut conn_alice, &root_key, &vault_key).is_err());
+    }
+
+    #[test]
+    fn sqlite_persists_epoch_rotation_and_device_list() {
+        let root_key = SymmetricKey::generate().unwrap();
+        let vault_key = SymmetricKey::generate().unwrap();
+        let vault_id = [9u8; 16];
+        let alice_id = DeviceIdentity::generate().unwrap();
+        let bob_id = DeviceIdentity::generate().unwrap();
+        let carol_id = DeviceIdentity::generate().unwrap();
+        let mut list = DeviceList::bootstrap(&alice_id, "alice", vault_id).unwrap();
+        list = list
+            .add_device(&alice_id, bob_id.public_identity(), "bob")
+            .unwrap();
+        list = list
+            .add_device(&alice_id, carol_id.public_identity(), "carol")
+            .unwrap();
+        let mut alice =
+            SyncNode::from_device_list(alice_id, root_key.clone(), vault_key.clone(), 0, list)
+                .unwrap();
+        let new_root = SymmetricKey::generate().unwrap();
+        let new_vault = SymmetricKey::generate().unwrap();
+        let next_list = alice
+            .revoke_device(carol_id.device_id(), new_root.clone(), new_vault.clone())
+            .unwrap();
+        assert_eq!(alice.epoch(), 1);
+        assert_eq!(next_list.revision(), 4);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        alice.save_sqlite(&mut conn).unwrap();
+        // Old keys no longer open the store; new keys do and keep the epoch/list.
+        assert!(SyncNode::load_sqlite(&mut conn, &root_key, &vault_key).is_err());
+        let loaded = SyncNode::load_sqlite(&mut conn, &new_root, &new_vault).unwrap();
+        assert_eq!(loaded.epoch(), 1);
+        assert_eq!(loaded.device_list().revision(), 4);
+        assert!(!loaded.device_list().is_active(&carol_id.device_id()));
     }
 }

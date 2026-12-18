@@ -17,5 +17,9 @@ safeky-export = { path = "../safeky-export" }
 safeky-import = { path = "../safeky-import" }
 safeky-model = { path = "../safeky-model" }
 safeky-otp = { path = "../safeky-otp" }
+safeky-p2p = { path = "../safeky-p2p" }
+safeky-p2p-iroh = { path = "../safeky-p2p-iroh" }
 safeky-vault = { path = "../safeky-vault" }
 rpassword = "7.5.5"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }

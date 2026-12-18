@@ -13,7 +13,7 @@ Im Mittelpunkt stehen:
 - **Mehr als Passwörter:** Passkeys, TOTP-Tokens, sichere Notizen, Karten, Identitäten und Anhänge.
 - **Datenhoheit:** Import aus verbreiteten Passwort-Managern und verschlüsselter Export.
 
-> **Status: Frühe Umsetzungsphase (M0/M1, Dezember 2026).** Dieses Repository enthält die vorbereitete Dokumentation, Architekturentscheidungen, Roadmap, M0-Spikes und erste Rust-Core-Crates. Eine nutzbare App oder Benutzeroberfläche gibt es noch nicht.
+> **Status: Frühe Umsetzungsphase (M0–M3-Kern, Dezember 2026).** Dieses Repository enthält Dokumentation, Architekturentscheidungen, Roadmap, M0-Spikes, Rust-Core-Crates für Vault, Krypto, Import/Export und P2P-Sync sowie eine Entwicklungs-CLI mit Sync-Referenzfluss. Eine nutzbare Desktop-/Mobile-App oder Benutzeroberfläche gibt es noch nicht; Krypto und Protokoll sind nicht extern auditiert.
 
 ## Ziele für v1.0
 
@@ -40,13 +40,13 @@ Im Mittelpunkt stehen:
   - [`crates/safeky-sync`](crates/safeky-sync/src/lib.rs) – kausale Multi-Value-Register mit 11 Tests.
   - [`crates/safeky-crypto`](crates/safeky-crypto/src/lib.rs) – Entwurf von AEAD, Argon2id/HKDF, Hybrid-KEM (X25519 + ML-KEM-768) und Hybrid-Signatur (Ed25519 + ML-DSA-65) mit 26 Tests; Benchmark in [`spikes/crypto-benchmark.md`](spikes/crypto-benchmark.md). **Kein Produktionscode; Audit ausstehend.**
   - [`crates/safeky-model`](crates/safeky-model/src/lib.rs) – kanonisches CBOR-Profil (RFC 8949) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`docs/vault-format.md`](docs/vault-format.md).
-  - [`crates/safeky-vault`](crates/safeky-vault/src/lib.rs) – lokaler verschlüsselter Single-File-Container: Passphrase-/Recovery-Wrap des RootKeys, VaultKey, ItemKeys, verschlüsselte Item-Records, Ordner-Metadaten; 7 Unit- + 6 Integrationstests. Formatbeschreibung in [`docs/vault-format.md`](docs/vault-format.md).
+  - [`crates/safeky-vault`](crates/safeky-vault/src/lib.rs) – lokaler verschlüsselter Single-File-Container: Passphrase-/Recovery-Wrap des RootKeys, VaultKey, ItemKeys, verschlüsselte Item-Records, Ordner-Metadaten sowie `sync_keys`/`rotate_keys`/`from_paired`/`replace_items` für den Sync; 7 Unit- + 7 Integrationstests. Formatbeschreibung in [`docs/vault-format.md`](docs/vault-format.md).
   - [`crates/safeky-otp`](crates/safeky-otp/src/lib.rs) – RFC-6238/4226-TOTP/HOTP-Berechnung (SHA1/SHA256/SHA512) mit offiziellen Testvektoren.
-  - [`crates/safeky-p2p`](crates/safeky-p2p/src/lib.rs) – Sync-Kern (Entwurf): Geräteidentität, signierte Pairing-Angebote mit SAS, hybrider KEM-Schlüsseltransfer, signierte/verschlüsselte Sync-Bundles, Zwei-Node-Sync inkl. Konfliktlösen und verschlüsselte SQLite-Persistenz (`save_sqlite`/`load_sqlite`).
-  - [`crates/safeky-p2p-iroh`](crates/safeky-p2p-iroh/src/lib.rs) – `iroh`-Transportadapter (Entwurf): lokaler Direktmodus, ALPN `safeky-sync/1`, Bundle-Austausch zwischen zwei gebundenen Nodes (Test grün). **Discovery, Relay-Konfiguration und Pairing über den Transport offen.**
-  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `totp`, `delete`, `import`, `export`, `reset-passphrase`.
+  - [`crates/safeky-p2p`](crates/safeky-p2p/src/lib.rs) – Sync-Kern (Entwurf): Geräteidentität, signierte Pairing-Angebote mit Ablaufzeit/Relay-Hinweisen, 8-stelliger SAS, hybrid verschlüsseltes/signiertes Pairing-Bundle (RootKey/VaultKey/Epoche/Geräteliste), signierte monotone Geräteliste, Key-Grants mit KEM-/Listenbindung, Widerruf mit Epochenrotation und Rollback, Item-Abbildung auf `safeky-model::Item` mit Feld-/Lifecycle-Konflikten, Tombstone-Bereinigung, signierte/verschlüsselte Sync-Bundles, 3-Geräte-Offline-Sync und verschlüsselte SQLite-Persistenz (`save_sqlite`/`load_sqlite`, Root-Key-Verifier; RootKey/VaultKey werden nie gespeichert). 15 Tests. Details: [ADR-0006](docs/adr/0006-pairing-device-list-revocation.md), [`docs/sync-protocol.md`](docs/sync-protocol.md).
+  - [`crates/safeky-p2p-iroh`](crates/safeky-p2p-iroh/src/lib.rs) – `iroh`-Transportadapter (Entwurf): `presets::Minimal` ohne `N0`-Preset, deaktiviertes Relay im LAN/Direktmodus oder explizit konfigurierte Custom-Relays, mDNS-Lookup (`safeky-sync`, `iroh-mdns-address-lookup`), Sync über ALPN `safeky-sync/1` inkl. Gerätelisten-Update und Stale-Epoch-Key-Grant/Snapshot, Pairing über ALPN `safeky-pair/1` (Invite-Text/QR, SAS-Bestätigung beidseitig, einmaliges Bundle), Relay-only-Test mit lokalem `iroh-relay`, Discovery-Test per MemoryLookup. 6 Tests. Details: [ADR-0007](docs/adr/0007-relay-discovery-strategy.md).
+  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `totp`, `delete`, `import`, `export`, `reset-passphrase` sowie Sync-Referenzbefehle `sync-init`, `sync-invite`, `sync-join`, `sync-now`, `devices`, `revoke`.
   - [`crates/safeky-import`](crates/safeky-import/src/lib.rs) und [`crates/safeky-export`](crates/safeky-export/src/lib.rs) – Import aus Bitwarden JSON (unverschlüsselt), flexibler CSV (Chrome/Edge, LastPass, 1Password CSV, generisch), KeePass KDBX (Passwort/Keyfile) und 1Password 1PUX; Export nach Bitwarden JSON/CSV; Details in [`docs/import-export.md`](docs/import-export.md).
-- **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX), iroh-Discovery/Relay-Konfiguration und Pairing über den Transport, Anbindung des Vaults an den Sync-Store, Desktop-/Mobile-UI und Plattform-Apps, unabhängiges Audit.
+- **Offen:** GUI-/Tray-Integration für Pairing, Geräteliste, Konfliktlöse-UI und „Jetzt synchronisieren“ (setzt Desktop-App M2 voraus), echte Cross-NAT-/CGNAT-/IPv6-/Android-Feldtests, Commitment-Reveal vor SAS-Anzeige, Delta-/Chunking-Optimierung, weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX), Desktop-/Mobile-Apps und Plattform-Erweiterungen, Selfhosting-Doku für Relays, unabhängiges Audit.
 
 ## Lokaler Vault ausprobieren (M1-Entwurf)
 
@@ -65,6 +65,25 @@ cargo run -p safeky-cli -- reset-passphrase demo.safeky
 ```
 
 Passphrasen und Login-Passwörter werden verdeckt abgefragt. `init` zeigt den Recovery-Code einmalig an. Die CLI ist ein Entwicklungswerkzeug, keine fertige Endnutzer-Oberfläche; sie schreibt den Container bei jeder Änderung vollständig neu verschlüsselt.
+
+### Sync ausprobieren (M3-Entwurf, experimentell)
+
+```powershell
+# Gerät A: Vault anlegen und Sync-Store initialisieren
+cargo run -p safeky-cli -- init a.safeky --name "Mein Vault"
+cargo run -p safeky-cli -- add-note a.safeky --title "Notiz" --notes "Hallo"
+cargo run -p safeky-cli -- sync-init a.safeky a.sync.db --device-name "Laptop"
+# Gerät A: Einladung erzeugen, Datei zu Gerät B bringen (QR-/Textformat)
+cargo run -p safeky-cli -- sync-invite a.safeky a.sync.db invite.txt
+# Gerät B: neues Gerät paaren (fragt neue lokale Passphrase; SAS auf beiden Seiten vergleichen)
+cargo run -p safeky-cli -- sync-join b.safeky b.sync.db invite.txt --name "Mein Vault" --device-name "Handy"
+# Später: manueller Sync (Peer-Endpoint-ID; Relay optional per --relay https://relay.example)
+cargo run -p safeky-cli -- sync-now b.safeky b.sync.db --peer <endpoint-id> --addr 192.168.1.10:4444
+cargo run -p safeky-cli -- devices a.safeky a.sync.db
+cargo run -p safeky-cli -- revoke a.safeky a.sync.db <device-id>
+```
+
+Hinweise zum Entwurf: `sync-invite`/`sync-join` sind interaktiv und müssen parallel laufen; Relay-Hinweise werden in die Einladung aufgenommen. Ohne `--relay` bleibt der Transport auf LAN/Direktverbindungen oder mDNS beschränkt. Der CLI-Sync-Fluss ist eine Referenzimplementierung; die Endnutzer-UI folgt mit der Desktop-App.
 
 ## Technische Eckpunkte
 

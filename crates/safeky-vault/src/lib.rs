@@ -26,7 +26,7 @@ pub use safeky_crypto::Error as CryptoError;
 pub use safeky_model::ModelError;
 pub use safeky_model::cbor::CborError;
 pub use recovery::RecoveryCode;
-pub use vault::{UnlockedVault, VaultFile, VaultId};
+pub use vault::{UnlockedVault, VaultFile, VaultId, VaultSyncKeys};
 
 /// Errors returned by the vault layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub enum VaultError {
     InvalidRecoveryCode,
     ItemAlreadyExists(safeky_model::ItemId),
     ItemNotFound(safeky_model::ItemId),
+    DuplicateItemId(safeky_model::ItemId),
     FolderAlreadyExists(safeky_model::FolderId),
     FolderNotFound(safeky_model::FolderId),
 }
@@ -52,6 +53,7 @@ impl fmt::Display for VaultError {
             Self::InvalidRecoveryCode => write!(f, "invalid recovery code"),
             Self::ItemAlreadyExists(id) => write!(f, "item already exists: {id:?}"),
             Self::ItemNotFound(id) => write!(f, "item not found: {id:?}"),
+            Self::DuplicateItemId(id) => write!(f, "duplicate item id: {id:?}"),
             Self::FolderAlreadyExists(id) => write!(f, "folder already exists: {id:?}"),
             Self::FolderNotFound(id) => write!(f, "folder not found: {id:?}"),
         }

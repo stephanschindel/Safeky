@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Sync core for Safeky: device identity, pairing handshake, signed and
-//! encrypted sync bundles, and the in-memory two-node sync flow.
-//!
-//! Status: M3 work in progress. This crate implements the protocol logic and
-//! proves it with two independent nodes in memory. The iroh transport adapter
-//! and the SQLite working store are the next layers and are not in this crate
-//! yet.
+//! Sync core for Safeky: device identity, pairing handshake, signed device
+//! list, epoch key grants, signed and encrypted sync bundles, and the causal
+//! two-node sync flow over real `safeky-model::Item` values.
 //!
 //! Security properties of this draft:
 //! - Device identity = hybrid Ed25519+ML-DSA-65 signing key and hybrid
 //!   X25519+ML-KEM-768 KEM key; `device_id` is their SHA-512 hash.
-//! - Pairing offers are signed; SAS is derived from both offers; the VaultKey
-//!   is transferred with hybrid KEM + AEAD bound to the pairing transcript.
+//! - Pairing offers are signed and time-limited; SAS is derived from both
+//!   offers; RootKey and VaultKey are transferred with hybrid KEM + AEAD bound
+//!   to the pairing transcript and the signed device list.
+//! - The signed device list is the trust anchor. Revocation increments the
+//!   epoch, rotates RootKey/VaultKey and is distributed to remaining active
+//!   devices via hybrid-KEM key grants bound to the new device list.
 //! - Sync records are encrypted with the shared VaultKey and signed with the
 //!   sending device's hybrid signature; import verifies both before merging.
 
 #![forbid(unsafe_code)]
 
+mod device;
+mod item;
 mod store;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use safeky_crypto::aead::{self, SealedBytes, SymmetricKey};
 use safeky_crypto::hybrid_kem::{HybridKemCiphertext, HybridKemPublicKey, HybridKemSecretKey};
@@ -29,9 +32,13 @@ use safeky_crypto::kdf::derive_subkey;
 use safeky_crypto::random_array;
 use safeky_model::ModelError;
 use safeky_model::cbor::{self, CborError, Value};
+use safeky_model::{Item, ItemId};
 use safeky_sync::{CausalContext, Dot, ItemDoc, Lifecycle, MergeError, Register};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
+
+pub use device::{DeviceEntry, DeviceList, DeviceStatus};
+pub use item::{fields_to_item, item_to_fields};
 
 /// 128-bit device identifier.
 pub type DeviceId = [u8; 16];
@@ -40,8 +47,14 @@ const FORMAT_OFFER: &str = "safeky-pairing-offer-v1";
 const FORMAT_BUNDLE: &str = "safeky-pairing-bundle-v1";
 const FORMAT_SYNC_RECORD: &str = "safeky-sync-record-v1";
 const FORMAT_SYNC_BUNDLE: &str = "safeky-sync-bundle-v1";
+const FORMAT_EPOCH_GRANT: &str = "safeky-epoch-grant-v1";
 const CTX_OFFER: &str = "pairing-offer";
+const CTX_PAIRING_BUNDLE: &str = "pairing-bundle";
+const CTX_EPOCH_GRANT: &str = "epoch-grant";
 const CTX_SYNC_RECORD: &str = "sync-record";
+const PAIRING_OFFER_DEFAULT_TTL_SECS: u64 = 600;
+const MAX_RELAY_HINTS: usize = 8;
+const MAX_RELAY_HINT_LEN: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum P2pError {
@@ -50,6 +63,7 @@ pub enum P2pError {
     Model(ModelError),
     Merge(MergeError),
     Format(String),
+    Conflict(String),
     Signature,
     Rng,
     Storage(String),
@@ -63,6 +77,7 @@ impl fmt::Display for P2pError {
             Self::Model(err) => write!(f, "model error: {err}"),
             Self::Merge(err) => write!(f, "merge error: {err}"),
             Self::Format(reason) => write!(f, "protocol error: {reason}"),
+            Self::Conflict(reason) => write!(f, "item conflict: {reason}"),
             Self::Signature => write!(f, "signature verification failed"),
             Self::Rng => write!(f, "operating system RNG failed"),
             Self::Storage(reason) => write!(f, "sync store error: {reason}"),
@@ -96,25 +111,32 @@ impl From<MergeError> for P2pError {
     }
 }
 
-fn kv(key: &str, value: Value) -> (Value, Value) {
+pub(crate) fn kv(key: &str, value: Value) -> (Value, Value) {
     (Value::Text(key.to_owned()), value)
 }
 
-fn text(value: &str) -> Value {
+pub(crate) fn text(value: &str) -> Value {
     Value::Text(value.to_owned())
 }
 
-fn random16() -> Result<[u8; 16], P2pError> {
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn random16() -> Result<[u8; 16], P2pError> {
     random_array::<16>().map_err(|_| P2pError::Rng)
 }
 
-struct Fields {
+pub(crate) struct Fields {
     context: String,
     entries: BTreeMap<String, Value>,
 }
 
 impl Fields {
-    fn new(value: Value, context: &str) -> Result<Self, P2pError> {
+    pub(crate) fn new(value: Value, context: &str) -> Result<Self, P2pError> {
         let Value::Map(entries) = value else {
             return Err(P2pError::Format(format!("{context} must be a map")));
         };
@@ -135,13 +157,17 @@ impl Fields {
         })
     }
 
-    fn required(&mut self, key: &str) -> Result<Value, P2pError> {
+    pub(crate) fn required(&mut self, key: &str) -> Result<Value, P2pError> {
         self.entries
             .remove(key)
             .ok_or_else(|| P2pError::Format(format!("missing field {}.{key}", self.context)))
     }
 
-    fn finish(self) -> Result<(), P2pError> {
+    pub(crate) fn take(&mut self, key: &str) -> Option<Value> {
+        self.entries.remove(key)
+    }
+
+    pub(crate) fn finish(self) -> Result<(), P2pError> {
         if let Some((key, _)) = self.entries.into_iter().next() {
             return Err(P2pError::Format(format!(
                 "unexpected field {}.{key}",
@@ -152,21 +178,21 @@ impl Fields {
     }
 }
 
-fn expect_text(value: Value, field: &str) -> Result<String, P2pError> {
+pub(crate) fn expect_text(value: Value, field: &str) -> Result<String, P2pError> {
     match value {
         Value::Text(value) => Ok(value),
         _ => Err(P2pError::Format(format!("{field} must be text"))),
     }
 }
 
-fn expect_bytes(value: Value, field: &str) -> Result<Vec<u8>, P2pError> {
+pub(crate) fn expect_bytes(value: Value, field: &str) -> Result<Vec<u8>, P2pError> {
     match value {
         Value::Bytes(value) => Ok(value),
         _ => Err(P2pError::Format(format!("{field} must be bytes"))),
     }
 }
 
-fn expect_u64(value: Value, field: &str) -> Result<u64, P2pError> {
+pub(crate) fn expect_u64(value: Value, field: &str) -> Result<u64, P2pError> {
     match value {
         Value::Int(value) if value >= 0 => Ok(value as u64),
         _ => Err(P2pError::Format(format!(
@@ -175,20 +201,20 @@ fn expect_u64(value: Value, field: &str) -> Result<u64, P2pError> {
     }
 }
 
-fn expect_array(value: Value, field: &str) -> Result<Vec<Value>, P2pError> {
+pub(crate) fn expect_array(value: Value, field: &str) -> Result<Vec<Value>, P2pError> {
     match value {
         Value::Array(values) => Ok(values),
         _ => Err(P2pError::Format(format!("{field} must be an array"))),
     }
 }
 
-fn v_uint(value: u64, field: &str) -> Result<Value, P2pError> {
+pub(crate) fn v_uint(value: u64, field: &str) -> Result<Value, P2pError> {
     let signed =
         i64::try_from(value).map_err(|_| P2pError::Format(format!("{field} exceeds i64::MAX")))?;
     Ok(Value::Int(signed))
 }
 
-fn parse_bytes16(value: Value, field: &str) -> Result<[u8; 16], P2pError> {
+pub(crate) fn parse_bytes16(value: Value, field: &str) -> Result<[u8; 16], P2pError> {
     let bytes = expect_bytes(value, field)?;
     if bytes.len() != 16 {
         return Err(P2pError::Format(format!(
@@ -199,6 +225,30 @@ fn parse_bytes16(value: Value, field: &str) -> Result<[u8; 16], P2pError> {
     let mut out = [0u8; 16];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+fn parse_bytes64(value: Value, field: &str) -> Result<[u8; 64], P2pError> {
+    let bytes = expect_bytes(value, field)?;
+    if bytes.len() != 64 {
+        return Err(P2pError::Format(format!(
+            "{field} must be 64 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn parse_32_key(value: Value, field: &str) -> Result<SymmetricKey, P2pError> {
+    let bytes = Zeroizing::new(expect_bytes(value, field)?);
+    if bytes.len() != 32 {
+        return Err(P2pError::Format(format!(
+            "{field} must be 32 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(SymmetricKey::from_slice(&bytes)?)
 }
 
 fn compute_device_id(signing: &HybridVerifyingKey, kem: &HybridKemPublicKey) -> DeviceId {
@@ -266,8 +316,6 @@ impl DevicePublicIdentity {
         let signing_key = HybridVerifyingKey::from_bytes(&bytes[..signing_len])?;
         let kem_key = HybridKemPublicKey::from_bytes(&bytes[signing_len..])?;
         let identity = Self::from_parts(signing_key, kem_key);
-        // The device id is derived, never taken from the wire. If the caller
-        // expected a specific id they compare it afterwards.
         Ok(identity)
     }
 
@@ -346,32 +394,76 @@ impl fmt::Debug for DeviceIdentity {
 // ---------------------------------------------------------------------------
 
 /// Signed pairing offer. Each device creates one; both offers are needed to
-/// derive the transcript, SAS and pairing key.
+/// derive the transcript, SAS and pairing key. Offers are time-limited and may
+/// carry relay hints used by the transport layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingOffer {
     pub identity: DevicePublicIdentity,
     pub nonce: [u8; 16],
+    pub device_name: String,
+    pub expires_at: u64,
+    pub relay_hints: Vec<String>,
     signature: HybridSignature,
 }
 
 impl PairingOffer {
-    fn body_value(&self) -> Value {
-        Value::Map(vec![
+    fn body_entries(&self) -> Result<Vec<(Value, Value)>, P2pError> {
+        let hints = self
+            .relay_hints
+            .iter()
+            .map(|hint| Value::Text(hint.clone()))
+            .collect();
+        Ok(vec![
             kv("format", text(FORMAT_OFFER)),
             kv("device", Value::Bytes(self.identity.to_bytes())),
             kv("nonce", Value::Bytes(self.nonce.to_vec())),
+            kv("device_name", text(&self.device_name)),
+            kv("expires_at", v_uint(self.expires_at, "offer.expires_at")?),
+            kv("relay_hints", Value::Array(hints)),
         ])
     }
 
+    fn body_value(&self) -> Result<Value, P2pError> {
+        Ok(Value::Map(self.body_entries()?))
+    }
+
     fn body_bytes(&self) -> Result<Vec<u8>, P2pError> {
-        Ok(cbor::encode(&self.body_value())?)
+        Ok(cbor::encode(&self.body_value()?)?)
     }
 
     pub fn create(identity: &DeviceIdentity) -> Result<Self, P2pError> {
+        Self::create_with_options(
+            identity,
+            "Safeky device",
+            now_secs().saturating_add(PAIRING_OFFER_DEFAULT_TTL_SECS),
+            Vec::new(),
+        )
+    }
+
+    pub fn create_named(identity: &DeviceIdentity, device_name: &str) -> Result<Self, P2pError> {
+        Self::create_with_options(
+            identity,
+            device_name,
+            now_secs().saturating_add(PAIRING_OFFER_DEFAULT_TTL_SECS),
+            Vec::new(),
+        )
+    }
+
+    pub fn create_with_options(
+        identity: &DeviceIdentity,
+        device_name: &str,
+        expires_at: u64,
+        relay_hints: Vec<String>,
+    ) -> Result<Self, P2pError> {
+        device::validate_device_name(device_name)?;
+        validate_relay_hints(&relay_hints)?;
         let nonce = random16()?;
         let mut offer = Self {
             identity: identity.public_identity(),
             nonce,
+            device_name: device_name.to_owned(),
+            expires_at,
+            relay_hints,
             signature: identity.sign(CTX_OFFER, b""),
         };
         let body = offer.body_bytes()?;
@@ -384,14 +476,14 @@ impl PairingOffer {
         self.identity.verify(CTX_OFFER, &body, &self.signature)
     }
 
+    pub fn is_expired(&self, now: u64) -> bool {
+        now > self.expires_at
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, P2pError> {
-        let value = Value::Map(vec![
-            kv("format", text(FORMAT_OFFER)),
-            kv("device", Value::Bytes(self.identity.to_bytes())),
-            kv("nonce", Value::Bytes(self.nonce.to_vec())),
-            kv("signature", Value::Bytes(self.signature.to_bytes())),
-        ]);
-        Ok(cbor::encode(&value)?)
+        let mut entries = self.body_entries()?;
+        entries.push(kv("signature", Value::Bytes(self.signature.to_bytes())));
+        Ok(cbor::encode(&Value::Map(entries))?)
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, P2pError> {
@@ -406,17 +498,47 @@ impl PairingOffer {
         let device_bytes = expect_bytes(fields.required("device")?, "offer.device")?;
         let identity = DevicePublicIdentity::from_bytes(&device_bytes)?;
         let nonce = parse_bytes16(fields.required("nonce")?, "offer.nonce")?;
+        let device_name = expect_text(fields.required("device_name")?, "offer.device_name")?;
+        device::validate_device_name(&device_name)?;
+        let expires_at = expect_u64(fields.required("expires_at")?, "offer.expires_at")?;
+        let hint_values = expect_array(fields.required("relay_hints")?, "offer.relay_hints")?;
+        let mut relay_hints = Vec::with_capacity(hint_values.len());
+        for (index, value) in hint_values.into_iter().enumerate() {
+            relay_hints.push(expect_text(value, &format!("offer.relay_hints[{index}]"))?);
+        }
+        validate_relay_hints(&relay_hints)?;
         let sig_bytes = expect_bytes(fields.required("signature")?, "offer.signature")?;
         let signature = HybridSignature::from_bytes(&sig_bytes)?;
         fields.finish()?;
         let offer = Self {
             identity,
             nonce,
+            device_name,
+            expires_at,
+            relay_hints,
             signature,
         };
         offer.verify()?;
         Ok(offer)
     }
+}
+
+fn validate_relay_hints(hints: &[String]) -> Result<(), P2pError> {
+    if hints.len() > MAX_RELAY_HINTS {
+        return Err(P2pError::Format(format!(
+            "too many relay hints (max {MAX_RELAY_HINTS})"
+        )));
+    }
+    for hint in hints {
+        if hint.is_empty() || hint.len() > MAX_RELAY_HINT_LEN {
+            return Err(P2pError::Format("relay hint has invalid length".into()));
+        }
+        let lower = hint.to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            return Err(P2pError::Format("relay hint must be an http(s) URL".into()));
+        }
+    }
+    Ok(())
 }
 
 /// Canonical transcript hash binding both pairing offers (inviter first).
@@ -455,43 +577,169 @@ pub fn pairing_sas(inviter: &PairingOffer, joiner: &PairingOffer) -> Result<Stri
     Ok(format!("{value:08}"))
 }
 
-/// Pairing message carrying the shared VaultKey encrypted to the joiner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn pairing_keys_aad(
+    transcript: &[u8; 64],
+    device_list_digest: &[u8; 64],
+) -> Result<Vec<u8>, P2pError> {
+    Ok(cbor::encode(&Value::Map(vec![
+        kv("format", text("safeky-pairing-keys-v1")),
+        kv("transcript", Value::Bytes(transcript.to_vec())),
+        kv("device_list", Value::Bytes(device_list_digest.to_vec())),
+    ]))?)
+}
+
+/// Vault material received by a newly paired device.
+#[derive(Clone)]
+pub struct PairedVault {
+    pub vault_id: [u8; 16],
+    pub epoch: u64,
+    pub root_key: SymmetricKey,
+    pub vault_key: SymmetricKey,
+    pub device_list: DeviceList,
+}
+
+impl fmt::Debug for PairedVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedVault")
+            .field("vault_id", &self.vault_id)
+            .field("epoch", &self.epoch)
+            .field("root_key", &"[REDACTED]")
+            .field("vault_key", &"[REDACTED]")
+            .field("device_list_revision", &self.device_list.revision())
+            .finish()
+    }
+}
+
+/// Pairing message carrying the shared RootKey/VaultKey encrypted to the
+/// joiner, the signed device list and the inviter's signature.
+#[derive(Clone, Debug)]
 pub struct PairingBundle {
     pub inviter_offer: PairingOffer,
     pub joiner_offer: PairingOffer,
+    device_list: DeviceList,
     ciphertext: HybridKemCiphertext,
     sealed_key: SealedBytes,
+    signature: HybridSignature,
 }
 
 impl PairingBundle {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         inviter_offer: &PairingOffer,
         joiner_offer: &PairingOffer,
+        inviter_identity: &DeviceIdentity,
+        vault_id: [u8; 16],
+        epoch: u64,
+        root_key: &SymmetricKey,
         vault_key: &SymmetricKey,
+        device_list: DeviceList,
     ) -> Result<Self, P2pError> {
+        inviter_offer.verify()?;
+        joiner_offer.verify()?;
+        if inviter_identity.public_identity() != inviter_offer.identity {
+            return Err(P2pError::Signature);
+        }
+        device_list.verify_standalone()?;
+        if device_list.vault_id() != vault_id {
+            return Err(P2pError::Format(
+                "pairing device list belongs to a different vault".into(),
+            ));
+        }
+        if device_list.issuer() != inviter_offer.identity.device_id() {
+            return Err(P2pError::Format(
+                "pairing device list must be issued by the inviter".into(),
+            ));
+        }
+        judge_device_membership(&device_list, inviter_offer, joiner_offer)?;
+
         let digest = pairing_transcript_digest(inviter_offer, joiner_offer)?;
-        let (ciphertext, pairing_key) = joiner_offer.identity.kem_key.encapsulate(&digest)?;
-        let sealed_key = aead::seal(&pairing_key, vault_key.as_bytes(), &digest)?;
-        Ok(Self {
+        let list_digest = device_list.digest()?;
+        let aad = pairing_keys_aad(&digest, &list_digest)?;
+        let (ciphertext, pairing_key) = joiner_offer.identity.kem_key.encapsulate(&aad)?;
+        let secrets = Zeroizing::new(
+            cbor::encode(&Value::Map(vec![
+                kv("vault_id", Value::Bytes(vault_id.to_vec())),
+                kv("epoch", v_uint(epoch, "pairing.epoch")?),
+                kv("root_key", Value::Bytes(root_key.as_bytes().to_vec())),
+                kv("vault_key", Value::Bytes(vault_key.as_bytes().to_vec())),
+            ]))?
+            .to_vec(),
+        );
+        let sealed_key = aead::seal(&pairing_key, &secrets, &aad)?;
+        let mut bundle = Self {
             inviter_offer: inviter_offer.clone(),
             joiner_offer: joiner_offer.clone(),
+            device_list,
             ciphertext,
             sealed_key,
-        })
+            signature: inviter_identity.sign(CTX_PAIRING_BUNDLE, b""),
+        };
+        let body = bundle.signature_body()?;
+        bundle.signature = inviter_identity.sign(CTX_PAIRING_BUNDLE, &body);
+        Ok(bundle)
     }
 
-    pub fn open(&self, joiner_identity: &DeviceIdentity) -> Result<SymmetricKey, P2pError> {
+    pub fn device_list(&self) -> &DeviceList {
+        &self.device_list
+    }
+
+    fn signature_body(&self) -> Result<Vec<u8>, P2pError> {
+        let value = Value::Map(vec![
+            kv("format", text(FORMAT_BUNDLE)),
+            kv(
+                "inviter_offer",
+                Value::Bytes(self.inviter_offer.to_bytes()?),
+            ),
+            kv("joiner_offer", Value::Bytes(self.joiner_offer.to_bytes()?)),
+            kv("device_list", Value::Bytes(self.device_list.to_bytes()?)),
+            kv("ciphertext", Value::Bytes(self.ciphertext.to_bytes())),
+            kv("sealed_key", Value::Bytes(self.sealed_key.to_bytes())),
+        ]);
+        Ok(cbor::encode(&value)?)
+    }
+
+    pub fn open(&self, joiner_identity: &DeviceIdentity) -> Result<PairedVault, P2pError> {
         if joiner_identity.device_id() != self.joiner_offer.identity.device_id() {
             return Err(P2pError::Format(
                 "pairing bundle is addressed to a different joiner device".into(),
             ));
         }
+        let body = self.signature_body()?;
+        self.inviter_offer
+            .identity
+            .verify(CTX_PAIRING_BUNDLE, &body, &self.signature)?;
+        self.device_list.verify_standalone()?;
+        if self.device_list.issuer() != self.inviter_offer.identity.device_id() {
+            return Err(P2pError::Format(
+                "pairing device list issuer mismatch".into(),
+            ));
+        }
+        judge_device_membership(&self.device_list, &self.inviter_offer, &self.joiner_offer)?;
+
         let digest = pairing_transcript_digest(&self.inviter_offer, &self.joiner_offer)?;
-        let pairing_key = joiner_identity.kem.decapsulate(&self.ciphertext, &digest)?;
-        let plaintext = aead::open(&pairing_key, &self.sealed_key, &digest)?;
-        let key = SymmetricKey::from_slice(&plaintext)?;
-        Ok(key)
+        let list_digest = self.device_list.digest()?;
+        let aad = pairing_keys_aad(&digest, &list_digest)?;
+        let pairing_key = joiner_identity.kem.decapsulate(&self.ciphertext, &aad)?;
+        let plaintext = Zeroizing::new(aead::open(&pairing_key, &self.sealed_key, &aad)?);
+        let value = cbor::decode(&plaintext)?;
+        let mut fields = Fields::new(value, "pairing secrets")?;
+        let vault_id = parse_bytes16(fields.required("vault_id")?, "pairing.vault_id")?;
+        let epoch = expect_u64(fields.required("epoch")?, "pairing.epoch")?;
+        let root_key = parse_32_key(fields.required("root_key")?, "pairing.root_key")?;
+        let vault_key = parse_32_key(fields.required("vault_key")?, "pairing.vault_key")?;
+        fields.finish()?;
+        if vault_id != self.device_list.vault_id() {
+            return Err(P2pError::Format(
+                "pairing secrets belong to a different vault".into(),
+            ));
+        }
+        Ok(PairedVault {
+            vault_id,
+            epoch,
+            root_key,
+            vault_key,
+            device_list: self.device_list.clone(),
+        })
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, P2pError> {
@@ -502,8 +750,10 @@ impl PairingBundle {
                 Value::Bytes(self.inviter_offer.to_bytes()?),
             ),
             kv("joiner_offer", Value::Bytes(self.joiner_offer.to_bytes()?)),
+            kv("device_list", Value::Bytes(self.device_list.to_bytes()?)),
             kv("ciphertext", Value::Bytes(self.ciphertext.to_bytes())),
             kv("sealed_key", Value::Bytes(self.sealed_key.to_bytes())),
+            kv("signature", Value::Bytes(self.signature.to_bytes())),
         ]);
         Ok(cbor::encode(&value)?)
     }
@@ -525,6 +775,10 @@ impl PairingBundle {
             fields.required("joiner_offer")?,
             "bundle.joiner_offer",
         )?)?;
+        let device_list = DeviceList::from_bytes(&expect_bytes(
+            fields.required("device_list")?,
+            "bundle.device_list",
+        )?)?;
         let ciphertext = HybridKemCiphertext::from_bytes(&expect_bytes(
             fields.required("ciphertext")?,
             "bundle.ciphertext",
@@ -533,12 +787,317 @@ impl PairingBundle {
             fields.required("sealed_key")?,
             "bundle.sealed_key",
         )?)?;
+        let signature = HybridSignature::from_bytes(&expect_bytes(
+            fields.required("signature")?,
+            "bundle.signature",
+        )?)?;
         fields.finish()?;
-        Ok(Self {
+        let bundle = Self {
             inviter_offer,
             joiner_offer,
+            device_list,
             ciphertext,
             sealed_key,
+            signature,
+        };
+        let body = bundle.signature_body()?;
+        bundle
+            .inviter_offer
+            .identity
+            .verify(CTX_PAIRING_BUNDLE, &body, &bundle.signature)?;
+        bundle.device_list.verify_standalone()?;
+        judge_device_membership(
+            &bundle.device_list,
+            &bundle.inviter_offer,
+            &bundle.joiner_offer,
+        )?;
+        Ok(bundle)
+    }
+}
+
+fn judge_device_membership(
+    device_list: &DeviceList,
+    inviter: &PairingOffer,
+    joiner: &PairingOffer,
+) -> Result<(), P2pError> {
+    if device_list.issuer() != inviter.identity.device_id() {
+        return Err(P2pError::Format(
+            "pairing bundle issuer does not match inviter".into(),
+        ));
+    }
+    let Some(inviter_entry) = device_list.get(&inviter.identity.device_id()) else {
+        return Err(P2pError::Format(
+            "inviter is missing from device list".into(),
+        ));
+    };
+    if inviter_entry.status != DeviceStatus::Active || inviter_entry.identity != inviter.identity {
+        return Err(P2pError::Format(
+            "inviter is not active in device list".into(),
+        ));
+    }
+    let Some(joiner_entry) = device_list.get(&joiner.identity.device_id()) else {
+        return Err(P2pError::Format(
+            "joiner is missing from device list".into(),
+        ));
+    };
+    if joiner_entry.status != DeviceStatus::Active || joiner_entry.identity != joiner.identity {
+        return Err(P2pError::Format(
+            "joiner is not active in device list".into(),
+        ));
+    }
+    if inviter.identity.device_id() == joiner.identity.device_id() {
+        return Err(P2pError::Format(
+            "inviter and joiner must be different devices".into(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Epoch key grants (revocation key transfer)
+// ---------------------------------------------------------------------------
+
+fn grant_aad(
+    vault_id: &[u8; 16],
+    epoch: u64,
+    sender: &DeviceId,
+    recipient: &DeviceId,
+    device_list_digest: &[u8; 64],
+) -> Result<Vec<u8>, P2pError> {
+    Ok(cbor::encode(&Value::Map(vec![
+        kv("format", text(FORMAT_EPOCH_GRANT)),
+        kv("vault_id", Value::Bytes(vault_id.to_vec())),
+        kv("epoch", v_uint(epoch, "grant.epoch")?),
+        kv("sender", Value::Bytes(sender.to_vec())),
+        kv("recipient", Value::Bytes(recipient.to_vec())),
+        kv("device_list", Value::Bytes(device_list_digest.to_vec())),
+    ]))?)
+}
+
+/// Decrypted new-epoch keys.
+#[derive(Clone)]
+pub struct GrantedKeys {
+    pub vault_id: [u8; 16],
+    pub epoch: u64,
+    pub root_key: SymmetricKey,
+    pub vault_key: SymmetricKey,
+}
+
+impl fmt::Debug for GrantedKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantedKeys")
+            .field("vault_id", &self.vault_id)
+            .field("epoch", &self.epoch)
+            .field("root_key", &"[REDACTED]")
+            .field("vault_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// New-epoch RootKey/VaultKey wrapped with hybrid KEM to one active device and
+/// bound to the new signed device list.
+#[derive(Clone, Debug)]
+pub struct EpochKeyGrant {
+    vault_id: [u8; 16],
+    epoch: u64,
+    sender: DeviceId,
+    recipient: DeviceId,
+    device_list_digest: [u8; 64],
+    ciphertext: HybridKemCiphertext,
+    sealed_keys: SealedBytes,
+    signature: HybridSignature,
+}
+
+impl EpochKeyGrant {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        sender_identity: &DeviceIdentity,
+        recipient_identity: &DevicePublicIdentity,
+        device_list: &DeviceList,
+        epoch: u64,
+        root_key: &SymmetricKey,
+        vault_key: &SymmetricKey,
+    ) -> Result<Self, P2pError> {
+        device_list.verify_standalone()?;
+        let sender_id = sender_identity.device_id();
+        let recipient_id = recipient_identity.device_id();
+        let sender_entry = device_list
+            .get(&sender_id)
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .ok_or_else(|| P2pError::Format("grant sender is not active".into()))?;
+        if sender_entry.identity != sender_identity.public_identity() {
+            return Err(P2pError::Signature);
+        }
+        let recipient_entry = device_list
+            .get(&recipient_id)
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .ok_or_else(|| P2pError::Format("grant recipient is not active".into()))?;
+        if recipient_entry.identity != *recipient_identity {
+            return Err(P2pError::Format("grant recipient identity mismatch".into()));
+        }
+        let list_digest = device_list.digest()?;
+        let aad = grant_aad(
+            &device_list.vault_id(),
+            epoch,
+            &sender_id,
+            &recipient_id,
+            &list_digest,
+        )?;
+        let (ciphertext, kem_key) = recipient_identity.kem_key.encapsulate(&aad)?;
+        let keys_plaintext = Zeroizing::new(
+            cbor::encode(&Value::Map(vec![
+                kv("root_key", Value::Bytes(root_key.as_bytes().to_vec())),
+                kv("vault_key", Value::Bytes(vault_key.as_bytes().to_vec())),
+            ]))?
+            .to_vec(),
+        );
+        let sealed_keys = aead::seal(&kem_key, &keys_plaintext, &aad)?;
+        let mut grant = Self {
+            vault_id: device_list.vault_id(),
+            epoch,
+            sender: sender_id,
+            recipient: recipient_id,
+            device_list_digest: list_digest,
+            ciphertext,
+            sealed_keys,
+            signature: sender_identity.sign(CTX_EPOCH_GRANT, b""),
+        };
+        let body = grant.signature_body()?;
+        grant.signature = sender_identity.sign(CTX_EPOCH_GRANT, &body);
+        Ok(grant)
+    }
+
+    fn signature_body(&self) -> Result<Vec<u8>, P2pError> {
+        let value = Value::Map(vec![
+            kv("format", text(FORMAT_EPOCH_GRANT)),
+            kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
+            kv("epoch", v_uint(self.epoch, "grant.epoch")?),
+            kv("sender", Value::Bytes(self.sender.to_vec())),
+            kv("recipient", Value::Bytes(self.recipient.to_vec())),
+            kv(
+                "device_list_digest",
+                Value::Bytes(self.device_list_digest.to_vec()),
+            ),
+            kv("ciphertext", Value::Bytes(self.ciphertext.to_bytes())),
+            kv("sealed_keys", Value::Bytes(self.sealed_keys.to_bytes())),
+        ]);
+        Ok(cbor::encode(&value)?)
+    }
+
+    pub fn vault_id(&self) -> [u8; 16] {
+        self.vault_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn sender(&self) -> DeviceId {
+        self.sender
+    }
+
+    pub fn recipient(&self) -> DeviceId {
+        self.recipient
+    }
+
+    pub fn device_list_digest(&self) -> [u8; 64] {
+        self.device_list_digest
+    }
+
+    pub fn open(
+        &self,
+        recipient_identity: &DeviceIdentity,
+        sender_identity: &DevicePublicIdentity,
+    ) -> Result<GrantedKeys, P2pError> {
+        if recipient_identity.device_id() != self.recipient {
+            return Err(P2pError::Format(
+                "epoch key grant is addressed to a different device".into(),
+            ));
+        }
+        if sender_identity.device_id() != self.sender {
+            return Err(P2pError::Format("epoch key grant sender mismatch".into()));
+        }
+        let body = self.signature_body()?;
+        sender_identity.verify(CTX_EPOCH_GRANT, &body, &self.signature)?;
+        let aad = grant_aad(
+            &self.vault_id,
+            self.epoch,
+            &self.sender,
+            &self.recipient,
+            &self.device_list_digest,
+        )?;
+        let kem_key = recipient_identity.kem.decapsulate(&self.ciphertext, &aad)?;
+        let plaintext = Zeroizing::new(aead::open(&kem_key, &self.sealed_keys, &aad)?);
+        let value = cbor::decode(&plaintext)?;
+        let mut fields = Fields::new(value, "epoch grant keys")?;
+        let root_key = parse_32_key(fields.required("root_key")?, "grant.root_key")?;
+        let vault_key = parse_32_key(fields.required("vault_key")?, "grant.vault_key")?;
+        fields.finish()?;
+        Ok(GrantedKeys {
+            vault_id: self.vault_id,
+            epoch: self.epoch,
+            root_key,
+            vault_key,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, P2pError> {
+        let value = Value::Map(vec![
+            kv("format", text(FORMAT_EPOCH_GRANT)),
+            kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
+            kv("epoch", v_uint(self.epoch, "grant.epoch")?),
+            kv("sender", Value::Bytes(self.sender.to_vec())),
+            kv("recipient", Value::Bytes(self.recipient.to_vec())),
+            kv(
+                "device_list_digest",
+                Value::Bytes(self.device_list_digest.to_vec()),
+            ),
+            kv("ciphertext", Value::Bytes(self.ciphertext.to_bytes())),
+            kv("sealed_keys", Value::Bytes(self.sealed_keys.to_bytes())),
+            kv("signature", Value::Bytes(self.signature.to_bytes())),
+        ]);
+        Ok(cbor::encode(&value)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, P2pError> {
+        let value = cbor::decode(bytes)?;
+        let mut fields = Fields::new(value, "epoch key grant")?;
+        let format = expect_text(fields.required("format")?, "grant.format")?;
+        if format != FORMAT_EPOCH_GRANT {
+            return Err(P2pError::Format(format!(
+                "unsupported epoch grant format {format:?}"
+            )));
+        }
+        let vault_id = parse_bytes16(fields.required("vault_id")?, "grant.vault_id")?;
+        let epoch = expect_u64(fields.required("epoch")?, "grant.epoch")?;
+        let sender = parse_bytes16(fields.required("sender")?, "grant.sender")?;
+        let recipient = parse_bytes16(fields.required("recipient")?, "grant.recipient")?;
+        let device_list_digest = parse_bytes64(
+            fields.required("device_list_digest")?,
+            "grant.device_list_digest",
+        )?;
+        let ciphertext = HybridKemCiphertext::from_bytes(&expect_bytes(
+            fields.required("ciphertext")?,
+            "grant.ciphertext",
+        )?)?;
+        let sealed_keys = SealedBytes::from_bytes(&expect_bytes(
+            fields.required("sealed_keys")?,
+            "grant.sealed_keys",
+        )?)?;
+        let signature = HybridSignature::from_bytes(&expect_bytes(
+            fields.required("signature")?,
+            "grant.signature",
+        )?)?;
+        fields.finish()?;
+        Ok(Self {
+            vault_id,
+            epoch,
+            sender,
+            recipient,
+            device_list_digest,
+            ciphertext,
+            sealed_keys,
+            signature,
         })
     }
 }
@@ -563,10 +1122,6 @@ fn dot_from_value(value: Value, field: &str) -> Result<Dot, P2pError> {
     let device = parse_bytes16(iter.next().expect("len checked"), field)?;
     let counter = expect_u64(iter.next().expect("len checked"), field)?;
     Ok(Dot { device, counter })
-}
-
-fn value_map(entries: Vec<(Value, Value)>) -> Value {
-    Value::Map(entries)
 }
 
 fn context_to_value(context: &CausalContext) -> Value {
@@ -652,7 +1207,7 @@ pub fn encode_item_doc(doc: &ItemDoc<Value>) -> Result<Vec<u8>, P2pError> {
             Lifecycle::Deleted => "deleted",
         }))
     })?;
-    let value = value_map(vec![
+    let value = Value::Map(vec![
         kv("context", context_to_value(doc.context())),
         kv("lifecycle", lifecycle),
         kv("fields", Value::Map(fields)),
@@ -691,36 +1246,122 @@ pub fn decode_item_doc(bytes: &[u8]) -> Result<ItemDoc<Value>, P2pError> {
 }
 
 // ---------------------------------------------------------------------------
-// SyncNode: two-node sync in memory
+// Sync bundle header
 // ---------------------------------------------------------------------------
 
-/// Local sync node with unencrypted causal documents in memory. It exports
-/// and imports signed, encrypted bundles; transport and SQLite persistence are
-/// layered on top of these methods later.
+/// Routing metadata of a sync bundle, readable before decryption/merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundleHeader {
+    pub vault_id: [u8; 16],
+    pub epoch: u64,
+    pub sender: DeviceId,
+}
+
+/// Strictly parse the top-level bundle envelope and return its routing header.
+pub fn inspect_bundle(bundle_bytes: &[u8]) -> Result<BundleHeader, P2pError> {
+    let bundle_value = cbor::decode(bundle_bytes)?;
+    let mut bundle = Fields::new(bundle_value, "sync bundle")?;
+    let format = expect_text(bundle.required("format")?, "bundle.format")?;
+    if format != FORMAT_SYNC_BUNDLE {
+        return Err(P2pError::Format(format!(
+            "unsupported sync bundle format {format:?}"
+        )));
+    }
+    let vault_id = parse_bytes16(bundle.required("vault_id")?, "bundle.vault_id")?;
+    let epoch = expect_u64(bundle.required("epoch")?, "bundle.epoch")?;
+    let sender = parse_bytes16(bundle.required("sender")?, "bundle.sender")?;
+    let _records = expect_array(bundle.required("records")?, "bundle.records")?;
+    bundle.finish()?;
+    Ok(BundleHeader {
+        vault_id,
+        epoch,
+        sender,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SyncNode
+// ---------------------------------------------------------------------------
+
+/// Local sync node with causal documents and a signed device list. It exports
+/// and imports signed, encrypted bundles and supports pairing, revocation and
+/// epoch key grants.
 pub struct SyncNode {
     identity: DeviceIdentity,
+    root_key: SymmetricKey,
     vault_key: SymmetricKey,
     vault_id: [u8; 16],
     epoch: u64,
     items: BTreeMap<[u8; 16], ItemDoc<Value>>,
-    peers: BTreeMap<DeviceId, DevicePublicIdentity>,
+    device_list: DeviceList,
+    peer_contexts: BTreeMap<DeviceId, CausalContext>,
 }
 
 impl SyncNode {
+    /// Create a bootstrap node whose device list contains only itself
+    /// (revision 1). Additional devices join via pairing.
     pub fn new(
         identity: DeviceIdentity,
+        root_key: SymmetricKey,
         vault_key: SymmetricKey,
         vault_id: [u8; 16],
         epoch: u64,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, P2pError> {
+        Self::new_named(identity, "local", root_key, vault_key, vault_id, epoch)
+    }
+
+    pub fn new_named(
+        identity: DeviceIdentity,
+        device_name: &str,
+        root_key: SymmetricKey,
+        vault_key: SymmetricKey,
+        vault_id: [u8; 16],
+        epoch: u64,
+    ) -> Result<Self, P2pError> {
+        let device_list = DeviceList::bootstrap(&identity, device_name, vault_id)?;
+        Self::from_device_list(identity, root_key, vault_key, epoch, device_list)
+    }
+
+    /// Create a node from the material received through device pairing. The
+    /// device identity must be listed as an active device in the paired list.
+    pub fn from_paired(identity: DeviceIdentity, paired: PairedVault) -> Result<Self, P2pError> {
+        Self::from_device_list(
             identity,
+            paired.root_key,
+            paired.vault_key,
+            paired.epoch,
+            paired.device_list,
+        )
+    }
+
+    pub fn from_device_list(
+        identity: DeviceIdentity,
+        root_key: SymmetricKey,
+        vault_key: SymmetricKey,
+        epoch: u64,
+        device_list: DeviceList,
+    ) -> Result<Self, P2pError> {
+        device_list.verify_standalone()?;
+        let public = identity.public_identity();
+        let entry = device_list
+            .get(&public.device_id())
+            .ok_or_else(|| P2pError::Format("local device is not in the device list".into()))?;
+        if entry.status != DeviceStatus::Active || entry.identity != public {
+            return Err(P2pError::Format(
+                "local device is not active in the device list".into(),
+            ));
+        }
+        let vault_id = device_list.vault_id();
+        Ok(Self {
+            identity,
+            root_key,
             vault_key,
             vault_id,
             epoch,
             items: BTreeMap::new(),
-            peers: BTreeMap::new(),
-        }
+            device_list,
+            peer_contexts: BTreeMap::new(),
+        })
     }
 
     pub fn device_id(&self) -> DeviceId {
@@ -739,13 +1380,230 @@ impl SyncNode {
         self.epoch
     }
 
-    pub fn register_peer(&mut self, peer: &DevicePublicIdentity) -> Result<(), P2pError> {
-        let derived = compute_device_id(&peer.signing_key, &peer.kem_key);
-        if derived != peer.device_id {
-            return Err(P2pError::Signature);
+    pub fn device_list(&self) -> &DeviceList {
+        &self.device_list
+    }
+
+    pub(crate) fn root_key(&self) -> &SymmetricKey {
+        &self.root_key
+    }
+
+    pub(crate) fn vault_key(&self) -> &SymmetricKey {
+        &self.vault_key
+    }
+
+    /// Create a signed pairing offer for this device with the given expiry and
+    /// relay hints. The device name from the device list is used.
+    pub fn create_pairing_offer(
+        &self,
+        expires_at: u64,
+        relay_hints: Vec<String>,
+    ) -> Result<PairingOffer, P2pError> {
+        let public = self.public_identity();
+        let name = self
+            .device_list
+            .get(&public.device_id())
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| "Safeky device".to_owned());
+        PairingOffer::create_with_options(&self.identity, &name, expires_at, relay_hints)
+    }
+
+    /// As the inviter, add the joiner to the device list and build the signed
+    /// pairing bundle carrying RootKey, VaultKey, epoch and the new list.
+    /// Updates the local device list on success.
+    pub fn accept_joiner(
+        &mut self,
+        inviter_offer: &PairingOffer,
+        joiner_offer: &PairingOffer,
+    ) -> Result<PairingBundle, P2pError> {
+        inviter_offer.verify()?;
+        joiner_offer.verify()?;
+        if inviter_offer.identity != self.public_identity() {
+            return Err(P2pError::Format(
+                "pairing offer does not belong to this device".into(),
+            ));
         }
-        self.peers.insert(peer.device_id, peer.clone());
+        if joiner_offer.identity.device_id() == self.device_id() {
+            return Err(P2pError::Format("cannot pair a device with itself".into()));
+        }
+        if self
+            .device_list
+            .get(&joiner_offer.identity.device_id())
+            .is_some()
+        {
+            return Err(P2pError::Format(
+                "device is already paired in the device list".into(),
+            ));
+        }
+        let next_list = self.device_list.add_device(
+            &self.identity,
+            joiner_offer.identity.clone(),
+            &joiner_offer.device_name,
+        )?;
+        let bundle = PairingBundle::create(
+            inviter_offer,
+            joiner_offer,
+            &self.identity,
+            self.vault_id,
+            self.epoch,
+            &self.root_key,
+            &self.vault_key,
+            next_list.clone(),
+        )?;
+        self.device_list = next_list;
+        Ok(bundle)
+    }
+
+    /// Create a key grant for an active recipient device in the current epoch.
+    pub fn key_grant_for(&self, recipient: DeviceId) -> Result<EpochKeyGrant, P2pError> {
+        let entry = self
+            .device_list
+            .get(&recipient)
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .ok_or_else(|| P2pError::Format("recipient is not an active device".into()))?;
+        EpochKeyGrant::create(
+            &self.identity,
+            &entry.identity,
+            &self.device_list,
+            self.epoch,
+            &self.root_key,
+            &self.vault_key,
+        )
+    }
+
+    /// Apply a newer signed device list from an active issuer. Same-revision
+    /// forks are rejected; stale lists are rejected instead of rolling back.
+    pub fn apply_device_list(&mut self, list: &DeviceList) -> Result<(), P2pError> {
+        if list.vault_id() != self.vault_id {
+            return Err(P2pError::Format(
+                "device list belongs to a different vault".into(),
+            ));
+        }
+        if list.revision() < self.device_list.revision() {
+            return Err(P2pError::Format("device list update is stale".into()));
+        }
+        if list.revision() == self.device_list.revision() {
+            if list.digest()? != self.device_list.digest()? {
+                return Err(P2pError::Format(
+                    "device list fork at the same revision".into(),
+                ));
+            }
+            return Ok(());
+        }
+        list.verify_update(&self.device_list)?;
+        self.device_list = list.clone();
         Ok(())
+    }
+
+    /// Adopt a new epoch from a signed device list and a key grant addressed to
+    /// this device, then replace local item state with the sender's snapshot
+    /// (old-epoch content is not merged). Rolls back completely on any error.
+    pub fn apply_epoch_update(
+        &mut self,
+        device_list: &DeviceList,
+        grant: &EpochKeyGrant,
+        snapshot_bundle: &[u8],
+    ) -> Result<(), P2pError> {
+        if device_list.vault_id() != self.vault_id {
+            return Err(P2pError::Format(
+                "epoch update belongs to a different vault".into(),
+            ));
+        }
+        if device_list.revision() == self.device_list.revision() {
+            if device_list.digest()? != self.device_list.digest()? {
+                return Err(P2pError::Format(
+                    "device list fork at the same revision".into(),
+                ));
+            }
+        } else if device_list.revision() > self.device_list.revision() {
+            self.apply_device_list(device_list)?;
+        } else {
+            return Err(P2pError::Format(
+                "epoch update carries a stale device list".into(),
+            ));
+        }
+        if !self.device_list.is_active(&self.device_id()) {
+            return Err(P2pError::Format("local device is revoked".into()));
+        }
+        let sender_id = grant.sender();
+        let sender_identity = self
+            .device_list
+            .get(&sender_id)
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .map(|entry| entry.identity.clone())
+            .ok_or_else(|| P2pError::Format("epoch grant sender is not active".into()))?;
+        let granted = grant.open(&self.identity, &sender_identity)?;
+        if granted.vault_id != self.vault_id {
+            return Err(P2pError::Format(
+                "epoch grant belongs to a different vault".into(),
+            ));
+        }
+        if granted.epoch <= self.epoch {
+            return Err(P2pError::Format(
+                "epoch grant does not advance the epoch".into(),
+            ));
+        }
+        if grant.device_list_digest() != device_list.digest()? {
+            return Err(P2pError::Format(
+                "epoch grant is not bound to this device list".into(),
+            ));
+        }
+
+        let old_root = self.root_key.clone();
+        let old_vault = self.vault_key.clone();
+        let old_epoch = self.epoch;
+        let old_items = std::mem::take(&mut self.items);
+        let old_contexts = std::mem::take(&mut self.peer_contexts);
+        self.root_key = granted.root_key;
+        self.vault_key = granted.vault_key;
+        self.epoch = granted.epoch;
+        let result = (|| {
+            let header = inspect_bundle(snapshot_bundle)?;
+            if header.vault_id != self.vault_id
+                || header.epoch != self.epoch
+                || header.sender != sender_id
+            {
+                return Err(P2pError::Format(
+                    "epoch snapshot routing metadata mismatch".into(),
+                ));
+            }
+            self.import_bundle(snapshot_bundle, &sender_identity)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.root_key = old_root;
+            self.vault_key = old_vault;
+            self.epoch = old_epoch;
+            self.items = old_items;
+            self.peer_contexts = old_contexts;
+        }
+        result
+    }
+
+    /// Revoke a device and rotate to new epoch keys. The caller (vault layer)
+    /// is responsible for generating the new keys and re-encrypting items; the
+    /// sync node switches its encryption/signing context and drops the revoked
+    /// device from the trust set.
+    pub fn revoke_device(
+        &mut self,
+        target: DeviceId,
+        new_root_key: SymmetricKey,
+        new_vault_key: SymmetricKey,
+    ) -> Result<DeviceList, P2pError> {
+        if target == self.device_id() {
+            return Err(P2pError::Format("cannot revoke the local device".into()));
+        }
+        let next_list = self.device_list.revoke_device(&self.identity, target)?;
+        let new_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| P2pError::Format("epoch overflow".into()))?;
+        self.device_list = next_list.clone();
+        self.epoch = new_epoch;
+        self.root_key = new_root_key;
+        self.vault_key = new_vault_key;
+        self.peer_contexts.remove(&target);
+        Ok(next_list)
     }
 
     pub fn item(&self, item_id: &[u8; 16]) -> Option<&ItemDoc<Value>> {
@@ -754,6 +1612,10 @@ impl SyncNode {
 
     pub fn item_count(&self) -> usize {
         self.items.len()
+    }
+
+    pub fn item_ids(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.items.keys()
     }
 
     pub fn create_item(
@@ -766,6 +1628,32 @@ impl SyncNode {
         let mut doc = ItemDoc::new(device);
         doc.update_field(device, field, value);
         self.items.insert(item_id, doc);
+        Ok(())
+    }
+
+    /// Insert or update a real model item field-by-field. Unchanged fields keep
+    /// their causal dots; the edit asserts that the item is active.
+    pub fn set_item(&mut self, item: &Item) -> Result<(), P2pError> {
+        item.validate()?;
+        let fields = item_to_fields(item)?;
+        let device = self.identity.device_id();
+        let item_id = item.id.to_bytes();
+        let doc = self
+            .items
+            .entry(item_id)
+            .or_insert_with(|| ItemDoc::new(device));
+        let mut changed = false;
+        for (name, value) in &fields {
+            let current = doc.field_values(name);
+            if current.len() == 1 && *current[0] == *value {
+                continue;
+            }
+            doc.update_field(device, name.clone(), value.clone());
+            changed = true;
+        }
+        if !changed && !doc.is_active() {
+            doc.restore(device);
+        }
         Ok(())
     }
 
@@ -784,6 +1672,16 @@ impl SyncNode {
         Ok(())
     }
 
+    /// Resolve a field conflict by choosing or entering one value.
+    pub fn resolve_field(
+        &mut self,
+        item_id: &[u8; 16],
+        field: &str,
+        value: Value,
+    ) -> Result<(), P2pError> {
+        self.set_field(item_id, field, value)
+    }
+
     pub fn delete_item(&mut self, item_id: &[u8; 16]) -> Result<(), P2pError> {
         let device = self.identity.device_id();
         let doc = self
@@ -792,6 +1690,99 @@ impl SyncNode {
             .ok_or_else(|| P2pError::Format("item not found".into()))?;
         doc.delete(device);
         Ok(())
+    }
+
+    pub fn restore_item(&mut self, item_id: &[u8; 16]) -> Result<(), P2pError> {
+        let device = self.identity.device_id();
+        let doc = self
+            .items
+            .get_mut(item_id)
+            .ok_or_else(|| P2pError::Format("item not found".into()))?;
+        doc.restore(device);
+        Ok(())
+    }
+
+    /// Names of fields with unresolved concurrent values, plus `lifecycle` for
+    /// a delete/edit conflict.
+    pub fn item_conflicts(&self, item_id: &[u8; 16]) -> Result<Vec<String>, P2pError> {
+        let doc = self
+            .items
+            .get(item_id)
+            .ok_or_else(|| P2pError::Format("item not found".into()))?;
+        let mut conflicts = Vec::new();
+        if doc.has_lifecycle_conflict() {
+            conflicts.push("lifecycle".to_owned());
+        }
+        for name in doc.field_names() {
+            if name == "updated_at" {
+                continue;
+            }
+            if doc.has_field_conflict(name) {
+                conflicts.push(name.clone());
+            }
+        }
+        conflicts.sort();
+        Ok(conflicts)
+    }
+
+    /// Materialize the current item state. Returns `Ok(None)` when the item was
+    /// deleted (or never existed) and an error when conflicts are unresolved.
+    pub fn item_model(&self, item_id: &[u8; 16]) -> Result<Option<Item>, P2pError> {
+        let Some(doc) = self.items.get(item_id) else {
+            return Ok(None);
+        };
+        if doc.is_deleted() {
+            return Ok(None);
+        }
+        if doc.has_lifecycle_conflict() {
+            return Err(P2pError::Conflict(
+                "item has an unresolved delete/edit conflict".into(),
+            ));
+        }
+        let mut values = BTreeMap::new();
+        for name in doc.field_names() {
+            let field_values = doc.field_values(name);
+            match field_values.len() {
+                0 => {}
+                1 => {
+                    values.insert(name.clone(), field_values[0].clone());
+                }
+                len => {
+                    // `updated_at` is non-critical metadata and merged
+                    // deterministically by picking the newest timestamp.
+                    if name == "updated_at" {
+                        let newest = field_values
+                            .iter()
+                            .filter_map(|value| match value {
+                                Value::Int(ts) => Some(*ts),
+                                _ => None,
+                            })
+                            .max();
+                        if let Some(ts) = newest {
+                            values.insert(name.clone(), Value::Int(ts));
+                            continue;
+                        }
+                    }
+                    return Err(P2pError::Conflict(format!(
+                        "field {name:?} has {len} concurrent values"
+                    )));
+                }
+            }
+        }
+        let item = fields_to_item(ItemId::from_bytes(*item_id), &values)?;
+        Ok(Some(item))
+    }
+
+    /// Materialize all active, conflict-free items (used to update a local
+    /// vault from the sync state).
+    pub fn resolved_items(&self) -> Result<Vec<Item>, P2pError> {
+        let mut items = Vec::new();
+        for item_id in self.items.keys() {
+            if let Some(item) = self.item_model(item_id)? {
+                items.push(item);
+            }
+        }
+        Ok(items)
     }
 
     fn record_aad(&self, item_id: &[u8; 16], sealed: &SealedBytes) -> Result<Vec<u8>, P2pError> {
@@ -810,9 +1801,6 @@ impl SyncNode {
         let doc_bytes = encode_item_doc(doc)?;
         let context = self.epoch_context()?;
         let aad_header = {
-            // Encrypt with the VaultKey-derived record key; AAD binds routing
-            // metadata and item id. The sealed bytes are then added to the
-            // signed envelope.
             let mut aad = Vec::new();
             aad.extend_from_slice(FORMAT_SYNC_RECORD.as_bytes());
             aad.push(0);
@@ -861,6 +1849,20 @@ impl SyncNode {
         Ok(cbor::encode(&value)?)
     }
 
+    /// Resolve the bundle sender against the current active device list and
+    /// import it. Fails for revoked/unknown senders, wrong epochs or tampered
+    /// records.
+    pub fn import_bundle_from_peer(&mut self, bundle_bytes: &[u8]) -> Result<usize, P2pError> {
+        let header = inspect_bundle(bundle_bytes)?;
+        let identity = self
+            .device_list
+            .get(&header.sender)
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .map(|entry| entry.identity.clone())
+            .ok_or_else(|| P2pError::Format("sender is not an active device".into()))?;
+        self.import_bundle(bundle_bytes, &identity)
+    }
+
     /// Import a bundle from a known peer. Every record must be signed by that
     /// peer, belong to the same vault/epoch, decrypt and pass validation. On
     /// any invalid record the import fails before merging any item.
@@ -870,9 +1872,11 @@ impl SyncNode {
         from_peer: &DevicePublicIdentity,
     ) -> Result<usize, P2pError> {
         let expected_peer = self
-            .peers
-            .get(&from_peer.device_id)
-            .ok_or_else(|| P2pError::Format("sender is not a registered peer".into()))?;
+            .device_list
+            .get(&from_peer.device_id())
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .map(|entry| &entry.identity)
+            .ok_or_else(|| P2pError::Format("sender is not an active device".into()))?;
         if expected_peer != from_peer {
             return Err(P2pError::Signature);
         }
@@ -892,7 +1896,7 @@ impl SyncNode {
                 "sync bundle belongs to a different vault or epoch".into(),
             ));
         }
-        if sender != from_peer.device_id {
+        if sender != from_peer.device_id() {
             return Err(P2pError::Format("sync bundle sender mismatch".into()));
         }
         let record_values = expect_array(bundle.required("records")?, "bundle.records")?;
@@ -901,7 +1905,6 @@ impl SyncNode {
         let context = self.epoch_context()?;
         let key = derive_subkey(&self.vault_key, &context, "sync-record")?;
 
-        // Verify/decrypt all records first, then merge atomically in memory.
         let mut parsed = Vec::with_capacity(record_values.len());
         for record_bytes in record_values {
             let record_bytes = expect_bytes(record_bytes, "bundle.records[]")?;
@@ -949,6 +1952,12 @@ impl SyncNode {
             parsed.push((item_id, doc));
         }
 
+        // Track what the peer has seen for tombstone pruning.
+        for (_, doc) in &parsed {
+            let entry = self.peer_contexts.entry(sender).or_default();
+            *entry = entry.merge(doc.context());
+        }
+
         let mut merged = 0usize;
         for (item_id, incoming) in parsed {
             let new_doc = match self.items.get(&item_id) {
@@ -961,184 +1970,86 @@ impl SyncNode {
         Ok(merged)
     }
 
-    /// Complete an in-memory two-node sync: both nodes learn each other's
-    /// public identities, exchange bundles, verify, decrypt and merge.
+    /// Complete an in-memory two-node sync: reconcile device lists and epochs
+    /// (including key grants/snapshots for stale active devices), then exchange
+    /// bundles, verify, decrypt and merge.
     pub fn sync_with(&mut self, peer: &mut SyncNode) -> Result<(), P2pError> {
-        let self_public = self.identity.public_identity();
-        let peer_public = peer.identity.public_identity();
-        self.register_peer(&peer_public)?;
-        peer.register_peer(&self_public)?;
+        // Reconcile device lists; a revoked device or same-revision fork fails.
+        if self.device_list.revision() > peer.device_list.revision() {
+            let list = self.device_list.clone();
+            peer.apply_device_list(&list)?;
+        } else if peer.device_list.revision() > self.device_list.revision() {
+            let list = peer.device_list.clone();
+            self.apply_device_list(&list)?;
+        } else if self.device_list.digest()? != peer.device_list.digest()? {
+            return Err(P2pError::Format(
+                "device list fork at the same revision".into(),
+            ));
+        }
+        if !self.device_list.is_active(&self.device_id())
+            || !self.device_list.is_active(&peer.device_id())
+        {
+            return Err(P2pError::Format(
+                "device is not active in the device list".into(),
+            ));
+        }
+
+        // Reconcile epochs. A stale active device receives the new list, a key
+        // grant and the current snapshot and replaces its old-epoch state.
+        if self.epoch > peer.epoch {
+            let grant = self.key_grant_for(peer.device_id())?;
+            let snapshot = self.export_bundle()?;
+            let list = self.device_list.clone();
+            peer.apply_epoch_update(&list, &grant, &snapshot)?;
+        } else if peer.epoch > self.epoch {
+            let grant = peer.key_grant_for(self.device_id())?;
+            let snapshot = peer.export_bundle()?;
+            let list = peer.device_list.clone();
+            self.apply_epoch_update(&list, &grant, &snapshot)?;
+        }
+
         let self_bundle = self.export_bundle()?;
         let peer_bundle = peer.export_bundle()?;
+        let self_public = self.identity.public_identity();
+        let peer_public = peer.identity.public_identity();
         self.import_bundle(&peer_bundle, &peer_public)?;
         peer.import_bundle(&self_bundle, &self_public)?;
         Ok(())
     }
+
+    /// Remove deleted tombstones once every active other device has been seen
+    /// to cover the tombstone's causal context. Returns the number removed.
+    pub fn prune_tombstones(&mut self) -> usize {
+        let other_active: Vec<DeviceId> = self
+            .device_list
+            .active_identities()
+            .map(|identity| identity.device_id())
+            .filter(|id| *id != self.device_id())
+            .collect();
+        let mut removed = 0usize;
+        self.items.retain(|_, doc| {
+            if !doc.is_deleted() {
+                return true;
+            }
+            let context = doc.context();
+            let seen_by_all = other_active.iter().all(|peer| {
+                let Some(peer_ctx) = self.peer_contexts.get(peer) else {
+                    return false;
+                };
+                context
+                    .iter()
+                    .all(|(device, counter)| peer_ctx.get(device) >= *counter)
+            });
+            if seen_by_all {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_roundtrip_and_self_certification() {
-        let device = DeviceIdentity::generate().unwrap();
-        let public = device.public_identity();
-        assert_eq!(public.device_id(), device.device_id());
-        let public_bytes = public.to_bytes();
-        let restored = DevicePublicIdentity::from_bytes(&public_bytes).unwrap();
-        assert_eq!(restored, public);
-
-        let secret_bytes = device.to_bytes();
-        let restored_secret = DeviceIdentity::from_bytes(&secret_bytes).unwrap();
-        assert_eq!(restored_secret.device_id(), device.device_id());
-
-        let sig = device.sign("test", b"message");
-        public.verify("test", b"message", &sig).unwrap();
-        assert!(public.verify("other", b"message", &sig).is_err());
-        assert_eq!(format!("{device:?}"), "DeviceIdentity([REDACTED])");
-    }
-
-    #[test]
-    fn pairing_sas_and_vault_key_transfer() {
-        let inviter = DeviceIdentity::generate().unwrap();
-        let joiner = DeviceIdentity::generate().unwrap();
-        let inviter_offer = PairingOffer::create(&inviter).unwrap();
-        let joiner_offer = PairingOffer::create(&joiner).unwrap();
-
-        let sas_inviter = pairing_sas(&inviter_offer, &joiner_offer).unwrap();
-        let sas_joiner = pairing_sas(&inviter_offer, &joiner_offer).unwrap();
-        assert_eq!(sas_inviter.len(), 8);
-        assert_eq!(sas_inviter, sas_joiner);
-
-        // Offers survive wire encoding and signature verification.
-        let inviter_offer2 = PairingOffer::from_bytes(&inviter_offer.to_bytes().unwrap()).unwrap();
-        let joiner_offer2 = PairingOffer::from_bytes(&joiner_offer.to_bytes().unwrap()).unwrap();
-        assert_eq!(
-            pairing_sas(&inviter_offer2, &joiner_offer2).unwrap(),
-            sas_inviter
-        );
-
-        let vault_key = SymmetricKey::generate().unwrap();
-        let bundle = PairingBundle::create(&inviter_offer, &joiner_offer, &vault_key).unwrap();
-        let bundle_bytes = bundle.to_bytes().unwrap();
-        let reopened = PairingBundle::from_bytes(&bundle_bytes).unwrap();
-        let transferred = reopened.open(&joiner).unwrap();
-        assert_eq!(transferred.as_bytes(), vault_key.as_bytes());
-
-        // A third device cannot open the bundle; tampering with the offer fails.
-        let stranger = DeviceIdentity::generate().unwrap();
-        assert!(reopened.open(&stranger).is_err());
-        let mut tampered = bundle_bytes.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0x01;
-        let tampered_result = PairingBundle::from_bytes(&tampered).and_then(|b| b.open(&joiner));
-        assert!(tampered_result.is_err());
-    }
-
-    #[test]
-    fn item_doc_serialization_roundtrip() {
-        let device = DeviceIdentity::generate().unwrap();
-        let id = device.device_id();
-        let mut doc = ItemDoc::new(id);
-        doc.update_field(id, "title", Value::text("Hello"));
-        let encoded = encode_item_doc(&doc).unwrap();
-        let decoded = decode_item_doc(&encoded).unwrap();
-        assert_eq!(decoded, doc);
-    }
-
-    #[test]
-    fn two_nodes_sync_merge_conflicts_and_resolve() {
-        let inviter = DeviceIdentity::generate().unwrap();
-        let joiner = DeviceIdentity::generate().unwrap();
-        let vault_key = SymmetricKey::generate().unwrap();
-        let vault_id = [0x42u8; 16];
-
-        let mut alice = SyncNode::new(inviter, vault_key.clone(), vault_id, 0);
-        let mut bob = SyncNode::new(joiner, vault_key, vault_id, 0);
-        let item_id = [0x01u8; 16];
-
-        alice
-            .create_item(item_id, "title", Value::text("Example"))
-            .unwrap();
-        alice
-            .set_field(&item_id, "password", Value::text("alice-pw"))
-            .unwrap();
-        alice.sync_with(&mut bob).unwrap();
-        assert_eq!(bob.item_count(), 1);
-        assert_eq!(
-            bob.item(&item_id).unwrap().field_values("password"),
-            vec![&Value::text("alice-pw")]
-        );
-
-        // Concurrent offline edits on the same field.
-        alice
-            .set_field(&item_id, "password", Value::text("alice-new"))
-            .unwrap();
-        bob.set_field(&item_id, "password", Value::text("bob-new"))
-            .unwrap();
-        alice.sync_with(&mut bob).unwrap();
-
-        let mut alice_values: Vec<String> = alice
-            .item(&item_id)
-            .unwrap()
-            .field_values("password")
-            .into_iter()
-            .map(|v| match v {
-                Value::Text(text) => text.clone(),
-                _ => panic!("expected text"),
-            })
-            .collect();
-        alice_values.sort();
-        assert_eq!(alice_values, vec!["alice-new", "bob-new"]);
-        assert_eq!(alice.item(&item_id).unwrap(), bob.item(&item_id).unwrap());
-
-        // Bob resolves the conflict; a final sync removes it on both sides.
-        bob.set_field(&item_id, "password", Value::text("resolved"))
-            .unwrap();
-        alice.sync_with(&mut bob).unwrap();
-        for node in [&alice, &bob] {
-            let doc = node.item(&item_id).unwrap();
-            assert!(!doc.has_field_conflict("password"));
-            assert_eq!(doc.field_values("password"), vec![&Value::text("resolved")]);
-        }
-    }
-
-    #[test]
-    fn import_rejects_unknown_sender_and_tampered_bundles() {
-        let alice_id = DeviceIdentity::generate().unwrap();
-        let bob_id = DeviceIdentity::generate().unwrap();
-        let mallory_id = DeviceIdentity::generate().unwrap();
-        let vault_key = SymmetricKey::generate().unwrap();
-        let mut alice = SyncNode::new(alice_id, vault_key.clone(), [1u8; 16], 0);
-        let mut bob = SyncNode::new(bob_id, vault_key, [1u8; 16], 0);
-        alice
-            .create_item([9u8; 16], "title", Value::text("secret"))
-            .unwrap();
-        bob.register_peer(&alice.public_identity()).unwrap();
-
-        let bundle = alice.export_bundle().unwrap();
-        // Unknown sender identity is rejected.
-        assert!(
-            bob.import_bundle(&bundle, &mallory_id.public_identity())
-                .is_err()
-        );
-        // Tampering with the bundle is rejected.
-        let mut tampered = bundle.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0x01;
-        assert!(
-            bob.import_bundle(&tampered, &alice.public_identity())
-                .is_err()
-        );
-        assert_eq!(bob.item_count(), 0);
-
-        // The untampered bundle imports and decrypts.
-        assert_eq!(
-            bob.import_bundle(&bundle, &alice.public_identity())
-                .unwrap(),
-            1
-        );
-        assert_eq!(bob.item_count(), 1);
-    }
-}
+mod tests;

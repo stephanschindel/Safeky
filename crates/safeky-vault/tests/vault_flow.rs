@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! End-to-end tests for the encrypted local vault.
 
+use safeky_crypto::aead::SymmetricKey;
 use safeky_crypto::kdf::Argon2Params;
 use safeky_model::{Folder, FolderId, Item, ItemId, ItemKind, LoginData, Totp, TotpAlgorithm};
-use safeky_vault::{RecoveryCode, VaultError, VaultFile};
+use safeky_vault::{RecoveryCode, VaultError, VaultFile, VaultId};
 
 fn fast_params() -> Argon2Params {
     // Minimum-ish Argon2id cost for fast unit tests. Production defaults are
@@ -259,4 +260,92 @@ fn invalid_meta_and_record_variants_are_rejected() {
         login.totp.as_mut().unwrap().digits = 5;
     }
     assert!(matches!(unlocked.add_item(bad), Err(VaultError::Model(_))));
+}
+
+#[test]
+fn sync_keys_rotation_and_paired_vault_restore() {
+    let params = fast_params();
+    let passphrase = b"correct horse battery staple";
+    let (file, recovery) = VaultFile::create(passphrase, "Vault", params).unwrap();
+    let mut unlocked = file.unlock(passphrase).unwrap();
+    unlocked
+        .add_item(sample_login(1, "Before rotation", "pw-1"))
+        .unwrap();
+
+    let keys = unlocked.sync_keys();
+    assert_eq!(keys.epoch(), 0);
+    assert_eq!(keys.vault_id(), unlocked.vault_id());
+    assert!(format!("{keys:?}").contains("[REDACTED]"));
+
+    // Rotation advances the epoch, replaces both keys and rewraps the recovery
+    // code for the new RootKey. The old VaultKey no longer opens the new seal.
+    let old_vault_key = keys.vault_key().clone();
+    let new_root = SymmetricKey::generate().unwrap();
+    let new_vault = SymmetricKey::generate().unwrap();
+    unlocked
+        .rotate_keys(
+            1,
+            new_root.clone(),
+            new_vault.clone(),
+            passphrase,
+            &recovery,
+            params,
+        )
+        .unwrap();
+    unlocked
+        .add_item(sample_login(2, "After rotation", "pw-2"))
+        .unwrap();
+    let sealed = unlocked.seal().unwrap();
+    assert_eq!(sealed.epoch(), 1);
+
+    let reloaded = VaultFile::from_bytes(&sealed.to_bytes().unwrap()).unwrap();
+    let mut unlocked2 = reloaded.unlock(passphrase).unwrap();
+    assert_eq!(unlocked2.epoch(), 1);
+    assert_eq!(
+        unlocked2.sync_keys().root_key().as_bytes(),
+        new_root.as_bytes()
+    );
+    assert_eq!(
+        unlocked2.sync_keys().vault_key().as_bytes(),
+        new_vault.as_bytes()
+    );
+    assert!(unlocked2.get_item(&ItemId::from_bytes([1; 16])).is_some());
+    assert_ne!(old_vault_key.as_bytes(), new_vault.as_bytes());
+    // The recovery code stays valid because it was rewrapped for the new RootKey.
+    assert!(reloaded.unlock_with_recovery(&recovery).is_ok());
+    assert!(
+        unlocked2
+            .rotate_keys(1, new_root, new_vault, passphrase, &recovery, params)
+            .is_err()
+    );
+
+    // A newly paired device starts from paired keys, a fresh local passphrase
+    // and a fresh recovery code, and keeps the vault id and epoch.
+    let paired_id = VaultId::from_bytes([0x44; 16]);
+    let paired_root = SymmetricKey::generate().unwrap();
+    let paired_vault = SymmetricKey::generate().unwrap();
+    let (paired_file, paired_recovery) = VaultFile::from_paired(
+        b"new device passphrase",
+        "Joiner",
+        paired_id,
+        3,
+        paired_root.clone(),
+        paired_vault.clone(),
+        vec![sample_login(3, "Synced", "pw-3")],
+        params,
+    )
+    .unwrap();
+    assert_eq!(paired_file.vault_id(), paired_id);
+    assert_eq!(paired_file.epoch(), 3);
+    let joined = paired_file.unlock(b"new device passphrase").unwrap();
+    assert_eq!(
+        joined.sync_keys().root_key().as_bytes(),
+        paired_root.as_bytes()
+    );
+    assert_eq!(
+        joined.sync_keys().vault_key().as_bytes(),
+        paired_vault.as_bytes()
+    );
+    assert_eq!(joined.items().count(), 1);
+    assert!(paired_file.unlock_with_recovery(&paired_recovery).is_ok());
 }

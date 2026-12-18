@@ -2,9 +2,9 @@
 
 # Safeky – P2P-Sync-Protokoll (Entwurf)
 
-- **Status:** Entwurf v0.1 – nicht implementiert, Review ausstehend
+- **Status:** Entwurf v0.2 – Kern und Transport in M3 implementiert, externe Protokoll-/Krypto-Prüfung ausstehend
 - **Stand:** 18. Dezember 2026
-- **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`ROADMAP.md`](ROADMAP.md)
+- **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`ROADMAP.md`](ROADMAP.md), [`ADR-0006`](adr/0006-pairing-device-list-revocation.md), [`ADR-0007`](adr/0007-relay-discovery-strategy.md)
 
 Dieses Dokument beschreibt das geplante Sync- und Pairing-Protokoll für die direkte P2P-Synchronisation zwischen gepaarten Geräten. Es ist ein logischer Entwurf; Wire-Format, CBOR-Schemata und Testvektoren werden in M1/M3 eingefroren.
 
@@ -250,14 +250,27 @@ trait SyncTransport {
 - Relays sind reine Paketweiterleiter; sie terminieren keine Vault-Verschlüsselung und speichern nichts.
 - Discovery-Ergebnisse sind unverbindliche Hinweise; die Authentifizierung erfolgt immer über die gepaarten Geräteschlüssel.
 
-## 9. Offene Fragen (M0/M3)
+## 9. Umsetzungsstand (M3) und Abweichungen vom ursprünglichen Entwurf
 
-1. **State-Digest vs. kausale Zusammenfassung:** Reicht der keyed Digest, oder soll zusätzlich der Version Vector übertragen werden, um Manipulationen und Kollisionen robuster zu erkennen?
-2. **Geräteliste als CRDT:** Wie werden gleichzeitige Aufnahmen und Widerrufe verschiedener Geräte zusammengeführt, ohne dass ein ungültiger Zustand entsteht?
-3. **Epochen-Kollision:** Regel für gleichzeitig erzeugte Epochen mit derselben Nummer.
-4. **Pairing-Format:** Exakte QR-/Dateistruktur, Commitment-Reveal, SAS-Ableitung und Ablaufzeiten.
-5. **Transport:** `iroh` oder `libp2p`; Verhalten hinter CGNAT, IPv6, restriktiven Firmennetzen und auf Android.
-6. **Relay-Betrieb:** Standard-Relay, Selfhosting, Konfiguration und Transparenz.
-7. **Große Vaults:** Chunking, Merkle-Bäume, Speicherbedarf bei vielen Anhängen.
-8. **Gleichzeitige lokale Änderungen während des Syncs:** genaue Queue- und Transaktionssemantik.
-9. **Wiederherstellung:** Verhalten, wenn ein Gerät mit einer älteren, aber formal gültigen Geräteliste zurückkehrt.
+Der M3-Kern ist in [`../crates/safeky-p2p`](../crates/safeky-p2p/src/lib.rs) und [`../crates/safeky-p2p-iroh`](../crates/safeky-p2p-iroh/src/lib.rs) implementiert. Verbindliche Detailentscheidungen stehen in [ADR-0006](adr/0006-pairing-device-list-revocation.md) und [ADR-0007](adr/0007-relay-discovery-strategy.md). Die wichtigsten Konkretisierungen:
+
+- **Pairing:** Signierte `PairingOffer`s mit Gerätename, Ablaufzeit und Relay-Hinweisen; 8-stelliger SAS aus beiden Angeboten; hybrid verschlüsseltes und signiertes `PairingBundle` mit RootKey, VaultKey, Epoche und signierter Geräteliste (AAD bindet Transkript und Listen-Digest); Einladung als Text-/QR-fähiger Block `safeky-invite-v1`; Pairing über iroh ALPN `safeky-pair/1` mit Bestätigung auf beiden Geräten und einmaliger Auslieferung. Das Bundle enthält zusätzlich den RootKey (nicht nur den VaultKey), damit ein neues Gerät seinen lokalen Vault vollständig aufsetzen kann.
+- **Geräteliste:** Monotone, signierte Liste mit Revision als Trust Anchor (kein CRDT in v1.0); Widerruf ist monoton, Reaktivierung/Entfernung ausgeschlossen, gleiche Revision mit abweichendem Digest wird als Fork abgelehnt. Details siehe ADR-0006.
+- **Widerruf:** Neue Epoche, Rotation von RootKey/VaultKey/ItemKeys im Vault (`UnlockedVault::rotate_keys`), Key-Transfer als signierter `EpochKeyGrant` (hybrides KEM, gebunden an Listen-Digest) plus Snapshot an verbleibende aktive Geräte. Stale aktive Geräte mergen keine alten Epochendaten; widerrufene Geräte werden abgelehnt. Gleichzeitige Epochenrotationen werden erkannt, aber nicht automatisch verhandelt.
+- **Item-Modell:** `safeky-model::Item`-Felder und typspezifische Unterfelder werden als eigene Multi-Value-Register geführt; `updated_at` wird deterministisch als größter Zeitstempel gemergt, alle anderen Felder und der Lifecycle bleiben konfliktfähig. `Null` repräsentiert fehlende optionale Felder. Ungelöste Konflikte liefern `P2pError::Conflict` und werden über `resolve_field`, `restore_item`, `delete_item` aufgelöst.
+- **Transport:** `iroh` 1.7 mit `presets::Minimal`, explizit konfigurierten Custom-Relays oder deaktiviertem Relay, mDNS-Lookup über `iroh-mdns-address-lookup` (Dienstname `safeky-sync`), kein `N0`-Preset. Sync über ALPN `safeky-sync/1` mit Gerätelisten-Update, Key-Grant/Snapshot bei Epochenunterschied und Fehlerrahmen. Relay-only-Betrieb wurde mit einem lokal gestarteten `iroh-relay` getestet; echte Cross-NAT-/CGNAT-Feldtests stehen aus.
+- **Persistenz:** Verschlüsselter SQLite-Store (`save_sqlite`/`load_sqlite`) mit Root-Key-Verifier, verschlüsselter Geräteidentität und ItemDocs; Geräteliste öffentlich gespeichert und signiert. RootKey/VaultKey werden nie in der Datenbank abgelegt. `peer_contexts` für Tombstone-Bereinigung werden im Speicher geführt und nach Neustart aus neuen Bundles wieder aufgebaut.
+- **CLI-Referenzfluss (Entwurf):** `safeky sync-init`, `sync-invite`, `sync-join`, `sync-now`, `devices`, `revoke` verbinden Vault, SQLite-Store, Pairing und iroh-Transport. Die GUI-/Tray-Integration folgt mit der Desktop-App (M2).
+
+## 10. Offene Fragen (M0/M3)
+
+1. **State-Digest vs. kausale Zusammenfassung:** Aktuell werden vollständige Bundles ausgetauscht (kein Delta-Summary mit State-Digest). Delta-Erkennung, Chunking und Merkle-Bäume bleiben für große Vaults offen.
+2. **Geräteliste als CRDT:** In v1.0 bewusst nicht umgesetzt; gleichzeitige Änderungen erzeugen einen Fork, der manuell aufgelöst werden muss (ADR-0006).
+3. **Epochen-Kollision:** Wird erkannt, aber nicht automatisch verhandelt; manuelle Wiederherstellung nötig (ADR-0006).
+4. **Pairing-Format:** Konkretisiert in ADR-0006/v0.2. Offen: Commitment-Reveal vor der SAS-Anzeige (Grinding-Schutz), formale QR-Code-Struktur und UI-Texte; aktuell zeigt der Inviter die SAS erst nach Erhalt des Joiner-Angebots an und bestätigt lokal.
+5. **Transport:** `iroh` 1.7 gewählt (ADR-0005); Verhalten hinter CGNAT, IPv6, restriktiven Firmennetzen und auf Android ist noch nicht real gemessen.
+6. **Relay-Betrieb:** Kein Standard-Relay; Nutzer konfigurieren eigene Relays (ADR-0007). Selfhosting-Dokumentation, TLS/Zugriffskontrolle und Metadatenminimierung stehen aus.
+7. **Große Vaults:** Vollständige Bundles pro Sync; Chunking, Merkle-Bäume, Speicherbedarf bei vielen Anhängen und Attachments-Blobs sind offen.
+8. **Gleichzeitige lokale Änderungen während des Syncs:** Sync arbeitet mit einem Snapshot des lokalen Zustands; Transaktions-/Outbox-Semantik für parallele lokale Edits während eines laufenden Syncs ist noch zu schärfen.
+9. **Wiederherstellung:** Verhalten, wenn ein Gerät mit einer älteren, aber formal gültigen Geräteliste zurückkehrt: Stale Listen werden abgelehnt; ein Gerät mit älterer Epoche erhält Liste, Grant und Snapshot (ADR-0006). Backup-Restore-Ablauf bleibt M2/M7-Thema.
+10. **Pairing-UI und Tray-Agent:** Protokoll und CLI-Referenzfluss stehen; die Endnutzer-Oberfläche (QR-Anzeige, SAS-Bestätigung, Geräteliste, Konflikt-UI, „Jetzt synchronisieren“) folgt mit der Desktop-/Mobile-App.

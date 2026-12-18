@@ -23,18 +23,18 @@ There is no CI workflow, rustfmt config, or clippy config in the repo; `cargo te
   - `spikes/tauri-tray`: `npm install`, then `npx tauri build --debug` from that directory. Requires `src-tauri/icons/icon.ico` (generate with `npx tauri icon app-icon.png` if regenerating icons).
   - `spikes/passkey-chrome`: manually load `spikes/passkey-chrome/extension` in Chrome and serve `test-rp.html` via `http://localhost`, not `file://`.
 - No iOS/macOS/Android apps exist yet. `safeky-wasm` and `safeky-ffi` appear in architecture docs but are not implemented.
-- `safeky-p2p`: sync core (device identity, signed pairing offers, SAS, hybrid-KEM VaultKey transfer, signed/encrypted sync bundles, two-node `SyncNode::sync_with`, encrypted SQLite persistence via `SyncNode::save_sqlite`/`load_sqlite` with bundled rusqlite).
-- `safeky-p2p-iroh`: `iroh` transport adapter (local/direct mode: `IrohSyncNode::bind_local`, `sync_with`, bundle exchange over ALPN `safeky-sync/1`). Discovery, relay-configured production preset, pairing over transport and real cross-network tests are still open.
+- `safeky-p2p`: sync core (device identity, signed time-limited pairing offers with relay hints, 8-digit SAS, signed pairing bundle carrying RootKey/VaultKey/epoch/device list, monotone signed `DeviceList`, `EpochKeyGrant` with hybrid-KEM and list binding, revocation with epoch rotation and rollback, `safeky-model::Item` mapping with field/lifecycle conflicts, tombstone pruning, signed/encrypted sync bundles, 3-device in-memory sync, encrypted SQLite persistence via `SyncNode::save_sqlite`/`load_sqlite` with root-key verifier; RootKey/VaultKey are never stored). See `docs/adr/0006-pairing-device-list-revocation.md`.
+- `safeky-p2p-iroh`: `iroh` transport adapter (`presets::Minimal`, disabled or explicit custom relays, mDNS lookup `safeky-sync`, no `N0` preset; sync over ALPN `safeky-sync/1` with list updates and stale-epoch key grants/snapshots; pairing over ALPN `safeky-pair/1` with invite text/QR, SAS confirmation on both sides and one-time bundle). Local tests cover pairing, revocation/stale grant, relay-only sync with an in-process relay and MemoryLookup discovery; real cross-NAT field tests, UI/tray integration and external review are still open. See `docs/adr/0007-relay-discovery-strategy.md`.
 
 ## Core crate map
 
 - `safeky-crypto`: draft XChaCha20-Poly1305, Argon2id/HKDF, hybrid KEM (X25519 + ML-KEM-768), hybrid signatures (Ed25519 + ML-DSA-65). Not production-ready/audited; hybrid combiners are isolated in `hybrid_kem.rs` and `hybrid_sig.rs`.
 - `safeky-model`: strict canonical CBOR profile and item/folder schema v1. Wire format is specified in `docs/vault-format.md`.
-- `safeky-vault`: single-file `.safeky` encrypted container (passphrase/recovery wrapping, RootKey/VaultKey/ItemKeys). Not the sync format; every save rewrites and re-encrypts the entire container.
+- `safeky-vault`: single-file `.safeky` encrypted container (passphrase/recovery wrapping, RootKey/VaultKey/ItemKeys) with sync hooks `sync_keys`, `rotate_keys`, `from_paired`, `replace_items`. Not the sync format; every save rewrites and re-encrypts the entire container.
 - `safeky-sync`: dependency-free causal multi-value-register merge logic; no I/O or serialization yet.
 - `safeky-import` / `safeky-export`: Bitwarden JSON, flexible CSV, KeePass KDBX (password/keyfile), and 1Password 1PUX; plaintext export plus warnings. The 1PUX test uses `crates/safeky-import/tests/fixtures/sample.1pux`; export tests use `safeky-import` as a dev-dependency for roundtrips.
 - `safeky-otp`: RFC 6238 TOTP / RFC 4226 HOTP.
-- `safeky-cli`: development-only local CLI.
+- `safeky-cli`: development-only CLI with local vault operations plus experimental M3 sync commands (`sync-init`, `sync-invite`, `sync-join`, `sync-now`, `devices`, `revoke`).
 
 ## Invariants and conventions
 

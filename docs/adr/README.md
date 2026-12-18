@@ -13,6 +13,8 @@ ADRs halten wichtige technische und organisatorische Entscheidungen nachvollzieh
 | [0003](0003-single-user-scope.md) | Persönlicher Vault für einen Eigentümer | Accepted | 2026-12-18 |
 | [0004](0004-gpl-3.0-or-later.md) | Lizenz GPL-3.0-or-later | Accepted | 2026-12-18 |
 | [0005](0005-p2p-transport-iroh.md) | P2P-Transport mit iroh | Accepted | 2026-12-18 |
+| [0006](0006-pairing-device-list-revocation.md) | Pairing, Geräteliste, Widerruf und Epochenregeln | Accepted | 2026-12-18 |
+| [0007](0007-relay-discovery-strategy.md) | Relay- und Discovery-Strategie ohne n0-Abhängigkeit | Accepted | 2026-12-18 |
 
 ## Vorgeschlagene nächste ADRs
 
@@ -21,11 +23,8 @@ Diese Entscheidungen sind noch offen und werden in M0 getroffen:
 | Thema | Bezug |
 |---|---|
 | Konkretes Merge-Modell und Konflikt-UI | [`sync-protocol.md`](../sync-protocol.md), [`safeky-sync`](../../crates/safeky-sync/src/lib.rs) |
-| Paarungsprotokoll und QR-/Dateiformate | [`sync-protocol.md`](../sync-protocol.md) |
-| Relay-Strategie und Selfhosting | M0, M3 |
 | Kanonische Serialisierung (deterministisches CBOR) | [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`crypto-spec.md`](../crypto-spec.md) |
 | Tauri-MSIX-Paketierung und macOS-App-Extension | M0-Spike, M6 |
-| Produktions-Preset für iroh (Relay-/Discovery-Konfiguration ohne n0-Abhängigkeit) | [`0005`](0005-p2p-transport-iroh.md), M3 |
 | Umgang mit asynchronem Sync („Briefkasten“) | Post-1.0 |
 | Audit-Partner und Budget | M7 |
 

@@ -33,7 +33,7 @@ Stand: 18. Dezember 2026
 | [`threat-model.md`](threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken | Entwurf v0.1, Review ausstehend |
 | [`vault-format.md`](vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Container, Grenzwerte, Golden Vector | Entwurf v0.1 |
 | [`import-export.md`](import-export.md) | Import-/Exportformate, Mapping, Sicherheitsregeln, offene Formate | Entwurf v0.1 |
-| [`adr/`](adr/README.md) | ADRs 0001–0005 akzeptiert; weitere Entscheidungen offen | laufend |
+| [`adr/`](adr/README.md) | ADRs 0001–0007 akzeptiert; weitere Entscheidungen offen | laufend |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md), [`../SECURITY.md`](../SECURITY.md) | Beiträge, DCO, Schwachstellenmeldung | Entwurf |
 
 ## 2. Was P2P konkret bedeutet
@@ -74,7 +74,7 @@ Die ausführliche Architekturbeschreibung steht in [`ARCHITECTURE.md`](ARCHITECT
 | Desktop | Tauri 2 mit Rust-Host; UI in TypeScript; Tray-Agent für Sync und Passkey-Broker; native Adapter für Windows-Passkey-Plugin und macOS-Credential-Provider |
 | Android | Kotlin + Jetpack Compose; Rust-Core per UniFFI; Autofill-Service, Credential Manager, BiometricPrompt/Keystore |
 | Browser-Extensions | TypeScript mit Manifest V3; Rust-Core als WebAssembly; Native-Messaging-Host für Desktop-Brücke; Chrome `webAuthenticationProxy` |
-| P2P-Transport | `iroh` 1.7 (ADR-0005); QUIC, NAT-Traversal und Relay-Fallback; Produktions-Preset ohne n0-Abhängigkeit; LAN-Discovery und Relay-Konfiguration folgen in M3 |
+| P2P-Transport | `iroh` 1.7 (ADR-0005, ADR-0007); QUIC, NAT-Traversal und Relay-Fallback; Produktions-Preset ohne n0-Abhängigkeit; LAN-Discovery (mDNS) und konfigurierbare Custom-Relays in `safeky-p2p-iroh` umgesetzt; echte Cross-NAT-Feldtests offen |
 | Lokaler Speicher | SQLite mit verschlüsselten Inhalten; Suchindex nur im Speicher nach dem Entsperren |
 | Backup | Verschlüsselter `.safeky`-Container; manuell oder optional geplant in einem selbst gewählten Speicherort; Integritätsprüfung, Rotation und Restore-Ablauf |
 | Darstellung | Gemeinsame Design-Tokens; Farbschemata Hell, Dunkel, System und Hoher Kontrast für Desktop, Extensions und Android |
@@ -275,7 +275,7 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 **Status:** begonnen, M1-Exit noch nicht erreicht.
 
-- **Umgesetzt:** Root-Workspace ([`Cargo.toml`](../Cargo.toml)); [`safeky-sync`](../crates/safeky-sync/src/lib.rs) (kausales MV-Register, 11 Tests); [`safeky-crypto`](../crates/safeky-crypto/src/lib.rs) als Entwurf (AEAD, Argon2id/HKDF, Hybrid-KEM, Hybrid-Signatur, 26 Tests, Desktop-Benchmark); [`safeky-model`](../crates/safeky-model/src/lib.rs) (kanonisches CBOR, Item-/Ordner-Payloads v1, 18 Tests + Doc-Test, Golden Vector); [`safeky-vault`](../crates/safeky-vault/src/lib.rs) (Single-File-Container, RootKey/VaultKey/ItemKeys, Recovery-Code, 7 Unit- + 6 Integrationstests); [`safeky-otp`](../crates/safeky-otp/src/lib.rs) (RFC-6238-TOTP/RFC-4226-HOTP, 6 Tests); [`safeky-cli`](../crates/safeky-cli/src/main.rs) (interaktives Entwicklungs-CLI `safeky`: init, add-login, add-note, list, show, totp, delete, import, export, reset-passphrase). Details in [`vault-format.md`](vault-format.md). `clippy -D warnings` und `fmt --check` sauber.
+- **Umgesetzt:** Root-Workspace ([`Cargo.toml`](../Cargo.toml)); [`safeky-sync`](../crates/safeky-sync/src/lib.rs) (kausales MV-Register, 11 Tests); [`safeky-crypto`](../crates/safeky-crypto/src/lib.rs) als Entwurf (AEAD, Argon2id/HKDF, Hybrid-KEM, Hybrid-Signatur, 26 Tests, Desktop-Benchmark); [`safeky-model`](../crates/safeky-model/src/lib.rs) (kanonisches CBOR, Item-/Ordner-Payloads v1, 18 Tests + Doc-Test, Golden Vector); [`safeky-vault`](../crates/safeky-vault/src/lib.rs) (Single-File-Container, RootKey/VaultKey/ItemKeys, Recovery-Code, Sync-Schlüssel-Hooks, 7 Unit- + 7 Integrationstests); [`safeky-otp`](../crates/safeky-otp/src/lib.rs) (RFC-6238-TOTP/RFC-4226-HOTP, 6 Tests); [`safeky-cli`](../crates/safeky-cli/src/main.rs) (interaktives Entwicklungs-CLI `safeky`: init, add-login, add-note, list, show, totp, delete, import, export, reset-passphrase). Details in [`vault-format.md`](vault-format.md). `clippy -D warnings` und `fmt --check` sauber.
 - Vault-Format v1: Payload-Schema, CBOR-Profil, AAD-Konstruktion und Single-File-Container umgesetzt. **Offen:** Sync-Metadaten, Device-Signaturen, Gerätewiderruf/Epochenrotation, Attachments-Blobs, Format-Freeze.
 - Lokaler verschlüsselter Store: Single-File-Container mit vollständiger Neuverschlüsselung bei jedem Speichern umgesetzt. **Offen:** inkrementeller SQLite-Record-Store, Item-Historie, Auto-Lock-Grundlagen, Schutz vor Abstürzen bei parallelen Instanzen.
 - Testvektoren: Golden Vector für Item-Payload vorhanden; **offen:** Container-/Record-Golden-Vectors, Property-Tests, Fuzzing, Import-/Export-Tests.
@@ -300,19 +300,14 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 ### M3 – P2P-Sync, Paarung und Geräteverwaltung
 
-**Status:** begonnen – Sync-Kern im Speicher umgesetzt, Netzwerk-Transport und persistenter Store offen.
+**Status:** Kern, Transport, Geräteverwaltung und CLI-Referenzfluss umgesetzt; Endnutzer-UI/Tray-Integration (setzt M2 voraus) und echte Cross-NAT-Feldtests bleiben offen. Details: ADR-0006, ADR-0007, [`sync-protocol.md`](sync-protocol.md).
 
-- **Umgesetzt (M3-Kern):** [`safeky-p2p`](../crates/safeky-p2p/src/lib.rs) – Geräteidentität, signierte Pairing-Angebote + SAS, hybrider KEM-Transfer des VaultKeys, signierte/verschlüsselte Sync-Bundles, Zwei-Node-Sync mit Konfliktlösung im Speicher, verschlüsselte SQLite-Persistenz (`save_sqlite`/`load_sqlite` mit gebündeltem SQLite; Identität und ItemDocs nur als Ciphertext, VaultKey wird nie gespeichert); `safeky-sync` um Serialisierungs-Konstruktoren ergänzt. 6 Tests.
-- **Umgesetzt (M3-Transport, lokal):** [`safeky-p2p-iroh`](../crates/safeky-p2p-iroh/src/lib.rs) – `IrohSyncNode::bind_local`, `sync_with`, Bundle-Austausch über ALPN `safeky-sync/1`; Zwei-Node-Test über iroh im lokalen Direktmodus grün.
-- **Offen:** Discovery/Relay-Konfiguration und Produktions-Preset, Pairing über den Transport, Anbindung an echte `safeky-model`-Items und Vault-Schlüssel, Geräteliste/Widerruf mit Epochenrotation, persistente Pairing-UI, Netzwerksimulation/Chaos-Tests.
-- P2P-Transport, Discovery, Relay-Fallback.
-- Paarung per QR/SAS und Einladungsdatei; signierte Geräteliste.
-- Kausale Merge-Schicht, Konflikt-UI, Tombstones, Snapshots/Rest-Sync.
-- Gerätewiderruf mit Schlüsselrotation und Neuverschlüsselung.
-- Tray-Agent für Hintergrund-Sync; „Jetzt synchronisieren“-Ablauf.
-- Netzwerksimulationen und Chaos-Tests.
+- **Umgesetzt (Sync-Kern):** [`safeky-p2p`](../crates/safeky-p2p/src/lib.rs) – Geräteidentität, signierte, zeitlich begrenzte Pairing-Angebote mit Gerätename/Relay-Hinweisen, 8-stelliger SAS, hybrid verschlüsseltes und signiertes Pairing-Bundle mit RootKey/VaultKey/Epoche/Geräteliste, signierte monotone Geräteliste (`DeviceList`) als Trust Anchor, `EpochKeyGrant` mit hybridem KEM + Listenbindung, Widerruf mit Epochenrotation und atomarem Rollback, Item-Abbildung auf `safeky-model::Item` (feldweise Multi-Value-Register, Lifecycle-Konflikte, `updated_at`-Metadaten-Merge), Tombstone-Bereinigung, signierte/verschlüsselte Sync-Bundles, 3-Geräte-Offline-Edits/Löschungen/Konflikte, verschlüsselte SQLite-Persistenz (`save_sqlite`/`load_sqlite` mit Root-Key-Verifier, VaultKey/RootKey werden nie gespeichert). 15 Tests.
+- **Umgesetzt (Transport):** [`safeky-p2p-iroh`](../crates/safeky-p2p-iroh/src/lib.rs) – `EndpointConfig` mit `presets::Minimal`, deaktiviertem oder explizit konfiguriertem Custom-Relay, mDNS-Lookup (`safeky-sync`, `iroh-mdns-address-lookup`), kein `N0`-Preset; Sync über ALPN `safeky-sync/1` inkl. Gerätelisten-Update, Stale-Epoch-Key-Grant/Snapshot; Pairing über ALPN `safeky-pair/1` (Invite-Datei/QR-Text, SAS-Bestätigung beidseitig, einmaliges Bundle); Relay-only-Test mit lokalem `iroh-relay` und ohne Klartext im Bundle; Discovery-Test per MemoryLookup. 6 Tests.
+- **Umgesetzt (Vault-Anbindung):** [`safeky-vault`](../crates/safeky-vault/src/lib.rs) – `sync_keys()`, `rotate_keys(...)` (RootKey/VaultKey/Epoche, Neu-Wrap von Passphrase und Recovery-Code), `from_paired(...)`, `replace_items(...)`; [`safeky-cli`](../crates/safeky-cli/src/main.rs) – `sync-init`, `sync-invite`, `sync-join`, `sync-now`, `devices`, `revoke` (interaktiver Referenzfluss).
+- **Offen:** GUI-/Tray-Integration (QR-Anzeige, SAS-Dialog, Geräteliste, Konflikt-UI, „Jetzt synchronisieren“, Hintergrund-Agent) folgt mit der Desktop-App in M2; echte Cross-NAT-/CGNAT-/IPv6-/Android-Feldtests; Commitments vor SAS-Anzeige und Delta-/Chunking-Optimierung; externe Protokoll-/Krypto-Prüfung.
 
-**Exit:** Mindestens drei Geräte synchronisieren Offline-Edits, Löschungen und Konflikte ohne Datenverlust; Widerruf und Rotation funktionieren; Relay sieht keinen Klartext; Pairing ist für normale Nutzer verständlich.
+**Exit:** Kernkriterien erfüllt und getestet (drei Geräte synchronisieren Offline-Edits, Löschungen und Konflikte ohne Datenverlust; Widerruf/Rotation funktionieren; Relay-Test ohne Klartext; Pairing per SAS/CLI verständlich). Für die Endnutzer-Abnahme fehlen die UI-/Tray-Integration und echte Cross-NAT-Tests.
 
 ### M4 – Browser-Extensions
 
@@ -385,12 +380,14 @@ Bereits entschieden und in [`adr/`](adr/README.md) dokumentiert:
 - **ADR-0003:** Persönlicher Vault für einen Eigentümer
 - **ADR-0004:** Lizenz GPL-3.0-or-later
 - **ADR-0005:** P2P-Transport mit iroh (Produktions-Preset ohne n0-Abhängigkeit)
+- **ADR-0006:** Pairing, Geräteliste, Widerruf und Epochenregeln
+- **ADR-0007:** Relay- und Discovery-Strategie ohne n0-Abhängigkeit
 
 Noch offen:
 
-1. **Merge-Modell und Konflikt-UI:** Entwurf in [`sync-protocol.md`](sync-protocol.md) reviewen und als ADR festhalten; Referenzlogik in [`crates/safeky-sync`](../crates/safeky-sync/src/lib.rs) testen und erweitern.
-2. **Paarungsprotokoll:** QR-/Dateiformate, Commitment-Reveal, SAS-Ableitung; Entwurf in [`sync-protocol.md`](sync-protocol.md) konkretisieren.
-3. **Relay-/Discovery-Strategie:** Produktions-Preset für iroh, Standard-Relay, Selfhosting, LAN-Discovery, Umgang mit Metadaten.
+1. **Merge-Modell und Konflikt-UI:** Merge-Logik und feldweise Item-Abbildung sind implementiert und getestet; die Konflikt-UI (Desktop/Android/Extensions) fehlt noch.
+2. **Paarungsprotokoll:** In ADR-0006/v0.2 konkretisiert und implementiert; offen sind Commitment-Reveal vor der SAS-Anzeige, formale QR-Code-Struktur und UI-Texte.
+3. **Relay-/Discovery-Strategie:** In ADR-0007 entschieden und implementiert (Custom-Relay, LAN-mDNS, kein Standard-Relay, kein n0-Preset); Selfhosting-Dokumentation und echte Cross-NAT-Feldtests offen.
 4. **Briefkasten:** Nur als Post-1.0-Option bestätigen oder später streichen.
 5. **Tauri-Paketierung:** MSIX-fähiger Build für Windows-Passkey-Provider; macOS-App-Extension mit Tauri bündeln.
 6. **Extension ohne Desktop-App:** Bestätigen, dass die Extension dann lokal bleibt und nicht per P2P synchronisiert; Backup/Restore erfolgt in diesem Fall direkt über `.safeky`-Dateien.
