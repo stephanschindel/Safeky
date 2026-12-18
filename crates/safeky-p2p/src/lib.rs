@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+mod store;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -50,6 +52,7 @@ pub enum P2pError {
     Format(String),
     Signature,
     Rng,
+    Storage(String),
 }
 
 impl fmt::Display for P2pError {
@@ -62,6 +65,7 @@ impl fmt::Display for P2pError {
             Self::Format(reason) => write!(f, "protocol error: {reason}"),
             Self::Signature => write!(f, "signature verification failed"),
             Self::Rng => write!(f, "operating system RNG failed"),
+            Self::Storage(reason) => write!(f, "sync store error: {reason}"),
         }
     }
 }

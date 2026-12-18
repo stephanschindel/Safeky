@@ -23,7 +23,7 @@ There is no CI workflow, rustfmt config, or clippy config in the repo; `cargo te
   - `spikes/tauri-tray`: `npm install`, then `npx tauri build --debug` from that directory. Requires `src-tauri/icons/icon.ico` (generate with `npx tauri icon app-icon.png` if regenerating icons).
   - `spikes/passkey-chrome`: manually load `spikes/passkey-chrome/extension` in Chrome and serve `test-rp.html` via `http://localhost`, not `file://`.
 - No iOS/macOS/Android apps exist yet. `safeky-wasm` and `safeky-ffi` appear in architecture docs but are not implemented.
-- `safeky-p2p`: in-memory sync core (device identity, signed pairing offers, SAS, hybrid-KEM VaultKey transfer, signed/encrypted sync bundles, two-node `SyncNode::sync_with`). The `iroh` transport adapter and SQLite working store are not implemented yet.
+- `safeky-p2p`: sync core (device identity, signed pairing offers, SAS, hybrid-KEM VaultKey transfer, signed/encrypted sync bundles, two-node `SyncNode::sync_with`, encrypted SQLite persistence via `SyncNode::save_sqlite`/`load_sqlite` with bundled rusqlite). The `iroh` transport adapter is not implemented yet.
 
 ## Core crate map
 
