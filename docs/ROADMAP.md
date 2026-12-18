@@ -14,7 +14,9 @@ Stand: 18. Dezember 2026
 | Synchronisation | Peer-to-Peer (P2P), kein zentraler Safeky-Sync-Server und kein Safeky-Benutzerkonto ([ADR-0001](adr/0001-p2p-sync.md)) |
 | Desktop | Tauri 2 für Windows, macOS und Linux ([ADR-0002](adr/0002-tauri-desktop.md)) |
 | Weitere Plattformen | Android, Chrome-Extension, Firefox-Extension |
-| Funktionen | Passwörter, Passkeys, TOTP; Import und Export |
+| Funktionen | Passwörter, Passkeys, TOTP; Import/Export; verschlüsselte Backups; Farbschemata |
+| Backups | Verschlüsselte `.safeky`-Dateien, manuell oder optional geplant in vom Nutzer gewählten Speicherorten; kein Safeky-Cloudspeicher |
+| Darstellung | Farbschemata Hell, Dunkel, System und Hoher Kontrast mit gemeinsamen Design-Tokens auf allen Clients |
 | Kryptografie | Hybride Post-Quantum-Kryptografie, Zero Knowledge |
 | Lizenz | GPL-3.0-or-later ([ADR-0004](adr/0004-gpl-3.0-or-later.md)) |
 | Termin | Kein Zieltermin; Fortschritt über Meilensteine und Exit-Kriterien |
@@ -74,7 +76,8 @@ Die ausführliche Architekturbeschreibung steht in [`ARCHITECTURE.md`](ARCHITECT
 | Browser-Extensions | TypeScript mit Manifest V3; Rust-Core als WebAssembly; Native-Messaging-Host für Desktop-Brücke; Chrome `webAuthenticationProxy` |
 | P2P-Transport | `iroh` 1.7 (ADR-0005); QUIC, NAT-Traversal und Relay-Fallback; Produktions-Preset ohne n0-Abhängigkeit; LAN-Discovery und Relay-Konfiguration folgen in M3 |
 | Lokaler Speicher | SQLite mit verschlüsselten Inhalten; Suchindex nur im Speicher nach dem Entsperren |
-| Backup | Verschlüsselter `.safeky`-Container; manuell oder auf Nutzerwunsch in einem selbst gewählten Speicherort |
+| Backup | Verschlüsselter `.safeky`-Container; manuell oder optional geplant in einem selbst gewählten Speicherort; Integritätsprüfung, Rotation und Restore-Ablauf |
+| Darstellung | Gemeinsame Design-Tokens; Farbschemata Hell, Dunkel, System und Hoher Kontrast für Desktop, Extensions und Android |
 
 ### Repository-Struktur (Vorschlag)
 
@@ -221,7 +224,30 @@ Regeln:
 - Zusätzlich Bitwarden-kompatibles JSON für Umzüge.
 - Klartext-CSV/JSON nur nach erneuter Authentifizierung, mit deutlicher Warnung und ohne Zwischenspeicherung.
 
-## 8. Roadmap
+## 8. Backups und Wiederherstellung
+
+Backups sind der einzige Schutz gegen Verlust aller Geräte; einen Safeky-Cloudspeicher gibt es nicht.
+
+- **Format:** Verschlüsselter `.safeky`-Container gemäß [`vault-format.md`](vault-format.md) und [`crypto-spec.md`](crypto-spec.md) § 9.5; keine Klartext-Metadaten, keine Serverabhängigkeit.
+- **Auslösung:** Manuelles Backup und optional geplante Backups (z. B. täglich oder wöchentlich) sowie Backup-Erinnerungen, wenn länger kein erfolgreiches Backup vorliegt.
+- **Speicherorte:** Vom Nutzer gewählter Ordner, Wechseldatenträger oder Cloud-Sync-Ordner; Safeky greift nur als Datei darauf zu und integriert keine Cloud-APIs.
+- **Aufbewahrung:** Konfigurierbare Rotation (z. B. letzte N Backups oder Zeitfenster); atomares Schreiben über temporäre Datei und Umbenennen, keine Klartext-Zwischendateien.
+- **Integrität und Restore:** Prüfung von Containerstruktur, AAD und AEAD-Tags vor dem Überschreiben; Wiederherstellung in einen leeren Vault und Merge-Import in einen bestehenden Vault; Backup kann alternativ mit dem Recovery-Code entsperrt werden.
+- **Schutzgrenzen:** Backup-Passphrase (bzw. Vault-Passphrase) und Recovery-Code müssen getrennt und sicher aufbewahrt werden; ein Backup an einem kompromittierten Ziel oder in einem Cloud-Sync-Ordner schützt nicht vor Löschung oder Diebstahl. Kein Safeky-Konto, kein Passwort-Reset.
+- **Nachweise:** Erfolgreicher Backup-Restore-Drill in der Alpha und im Release Candidate; UI und Doku weisen auf die Backup-Pflicht und nicht wiederherstellbare Fälle hin.
+- **Offene Detailfragen:** Separate Backup-Passphrase oder Vault-Passphrase, Zeitplan- und Retention-Defaults, automatische Backups unter Desktop und Android sowie Merge-Import; werden in einer Backup-Spezifikation und einem ADR festgehalten.
+
+## 9. Farbschemata und Darstellung
+
+- **Schemata:** Hell, Dunkel, System (folgt Betriebssystem bzw. Browser) und Hoher Kontrast. Standard ist System; die Auswahl ist eine gerätelokale Einstellung und wird nicht synchronisiert.
+- **Design-Tokens:** Gemeinsame semantische Tokens (Hintergrund, Fläche, Text, Akzent, Fokus, Erfolg/Warnung/Fehler, Deaktiviert) als CSS-Variablen für Desktop-UI und Extensions sowie als Compose-Farbrollen für Android; keine hartkodierten Farben in Komponenten.
+- **Plattform-Mapping:** Desktop nutzt die System-Theme-Erkennung, Extensions `prefers-color-scheme` plus manuelle Auswahl, Android Material 3 (Dynamic Color optional, nur wenn Kontrastanforderungen erfüllt sind).
+- **Barrierefreiheit:** Kontrast mindestens WCAG 2.2 AA (4,5:1 für Text, 3:1 für große Texte und UI-Elemente), sichtbare Fokusindikatoren in jedem Schema, Farbe nie als einziger Bedeutungsträger (Status zusätzlich mit Icon/Text), `prefers-reduced-motion` respektieren.
+- **Umfang v1.0:** Vordefinierte Schemata, optional eine kontrastgeprüfte Akzentfarbe; keine freie Theme-Engine und keine vom Nutzer geladenen Themes.
+- **Prüfung:** Automatisierte Kontrast-Checks und visuelle Snapshot-/Review-Tests pro Schema in den Client-Repositories.
+- **Offene Detailfragen:** Token-Benennung, Umfang der Anpassbarkeit (z. B. eigene Akzentfarbe) und Abgrenzung von Dynamic Color unter Android; werden in einer Design-Spezifikation bzw. einem ADR festgehalten.
+
+## 10. Roadmap
 
 Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, wenn die Exit-Kriterien des vorherigen erfüllt sind. Kein Zieltermin.
 
@@ -231,7 +257,7 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 - Dokumentationsbasis (angelegt): [`README.md`](../README.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`SECURITY.md`](../SECURITY.md), ADRs 0001–0005.
 - Threat Model v1: Entwurf [`threat-model.md`](threat-model.md) reviewen, STRIDE-Analyse pro Vertrauensgrenze ergänzen.
-- ADRs: Merge-Modell und Konflikt-UI, Paarungsverfahren, Schlüsselrotation/Widerruf, Relay-/Discovery-Strategie, Tauri-Paketierung (MSIX), Repository-Struktur. **Erledigt:** P2P-Transport ([ADR-0005](adr/0005-p2p-transport-iroh.md)).
+- ADRs: Merge-Modell und Konflikt-UI, Paarungsverfahren, Schlüsselrotation/Widerruf, Relay-/Discovery-Strategie, Tauri-Paketierung (MSIX), Repository-Struktur, Backup-Verfahren, Farbschemata/Design-System. **Erledigt:** P2P-Transport ([ADR-0005](adr/0005-p2p-transport-iroh.md)).
 - Spezifikationen: Crypto-Spec v1, Vault-Format v1, P2P-Sync-Protokoll v0, Plattformmatrix; Entwürfe reviewen und einfrieren. **Review-Fix:** MV-Register-Merge und Lifecycle-Regeln in [`sync-protocol.md`](sync-protocol.md) korrigiert und in [`crates/safeky-sync`](../crates/safeky-sync/src/lib.rs) mit Tests hinterlegt.
 - Spikes (Status siehe [`spikes/README.md`](../spikes/README.md)):
   - **Durchgeführt (Smoke):** `iroh` vs. `libp2p`; lokale QUIC-Verbindung und iroh-`N0`-Relay-Pfad. Ergebnis: [`ADR-0005`](adr/0005-p2p-transport-iroh.md).
@@ -266,13 +292,18 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 - Tauri-App für Windows, macOS und Linux.
 - Onboarding, Master-Passwort, Recovery-Code, Entsperren, Auto-Lock.
 - Items, Passwort-Generator, TOTP, Ordner, Anhänge, Passwort-Historie.
-- Import P0, verschlüsselter Export und Backup-/Restore-Ablauf.
+- Import P0, verschlüsselter Export und Backup-/Restore-Ablauf: manuelles und optional geplantes Backup mit Rotation, Backup-Erinnerungen, Integritätsprüfung, Restore in einen leeren Vault und Merge-Import.
+- Farbschemata Hell, Dunkel, System und Hoher Kontrast mit Design-Tokens, Umschaltung in den Einstellungen und gerätelokaler Speicherung.
 - Clipboard-Schutz, keine Secrets in Logs oder Crash-Reports.
 
-**Exit:** Nutzbare lokale Alpha auf allen drei Betriebssystemen; Backup-Restore-Drill erfolgreich; Security-Checkliste erfüllt.
+**Exit:** Nutzbare lokale Alpha auf allen drei Betriebssystemen; Backup-Restore-Drill erfolgreich; Farbschemata inklusive Hoher Kontrast und Kontrast-Checks bestanden; Security-Checkliste erfüllt.
 
 ### M3 – P2P-Sync, Paarung und Geräteverwaltung
 
+**Status:** begonnen – Sync-Kern im Speicher umgesetzt, Netzwerk-Transport und persistenter Store offen.
+
+- **Umgesetzt (M3-Kern):** [`safeky-p2p`](../crates/safeky-p2p/src/lib.rs) – Geräteidentität, signierte Pairing-Angebote + SAS, hybrider KEM-Transfer des VaultKeys, signierte/verschlüsselte Sync-Bundles, Zwei-Node-Sync mit Konfliktlösung im Speicher; `safeky-sync` um Serialisierungs-Konstruktoren ergänzt. 5 Tests.
+- **Offen:** `iroh`-Transportadapter (Direktverbindung, Relay-Fallback), SQLite-Record-Store mit kausalen Metadaten, Anbindung an echte `safeky-model`-Items und Vault-Schlüssel, Geräteliste/Widerruf mit Epochenrotation, persistente Pairing-UI, Netzwerksimulation/Chaos-Tests.
 - P2P-Transport, Discovery, Relay-Fallback.
 - Paarung per QR/SAS und Einladungsdatei; signierte Geräteliste.
 - Kausale Merge-Schicht, Konflikt-UI, Tombstones, Snapshots/Rest-Sync.
@@ -289,17 +320,20 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 - Native-Messaging-Brücke zur Desktop-App für P2P-Sync und Passkey-Broker.
 - Chrome: Passkey-Erstellung und -Nutzung als Beta über `webAuthenticationProxy`.
 - Firefox: Passkeys speichern/verwalten, kein Provider für fremde Websites.
+- Farbschemata Hell, Dunkel, System und Hoher Kontrast für Popup, Optionen und Autofill-UI; Theme folgt dem Browser bzw. der manuellen Auswahl.
+- Verschlüsseltes Backup (`.safeky`-Export/-Import) und Restore auch ohne Desktop-App.
 
-**Exit:** Autofill-Sicherheitstests bestanden; Store-Review-Anforderungen erfüllt; Chrome-Passkey-E2E-Tests grün; Firefox-Lücke dokumentiert und in der UI sichtbar.
+**Exit:** Autofill-Sicherheitstests bestanden; Store-Review-Anforderungen erfüllt; Chrome-Passkey-E2E-Tests grün; Firefox-Lücke dokumentiert und in der UI sichtbar; Farbschemata und Backup-Export/-Import getestet.
 
 ### M5 – Android
 
 - Kotlin-App mit Compose, Rust-Core per UniFFI.
-- Lokaler Vault, Autofill-Service, Biometrie/Keystore, Import, Backup.
+- Lokaler Vault, Autofill-Service, Biometrie/Keystore, Import, verschlüsseltes Backup/Restore über den System-Dateiauswähler (Storage Access Framework), optional geplante Backups.
 - Credential Manager für Passwörter und Passkeys (Android 14+, zuverlässig ab 15).
 - P2P-Knoten, QR-Paarung, Sync mit Desktop und weiteren Android-Geräten.
+- Farbschemata Hell, Dunkel, System und Hoher Kontrast mit Material 3 / Compose-Farbrollen; Dynamic Color optional, wenn die Kontrastanforderungen erfüllt sind.
 
-**Exit:** Closed Testing im Play Store; OEM-Testmatrix; Multi-Device-Sync und Passkey-Flows gegen echte Relying Parties funktionieren.
+**Exit:** Closed Testing im Play Store; OEM-Testmatrix; Multi-Device-Sync und Passkey-Flows gegen echte Relying Parties funktionieren; Backup-Restore und Farbschemata (inkl. Hoher Kontrast) getestet.
 
 ### M6 – Native Passkey-Provider (Windows/macOS)
 
@@ -314,22 +348,23 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 - Externe Audits: Krypto/Protokoll, Desktop/Android/Extensions, P2P-Sync und Importeure.
 - Findings beheben; Fuzzing und Chaos-Tests erweitern.
 - Reproduzierbare Builds, SBOM, Abhängigkeitsprüfung, Code-Signing/Notarization, Store-Listings.
-- Dokumentation: Nutzerhandbuch, Backup/Recovery, Plattformgrenzen, Datenschutz, Security-Policy, Contribution Guide.
-- Release Candidate, finaler Recovery-Drill, Incident-Response-Plan.
+- Dokumentation: Nutzerhandbuch, Backup/Recovery, Plattformgrenzen, Datenschutz, Security-Policy, Contribution Guide sowie Darstellung/Barrierefreiheit (Farbschemata, Kontrast).
+- Barrierefreiheits-Review: Kontrast, Fokus und Statusfarben über alle Farbschemata auf allen Clients.
+- Release Candidate, finaler Recovery- und Backup-Restore-Drill, Incident-Response-Plan.
 
-**Exit:** Keine offenen Critical/High-Findings; Audit bestanden; signierte Builds für alle Kanäle; v1.0 veröffentlicht.
+**Exit:** Keine offenen Critical/High-Findings; Audit bestanden; Barrierefreiheits-Review bestanden; signierte Builds für alle Kanäle; v1.0 veröffentlicht.
 
 **Abhängigkeiten:** M1 → M2 → M3; M2 → M4; M3 → M4 (Sync-Brücke) und M5; M6 kann nach M3/M4 parallel zu M5 laufen; M7 erst wenn alle Plattformen ihren Exit erreicht haben.
 
-## 9. Definition of Done für v1.0
+## 11. Definition of Done für v1.0
 
-- **Funktional:** Windows/macOS/Linux-Desktop, Android, Chrome- und Firefox-Extension; Passwörter, TOTP und Passkeys gemäß Plattformmatrix; P2P-Sync zwischen Desktop- und Android-Knoten; Extensions über Desktop-Broker; Import P0 und Export.
+- **Funktional:** Windows/macOS/Linux-Desktop, Android, Chrome- und Firefox-Extension; Passwörter, TOTP und Passkeys gemäß Plattformmatrix; P2P-Sync zwischen Desktop- und Android-Knoten; Extensions über Desktop-Broker; Import P0 und Export; verschlüsselte Backups (manuell und optional geplant) mit getestetem Restore; Farbschemata Hell, Dunkel, System und Hoher Kontrast auf Desktop, Extensions und Android.
 - **Sicherheit:** Hybride PQ-Kryptografie mit versionierten Formaten; unabhängiges Audit; keine Klartext-Lecks in Logs, Crash-Reports oder Telemetrie; Gerätewiderruf und Schlüsselrotation getestet; Recovery und Backup-Restore getestet.
 - **Open Source:** Öffentliches Repository mit Lizenz, ADRs, Threat Model, Crypto-Spec, Sync-Protokoll, Security-Policy und Contribution Guide; reproduzierbare Builds und SBOM.
-- **Qualität:** Barrierefreiheit, Internationalisierung (Deutsch/Englisch als Start), Offline-Zuverlässigkeit, nachvollziehbare Fehlermeldungen ohne Secrets, Plattform-Testmatrix.
-- **Grenzen sichtbar:** Firefox-Passkey-Provider-Lücke, Linux-Passkey-Situation, „Geräte müssen erreichbar sein“, Backup-Pflicht und fehlende Wiederherstellung ohne Recovery-Code sind in UI und Doku klar benannt.
+- **Qualität:** Barrierefreiheit (inkl. WCAG 2.2 AA in allen Farbschemata), Internationalisierung (Deutsch/Englisch als Start), Offline-Zuverlässigkeit, nachvollziehbare Fehlermeldungen ohne Secrets, Plattform-Testmatrix.
+- **Grenzen sichtbar:** Firefox-Passkey-Provider-Lücke, Linux-Passkey-Situation, „Geräte müssen erreichbar sein“, Backup-Pflicht, kein Cloud-Backup und fehlende Wiederherstellung ohne Recovery-Code sind in UI und Doku klar benannt.
 
-## 10. Nach v1.0
+## 12. Nach v1.0
 
 - Optionaler verschlüsselter Briefkasten für asynchrones Sync.
 - iOS-App.
@@ -340,7 +375,7 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 - Hardware-Key-/PRF-basierter Unlock und SSH-Agent/CLI-Komfortfunktionen.
 - Niemals in der persönlichen Linie: Teilen, Teams, Enterprise-SSO.
 
-## 11. Offene Entscheidungen (ADRs)
+## 13. Offene Entscheidungen (ADRs)
 
 Bereits entschieden und in [`adr/`](adr/README.md) dokumentiert:
 
@@ -357,5 +392,7 @@ Noch offen:
 3. **Relay-/Discovery-Strategie:** Produktions-Preset für iroh, Standard-Relay, Selfhosting, LAN-Discovery, Umgang mit Metadaten.
 4. **Briefkasten:** Nur als Post-1.0-Option bestätigen oder später streichen.
 5. **Tauri-Paketierung:** MSIX-fähiger Build für Windows-Passkey-Provider; macOS-App-Extension mit Tauri bündeln.
-6. **Extension ohne Desktop-App:** Bestätigen, dass die Extension dann lokal bleibt und nicht per P2P synchronisiert.
+6. **Extension ohne Desktop-App:** Bestätigen, dass die Extension dann lokal bleibt und nicht per P2P synchronisiert; Backup/Restore erfolgt in diesem Fall direkt über `.safeky`-Dateien.
 7. **Audit-Partner und Budget:** Externes Audit ist ein Gate für v1.0, auch ohne Zieltermin.
+8. **Backup-Verfahren:** Separate Backup-Passphrase oder Vault-Passphrase, Zeitplan- und Retention-Defaults, atomares Schreiben/Integritätsprüfung, automatische Backups unter Desktop und Android sowie Merge-Restore; als Backup-Spezifikation und ADR festhalten.
+9. **Farbschemata und Design-System:** Token-Benennung, Umfang der Anpassbarkeit (vordefinierte Schemata, optionale Akzentfarbe), Dynamic Color unter Android und Verbindlichkeit der Kontrast-Checks; als Design-Spezifikation bzw. ADR festhalten.

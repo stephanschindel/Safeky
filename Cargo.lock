@@ -793,6 +793,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "safeky-p2p"
+version = "0.1.0"
+dependencies = [
+ "safeky-crypto",
+ "safeky-model",
+ "safeky-sync",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "safeky-sync"
 version = "0.1.0"
 

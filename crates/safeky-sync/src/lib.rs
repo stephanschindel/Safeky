@@ -99,6 +99,24 @@ impl CausalContext {
     pub fn iter(&self) -> impl Iterator<Item = (&DeviceId, &u64)> {
         self.seen.iter()
     }
+
+    /// Rebuild a context from serialized `(device, counter)` entries.
+    /// Zero counters are rejected; duplicate entries are merged by maximum.
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = (DeviceId, u64)>,
+    ) -> Result<Self, MergeError> {
+        let mut seen = BTreeMap::new();
+        for (device, counter) in entries {
+            if counter == 0 {
+                return Err(MergeError::ZeroCounter(Dot { device, counter }));
+            }
+            let entry = seen.entry(device).or_insert(0);
+            if counter > *entry {
+                *entry = counter;
+            }
+        }
+        Ok(Self { seen })
+    }
 }
 
 /// Lifecycle of an item.
@@ -144,6 +162,24 @@ impl<T> Register<T> {
 
     pub fn get(&self, dot: &Dot) -> Option<&T> {
         self.entries.get(dot)
+    }
+
+    /// Rebuild a register from serialized `(dot, value)` entries.
+    /// Empty registers, zero counters and duplicate dots are rejected.
+    pub fn from_entries(entries: impl IntoIterator<Item = (Dot, T)>) -> Result<Self, MergeError> {
+        let mut out = BTreeMap::new();
+        for (dot, value) in entries {
+            if dot.counter == 0 {
+                return Err(MergeError::ZeroCounter(dot));
+            }
+            if out.insert(dot, value).is_some() {
+                return Err(MergeError::Equivocation(dot));
+            }
+        }
+        if out.is_empty() {
+            return Err(MergeError::EmptyRegister);
+        }
+        Ok(Self { entries: out })
     }
 }
 
@@ -307,6 +343,40 @@ impl<T: Clone + PartialEq> ItemDoc<T> {
         let dot = self.context.next_dot(device);
         self.lifecycle = Register::singleton(dot, Lifecycle::Active);
         dot
+    }
+
+    /// Rebuild an item document from serialized parts. Every active dot must
+    /// be covered by the context; empty fields/registers are rejected.
+    pub fn from_parts(
+        context: CausalContext,
+        lifecycle: Register<Lifecycle>,
+        fields: BTreeMap<String, Register<T>>,
+    ) -> Result<Self, MergeError> {
+        for dot in lifecycle.entries.keys() {
+            validate_entry(&context, dot)?;
+        }
+        for (name, register) in &fields {
+            if name.is_empty() {
+                return Err(MergeError::InconsistentField {
+                    field: name.clone(),
+                    dot: Dot {
+                        device: [0u8; 16],
+                        counter: 0,
+                    },
+                });
+            }
+            if register.is_empty() {
+                return Err(MergeError::EmptyRegister);
+            }
+            for dot in register.entries.keys() {
+                validate_entry(&context, dot)?;
+            }
+        }
+        Ok(Self {
+            context,
+            lifecycle,
+            fields,
+        })
     }
 
     #[must_use]

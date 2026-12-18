@@ -37,6 +37,7 @@ Diese Dokumentation beschreibt die geplante Architektur, die Sicherheitsannahmen
 - **M1-Modell & CBOR:** [`crates/safeky-model`](../crates/safeky-model/src/lib.rs) – strikt kanonisches CBOR (RFC 8949 Kernprofil) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`vault-format.md`](vault-format.md).
 - **M1-Vault & CLI (Entwurf):** [`crates/safeky-vault`](../crates/safeky-vault/src/lib.rs) – lokaler Single-File-Container mit RootKey/VaultKey/ItemKeys, Recovery-Code, verschlüsselten Item-Records und Ordnern (13 Tests); [`crates/safeky-otp`](../crates/safeky-otp/src/lib.rs) – RFC-6238-TOTP/RFC-4226-HOTP-Generierung (6 Tests); [`crates/safeky-cli`](../crates/safeky-cli/src/main.rs) – interaktives Entwicklungs-CLI `safeky` für die wichtigsten lokalen Operationen inkl. `totp`. Kein Sync-Format, kein Produktionscode.
 - **M2 Import/Export (Beginn):** [`crates/safeky-import`](../crates/safeky-import/src/lib.rs) (Bitwarden JSON, flexibles CSV für Chrome/Edge, LastPass, 1Password CSV, generisch, KeePass KDBX mit Passwort/Keyfile, 1Password 1PUX) und [`crates/safeky-export`](../crates/safeky-export/src/lib.rs) (Bitwarden JSON, CSV); CLI-Befehle `import` und `export`. Details und offene Formate in [`import-export.md`](import-export.md).
+- **M3 Sync-Kern (Beginn):** [`crates/safeky-p2p`](../crates/safeky-p2p/src/lib.rs) – Geräteidentität (hybrides Signatur-/KEM-Schlüsselpaar), signierte Pairing-Angebote, SAS, hybrider KEM-Schlüsseltransfer, signierte/verschlüsselte Sync-Bundles und Zwei-Node-Sync im Speicher (Konfliktlösung). **Offen:** iroh-Transportadapter, SQLite-Record-Store, Anbindung an `safeky-vault`/`safeky-model`-Items, Pairing-UI.
 
 ## Noch geplante Detaildokumente
 
@@ -45,6 +46,8 @@ Diese Dokumente sind M0-Arbeitsergebnisse und werden nach den Spikes und Reviews
 | Dokument | Inhalt | Meilenstein |
 |---|---|---|
 | `pairing.md` | Detailliertes Paarungsprotokoll inklusive QR-/Datei-Formaten | M3 |
+| `backup-spec.md` | Backup-Passphrase, Rotation/Erinnerungen, Integritätsprüfung, Restore- und Merge-Ablauf | M2 |
+| `design-system.md` | Design-Tokens, Farbschemata, Kontrast- und Barrierefreiheitsregeln | M2 |
 | `test-strategy.md` | Testpyramide, Fuzzing, Chaos-Tests, Plattformmatrix | M1 |
 | `release-process.md` | Signierung, reproduzierbare Builds, Store-Veröffentlichung | M7 |
 
