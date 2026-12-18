@@ -1,0 +1,118 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Safeky
+
+Safeky ist ein geplanter quelloffener Passwort-Manager für Windows, macOS, Linux, Android sowie Chrome und Firefox.
+
+Im Mittelpunkt stehen:
+
+- **Local-first:** Jede App funktioniert vollständig offline.
+- **Peer-to-Peer:** Geräte synchronisieren sich direkt, ohne zentralen Safeky-Server und ohne Benutzerkonto.
+- **Zero Knowledge:** Klartext und Schlüssel verlassen das Gerät nie.
+- **Post-Quantum-hybrid:** Hybride Verfahren aus klassischer und quantensicherer Kryptografie.
+- **Mehr als Passwörter:** Passkeys, TOTP-Tokens, sichere Notizen, Karten, Identitäten und Anhänge.
+- **Datenhoheit:** Import aus verbreiteten Passwort-Managern und verschlüsselter Export.
+
+> **Status: Frühe Umsetzungsphase (M0/M1, Dezember 2026).** Dieses Repository enthält die vorbereitete Dokumentation, Architekturentscheidungen, Roadmap, M0-Spikes und erste Rust-Core-Crates. Eine nutzbare App oder Benutzeroberfläche gibt es noch nicht.
+
+## Ziele für v1.0
+
+- Persönlicher Vault für einen Eigentümer mit mehreren Geräten.
+- Native Desktop-Apps für Windows, macOS und Linux auf Basis von Rust und Tauri 2.
+- Android-App mit Autofill und Credential-Manager-Integration.
+- Browser-Extensions für Chrome und Firefox mit Autofill, TOTP und – soweit die Plattform es erlaubt – Passkeys.
+- Direkte P2P-Synchronisation zwischen Desktop- und Android-Geräten; Browser-Extensions nutzen die Desktop-App als Broker.
+- Verschlüsselte `.safeky`-Backups sowie Import und Export gängiger Formate.
+- Open Source unter der GPL-3.0-or-later, mit externem Security-Audit als Release-Gate.
+
+## Nicht-Ziele für v1.0
+
+- Kein Safeky-Benutzerkonto, kein Sync-Server und kein SaaS-Angebot.
+- Kein Teilen, keine Familien- oder Team-Vaults, keine Rollen oder Enterprise-Funktionen.
+- Keine iOS-App in v1.0.
+- Kein asynchroner „Briefkasten“ für Sync, solange Geräte nicht gleichzeitig erreichbar sind.
+- Keine Passkey-Provider-Unterstützung in Firefox für beliebige Websites, solange Mozilla keine entsprechende API anbietet.
+
+## Aktueller Umsetzungsstand
+
+- **M0-Spikes:** Transportwahl `iroh` (ADR-0005), Tauri-Tray-App baut und startet unter Windows, Chrome-Passkey-Skelett; Details in [`spikes/README.md`](spikes/README.md).
+- **M1-Core (Beginn):**
+  - [`crates/safeky-sync`](crates/safeky-sync/src/lib.rs) – kausale Multi-Value-Register mit 11 Tests.
+  - [`crates/safeky-crypto`](crates/safeky-crypto/src/lib.rs) – Entwurf von AEAD, Argon2id/HKDF, Hybrid-KEM (X25519 + ML-KEM-768) und Hybrid-Signatur (Ed25519 + ML-DSA-65) mit 26 Tests; Benchmark in [`spikes/crypto-benchmark.md`](spikes/crypto-benchmark.md). **Kein Produktionscode; Audit ausstehend.**
+  - [`crates/safeky-model`](crates/safeky-model/src/lib.rs) – kanonisches CBOR-Profil (RFC 8949) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`docs/vault-format.md`](docs/vault-format.md).
+  - [`crates/safeky-vault`](crates/safeky-vault/src/lib.rs) – lokaler verschlüsselter Single-File-Container: Passphrase-/Recovery-Wrap des RootKeys, VaultKey, ItemKeys, verschlüsselte Item-Records, Ordner-Metadaten; 7 Unit- + 6 Integrationstests. Formatbeschreibung in [`docs/vault-format.md`](docs/vault-format.md).
+  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `delete`, `reset-passphrase`.
+- **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX, Importeure), inkrementeller SQLite-Record-Store, Sync-Metadaten/Signaturen, Import/Export, UI und Plattform-Apps, unabhängiges Audit.
+
+## Lokaler Vault ausprobieren (M1-Entwurf)
+
+```powershell
+cargo run -p safeky-cli -- init demo.safeky --name "Demo"
+cargo run -p safeky-cli -- add-login demo.safeky --title "Example" --username alice --url https://example.com
+cargo run -p safeky-cli -- add-note demo.safeky --title "Notiz" --notes "Hallo"
+cargo run -p safeky-cli -- list demo.safeky
+cargo run -p safeky-cli -- show demo.safeky <item-id>
+cargo run -p safeky-cli -- reset-passphrase demo.safeky
+```
+
+Passphrasen und Login-Passwörter werden verdeckt abgefragt. `init` zeigt den Recovery-Code einmalig an. Die CLI ist ein Entwicklungswerkzeug, keine fertige Endnutzer-Oberfläche; sie schreibt den Container bei jeder Änderung vollständig neu verschlüsselt.
+
+## Technische Eckpunkte
+
+| Bereich | Entscheidung |
+|---|---|
+| Sprache des Cores | Rust, gemeinsame Crates für Krypto, Vault, Sync, Import/Export und Plattform-Bindings |
+| Desktop | Tauri 2 mit Rust-Host und TypeScript-UI; optionale Tray-App als Sync- und Passkey-Broker |
+| Android | Kotlin + Jetpack Compose, Rust-Core über UniFFI |
+| Browser | TypeScript (Manifest V3), Rust-Core als WebAssembly, Native Messaging zur Desktop-App |
+| P2P-Sync | `iroh` 1.7 (QUIC, NAT-Traversal, konfigurierbare/selfhosted Relays nur als verschlüsselter Transport-Fallback) |
+| Verschlüsselung | XChaCha20-Poly1305, Argon2id, hybrid X25519 + ML-KEM-768, hybrid Ed25519 + ML-DSA-65 |
+| Lizenz | GPL-3.0-or-later (`GPL-3.0-or-later`, siehe [`LICENSE`](LICENSE)) |
+
+## Plattformen und Passkeys
+
+| Plattform | v1.0-Umfang | Einschränkung |
+|---|---|---|
+| Windows 11 | Desktop-App, Passkey-Provider über Plugin-API | Paketierte App (MSIX) nötig; in M0 zu prüfen |
+| macOS 14+ | Desktop-App, Passkey-Provider über native App-Extension | Zusätzlicher Swift-Anteil |
+| Linux | Desktop-App, Passkeys über Chromium-Extension | Keine OS-weite Passkey-Provider-API |
+| Android 14+ | App, Autofill, Credential Manager für Passwörter und Passkeys | Zuverlässig ab Android 15 / GMS-zertifiziert; OEM-Matrix testen |
+| Chrome/Chromium | Extension mit Autofill, TOTP, Passkey-Provider | Sync über Desktop-Broker |
+| Firefox | Extension mit Autofill, TOTP, Passkey-Verwaltung | Kein WebAuthn-Provider-API für fremde Websites (Stand Dezember 2026) |
+
+## Dokumentation
+
+| Dokument | Inhalt |
+|---|---|
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Meilensteine M0–M7, Exit-Kriterien, Definition of Done, offene Entscheidungen |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Systemarchitektur, Komponenten, Datenmodell, Plattformgrenzen |
+| [`docs/crypto-spec.md`](docs/crypto-spec.md) | Krypto-Suite, Schlüsselhierarchie, Envelopes, Key Lifecycle (Entwurf) |
+| [`docs/sync-protocol.md`](docs/sync-protocol.md) | Paarung, Merge-Modell, Sync-Sitzung, Widerruf (Entwurf) |
+| [`docs/threat-model.md`](docs/threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken (Entwurf) |
+| [`docs/vault-format.md`](docs/vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Grenzwerte, Golden Vector |
+| [`docs/adr/`](docs/adr/README.md) | Architecture Decision Records |
+| [`docs/README.md`](docs/README.md) | Dokumentationsindex, Konventionen, Umsetzungsstand |
+| [`spikes/README.md`](spikes/README.md) | M0-Spikes: Transport, Tauri, Passkey- und Plattformstatus |
+| [`spikes/crypto-benchmark.md`](spikes/crypto-benchmark.md) | Erste Desktop-Messwerte und Erkenntnisse zu den Krypto-Bausteinen |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Beiträge, DCO, ADR-Prozess |
+| [`SECURITY.md`](SECURITY.md) | Umgang mit Sicherheitslücken |
+
+Die Dokumentation wird zunächst auf Deutsch geführt. Eine englische Fassung ist vor dem ersten öffentlichen Release vorgesehen.
+
+## Mitmachen und Sicherheit
+
+Das Projekt steht am Anfang der Planung. Beiträge zu Dokumentation, Bedrohungsmodell und Spezifikation sind willkommen, sobald das öffentliche Repository eingerichtet ist.
+
+- Sicherheitslücken bitte **nicht** über öffentliche Issues melden, sondern gemäß [`SECURITY.md`](SECURITY.md).
+- Architekturänderungen werden als ADR in [`docs/adr/`](docs/adr/README.md) festgehalten.
+- Beiträge werden unter der GPL-3.0-or-later eingereicht und per Developer Certificate of Origin (`Signed-off-by`) bestätigt.
+
+## Lizenz
+
+Copyright (C) 2026 die Safeky-Beitragenden.
+
+Safeky ist freie Software: Du kannst es unter den Bedingungen der **GNU General Public License, Version 3 oder jeder späteren Version (GPL-3.0-or-later)** weiterverbreiten und/oder verändern. Der vollständige Lizenztext befindet sich in [`LICENSE`](LICENSE).
+
+Die Software wird ohne jegliche Gewährleistung bereitgestellt, auch ohne die implizite Gewährleistung der Marktgängigkeit oder Eignung für einen bestimmten Zweck. Siehe den Lizenztext für Details.
+
+Der Name „Safeky“ und ein eventuelles Logo sind nicht Teil der Softwarelizenz; eine separate Markenrichtlinie wird vor dem ersten Release ergänzt.

@@ -1,0 +1,233 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Safeky – Kryptografie-Spezifikation (Entwurf)
+
+- **Status:** Entwurf v0.1 – nicht implementiert, benötigt unabhängiges Review
+- **Stand:** 18. Dezember 2026
+- **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md)
+
+Dieses Dokument beschreibt den geplanten kryptografischen Aufbau von Safeky. Es ist ausdrücklich ein **Entwurf**. Die Kombiner für Hybrid-KEM und Hybrid-Signaturen, die exakte CBOR-Kodierung und die Argon2id-Parameter müssen vor der Implementierung durch einen Krypto-Review bestätigt und mit Testvektoren eingefroren werden. Es wird keine eigene Primitive erfunden; eigene Kombiner sind konservativ zu spezifizieren und zu prüfen.
+
+## 1. Konventionen
+
+- `||` bezeichnet Konkatenation; Längenfelder sind 4-Byte-Unsigned-Big-Endian, sofern nicht anders angegeben.
+- Zeichenketten sind UTF-8. Schlüssel und Nonces sind Byte-Strings fester Länge.
+- Verschlüsselte und signierte Strukturen werden mit **deterministischem CBOR** (RFC 8949, Core Deterministic Encoding) serialisiert. Die exakte Kodierung (Schlüsselreihenfolge, Integer-Darstellung, Ablehnung nicht-kanonischer Eingaben) wird in einer eigenen ADR und in Testvektoren festgehalten.
+- Zufall stammt ausschließlich aus dem CSPRNG des Betriebssystems (`getrandom` bzw. plattformspezifischer sicherer RNG). Kein `rand::thread_rng()` für langlebige Schlüssel oder Nonces.
+- Alle Schlüssel und Klartextpuffer werden nach Möglichkeit zügig genullt (`zeroize`); in WASM und auf Android gelten zusätzlich die dortigen Speichergrenzen.
+- Der Formatversion und Suite-ID kommt Schutz gegen Downgrades zu: Unbekannte oder nicht mehr erlaubte Suiten werden abgelehnt, niemals still auf eine schwächere Suite zurückgestuft.
+
+## 2. Suite `SAFEKY-V1`
+
+| Zweck | Algorithmus | Parameter / Hinweise |
+|---|---|---|
+| Passwort-KDF | Argon2id | Baseline: Speicher 64 MiB, Iterationen 3, Parallelität 1; Kalibrierung auf Low-End-Geräten; Parameter werden im Vault-Header gespeichert |
+| AEAD | XChaCha20-Poly1305 | 256-Bit-Schlüssel, 192-Bit-Nonce, 128-Bit-Tag |
+| Schlüsselableitung | HKDF-SHA-512 | Getrennte `info`-Kontexte pro Zweck |
+| Hash / Transcript | SHA-512 | Für Transkripte, Digests; keine Passwort-Hashes |
+| Hybrid-KEM | X25519 + ML-KEM-768 (FIPS 203) | Kombination über HKDF mit Domain Separation (siehe § 5) |
+| Hybrid-Signatur | Ed25519 + ML-DSA-65 (FIPS 204) | Beide Signaturen erforderlich (siehe § 6) |
+| Geräte-ID | SHA-512 über gebundene öffentliche Schlüssel, gekürzt auf 128 Bit | Keine sprechenden IDs |
+
+Argon2id-Parameter:
+
+- Beim Anlegen eines Vaults und bei Passphrase-Änderung wird auf dem jeweiligen Gerät kalibriert, sodass die Ableitung ca. 0,5–1,5 Sekunden dauert.
+- Untergrenze für neue Vaults: 64 MiB Speicher, 3 Iterationen, 1 Lane. Höhere Werte sind zulässig; ältere Vaults mit schwächeren Parametern werden bei der nächsten Entsperrung transparent neu gewrappt.
+- Die Parameter werden im Klartext-Header des Vaults gespeichert (sie sind kein Geheimnis), die Ableitung wird aber erst nach vollständiger Validierung des Headers ausgeführt.
+
+## 3. Schlüsselhierarchie
+
+```text
+Master-Passphrase (gerätelokal)
+        │  Argon2id(salt, m, t, p)
+        ▼
+      KEK (32 B, gerätelokal)
+        │  Wrap/Unwrap
+        ▼
+     RootKey (32 B, vaultweit) ◄──── Recovery-Code (wrappt RootKey)
+        │  HKDF + Wrap/Unwrap
+        ▼
+    VaultKey[epoch] (32 B)
+        ├── Wrap/Unwrap ──► ItemKey[i] (32 B, pro Item) ──► AEAD(Item-Payload)
+        └── Wrap/Unwrap ──► AttachmentKey[j] (32 B, pro Anhang) ──► AEAD(Blob)
+
+Geräteidentität (nicht vom Vault-Key abgeleitet):
+  - DeviceSigKey: Ed25519 + ML-DSA-65      (Signaturen)
+  - DeviceKemKey: X25519 + ML-KEM-768      (Pairing / Key Transfer)
+```
+
+Eigenschaften:
+
+- Jedes Gerät hat eine eigene **KEK** mit eigenem Salt und eigenen Argon2id-Parametern. Die Master-Passphrase ist ein lokaler Entsperrfaktor, kein Konto-Passwort. Sie kann auf mehreren Geräten identisch sein, muss aber nicht.
+- Der **RootKey** ist der vaultweite Vertrauensanker. Jedes gepaarte Gerät besitzt eine mit seiner KEK oder einem optionalen OS-gebundenen Schlüssel gewrappte Kopie.
+- Der **VaultKey[epoch]** ist der Schlüssel für die Datenverschlüsselung der aktuellen Epoche. Er wird mit dem RootKey gewrappt.
+- **ItemKeys und AttachmentKeys** sind zufällig und werden mit dem VaultKey gewrappt. Dadurch können einzelne Items/Anhänge neu verschlüsselt werden, ohne alles anzufassen; bei einer vollständigen Widerrufsrotation werden dennoch alle Schlüssel und Inhalte erneuert (siehe § 9).
+- Der **Recovery-Code** ist ein zufälliger 256-Bit-Wert, der den RootKey wrappt. Er wird als 17 Gruppen à 4 Hex-Zeichen mit 2-Byte-SHA-512-Prüfsumme kodiert (32 Byte Secret + 2 Byte Checksumme); Details in [`vault-format.md`](vault-format.md) § 7. Für das Wrappen wird der Code zusätzlich mit Argon2id (eigenes Salt) gestreckt. Der Recovery-Code ersetzt weder Backup noch Master-Passphrase, sondern ist ein zusätzlicher Entsperrweg.
+
+## 4. Wrap/Unwrap und AEAD
+
+### 4.1 Verschlüsseln
+
+```text
+AEAD_Encrypt(key, plaintext, aad):
+    nonce = random_bytes(24)
+    ct, tag = XChaCha20-Poly1305(key, nonce, plaintext, aad)
+    return (nonce, ct, tag)
+```
+
+- Nonces sind 24 Byte lang und werden für jede Verschlüsselung mit demselben Schlüssel zufällig gewählt. Die Kollisionswahrscheinlichkeit ist bei 192 Bit vernachlässigbar; es gibt keine deterministischen Nonces.
+- Jede Verschlüsselung hat einen eindeutigen Kontext in der AAD. Die AAD wird als deterministisches CBOR einer festen Map mit den Feldern `format`, `suite`, `vault_id`, `epoch`, `record_type`, `record_id`, ggf. `recipient` und `purpose` gebildet. Die exakte Schlüsselmenge wird in M1 eingefroren.
+- Schlüssel-Wrapping nutzt dasselbe AEAD mit einem eigenen Kontext (`purpose = "wrap-root" | "wrap-vault" | "wrap-item" | "wrap-attachment" | "wrap-recovery"`).
+
+### 4.2 Schlüsselableitung
+
+Für unterschiedliche Zwecke werden getrennte Schlüssel abgeleitet:
+
+```text
+HKDF-SHA-512(ikm, salt, info, length=32)
+  info = "safeky/v1/" || purpose || "||" || context
+```
+
+Beispiele für Zwecke: `wrap-root`, `wrap-vault`, `wrap-item`, `wrap-attachment`, `sync-digest`, `pairing-sas`, `device-auth`. Kein Schlüssel wird für zwei Zwecke verwendet.
+
+### 4.3 Record-Envelope (Entwurf)
+
+Ein verschlüsselter Item-Record besteht aus:
+
+| Feld | Inhalt |
+|---|---|
+| `format` | `"safeky-record-v1"` |
+| `suite` | `"SAFEKY-V1"` |
+| `vault_id`, `item_id` | zufällige 128-Bit-IDs |
+| `record_type` | `item`, `tombstone`, `vault-meta`, `device-list` |
+| `epoch` | Epoche des VaultKeys |
+| `causal` | kausale Metadaten für Sync (Version Vectors/Dots, nicht-geheim) |
+| `state_digest` | keyed Hash über den kanonischen Klartextzustand (Sync-Vergleich) |
+| `wrapped_item_key` | mit VaultKey gewrappter ItemKey |
+| `nonce`, `ciphertext`, `tag` | AEAD des kanonischen Item-Payloads |
+| `device_id`, `signature` | Urheber und hybride Signatur über den kanonischen Header + Ciphertext |
+
+Der Payload ist ein CBOR-Map mit dem fachlichen Item-Inhalt (Name, Felder, Notizen, TOTP, Passkeys, Anhänge-Metadaten, Historie, Konfliktwerte). Die exakte Schemadefinition folgt in `vault-format.md` (M1).
+
+## 5. Hybrid-KEM (Entwurf, Review erforderlich)
+
+Ziel: Schlüsselaustausch, der sowohl gegen klassische als auch gegen quantencomputergestützte Angreifer schützt. Beide Komponenten müssen erfolgreich sein.
+
+**Empfänger-Schlüssel:** `pk = (pk_X, pk_M)` mit X25519- und ML-KEM-768-Public-Key. Der private Schlüssel enthält beide geheimen Schlüssel.
+
+**Encapsulation durch den Sender:**
+
+1. Sender erzeugt ephemeres X25519-Schlüsselpaar `(esk, epk)` und berechnet `ss_X = X25519(esk, pk_X)`. Ergebnis muss ungleich 0 sein.
+2. Sender encapsuliert an `pk_M`: `(ss_M, ct_M) = ML-KEM-768.Encaps(pk_M)`.
+3. `transcript = "safeky/v1/kem" || lp(pk_X) || lp(pk_M) || lp(epk) || lp(ct_M) || lp(context)`; `lp(x)` ist die längenvarianten-präfixierte Kodierung.
+4. `shared = HKDF-SHA-512(ikm = ss_X || ss_M, salt = SHA-512(transcript), info = "safeky/v1/kem/shared" || context, length = 32)`.
+5. KEM-Chiffrat ist `(epk, ct_M)`.
+
+**Decapsulation:** Der Empfänger rekonstruiert das Transkript aus seinem öffentlichen Schlüssel, `epk`, `ct_M` und dem Kontext, berechnet `ss_X = X25519(sk_X, epk)` und `ss_M, ok = ML-KEM-768.Decaps(sk_M, ct_M)`. Bei `ok = false` oder `ss_X = 0` wird die gesamte Operation abgelehnt.
+
+**Wichtig:**
+
+- Die genaue Konstruktion ist gegen etablierte Hybrid-KEM-Verfahren (z. B. X-Wing/HPKE-Hybrid, sofern standardisiert und geprüft) zu validieren. Dieser Entwurf ist **keine Implementierungsfreigabe**.
+- Der Kontext muss Zweck, Vault-ID, Geräte-IDs und Transkript-Nonce enthalten, damit Chiffrate nicht zwischen Rollen oder Sitzungen wiederverwendet werden können.
+- Die längsten public Keys und Ciphertexte sind in den Limits der Parser zu berücksichtigen.
+
+## 6. Hybrid-Signatur (Entwurf, Review erforderlich)
+
+**Schlüsselerzeugung:** unabhängig Ed25519- und ML-DSA-65-Schlüsselpaar erzeugen. Öffentlicher Schlüssel: `pk = (pk_Ed, pk_MLDSA)`. Die beiden Schlüssel werden nicht aus demselben Seed abgeleitet.
+
+**Signieren von `message` mit Kontext `context`:**
+
+```text
+M = "safeky/v1/sig" || lp(context) || lp(message)
+sig = Ed25519.Sign(sk_Ed, M) || ML-DSA-65.Sign(sk_MLDSA, M)
+```
+
+**Verifizieren:** Beide Signaturen über dasselbe `M` müssen gültig sein. Schlägt eine fehl, ist die Signatur ungültig. Es gibt keinen Fallback auf nur ein Verfahren.
+
+- `context` bindet Zweck und Kontext, z. B. `device-list`, `sync-record`, `snapshot`, `pairing-confirm`.
+- Bei der Verifikation müssen die zum `device_id` gehörenden öffentlichen Schlüssel verwendet werden; die Bindung von `device_id` an `(pk_sig, pk_kem)` wird in der Geräteliste signiert und bei der Paarung geprüft.
+- Die exakte Kodierung von `message` (kanonisches CBOR) und die Reihenfolge der Schlüssel werden in M1 festgelegt.
+
+## 7. Geräteidentität und Paarung
+
+- **DeviceSigKey** (Ed25519 + ML-DSA-65) und **DeviceKemKey** (X25519 + ML-KEM-768) werden bei der Ersteinrichtung auf dem Gerät erzeugt und lokal geschützt gespeichert.
+- `device_id = SHA-512("safeky/v1/device-id" || canonical(pk_sig) || canonical(pk_kem))[0..16]`.
+- **Pairing-Kanal:** Ein neues Gerät und ein entsperrtes Bestandsgerät führen einen authentifizierten hybriden Schlüsselaustausch durch. Beide Geräte zeigen einen Short Authentication String (SAS), den der Nutzer auf beiden Seiten bestätigt. Der SAS wird aus dem Transkript-Hash abgeleitet (z. B. 8 Ziffern oder eine äquivalente Zeichenfolge). Commitment-Reveal verhindert, dass ein Angreifer den SAS durch Ausprobieren manipulieren kann.
+- Nach bestätigtem SAS transferiert das Bestandsgerät den RootKey (und über den anschließenden Sync den aktuellen VaultKey) mit hybridem KEM, gebunden an die neuen Geräteschlüssel und das Pairing-Transkript.
+- Das neue Gerät wählt seine lokale Master-Passphrase, leitet seine KEK ab und wrappt den empfangenen RootKey damit. Es gibt keinen gemeinsamen „Account-Schlüssel“, der vom Server abhängt.
+- Das Bestandsgerät signiert die Aufnahme des neuen Geräts in die Geräteliste. Weitere Geräte übernehmen die Änderung nach Signaturprüfung.
+
+## 8. Sync-Digest
+
+Für den Vergleich von Item-Zuständen ohne Übertragung des vollständigen Records wird ein keyed Digest verwendet:
+
+```text
+sync_mac_key = HKDF(VaultKey, salt = vault_id || epoch, info = "safeky/v1/sync-digest")
+state_digest  = HMAC-SHA-512(sync_mac_key, canonical_plaintext_state)
+```
+
+Der Digest deckt den kanonischen Klartextzustand inklusive kausaler Metadaten ab. Er ist deterministisch und erlaubt gepaarten Geräten den Vergleich, ohne Klartext zu übertragen. Ein Angreifer ohne VaultKey kann den Digest nicht sinnvoll interpretieren.
+
+## 9. Schlüssel-Lebenszyklus
+
+### 9.1 Vault anlegen
+
+1. Master-Passphrase wählen; lokales Salt und Argon2id-Parameter erzeugen; KEK ableiten.
+2. RootKey und VaultKey[0] zufällig erzeugen.
+3. RootKey mit KEK wrappen; VaultKey mit RootKey wrappen.
+4. Recovery-Code zufällig erzeugen und RootKey damit wrappen; dem Nutzer sicher anzeigen und niemals automatisch online speichern.
+5. Gerät in die Geräteliste aufnehmen; Geräteliste signieren.
+
+### 9.2 Master-Passphrase ändern
+
+1. Aktuelles RootKey mit alter KEK entsperren (oder Recovery-Code verwenden).
+2. Neues Salt und neue Argon2id-Parameter erzeugen; neue KEK ableiten.
+3. RootKey mit neuer KEK neu wrappen; alten Wrap verwerfen.
+4. Keine Neuverschlüsselung der Items. Die Änderung ist gerätelokal.
+
+### 9.3 Neues Gerät paaren
+
+1. Neue Geräteschlüssel erzeugen; Pairing-Kanal mit hybridem KEM und SAS aufbauen.
+2. Bestandsgerät wrappt RootKey hybrid an das neue Gerät; das neue Gerät wrappt ihn unter seiner eigenen KEK.
+3. Geräteliste um das neue Gerät ergänzen, signieren und synchronisieren.
+4. Neues Gerät erhält per Sync den aktuellen Vault-Zustand (verschlüsselte Records und Anhänge).
+
+### 9.4 Gerät widerrufen
+
+1. Ein entsperrtes, vertrauenswürdiges Gerät entfernt das Zielgerät aus der Geräteliste und signiert die Änderung.
+2. Neue zufällige Werte für **RootKey**, **VaultKey** (Epoche +1), **alle ItemKeys** und **alle AttachmentKeys** erzeugen.
+3. Alle Items und Anhänge neu verschlüsseln; neue Item-/Attachment-Keys mit dem neuen VaultKey wrappen; neuen VaultKey mit neuem RootKey wrappen.
+4. Neuen RootKey für alle verbleibenden Geräte per hybridem KEM wrappen und beim nächsten Sync übertragen; Recovery-Code neu wrappen.
+5. Geräteliste, Epoche und neue Records signieren und an verbleibende Geräte synchronisieren.
+
+Bereits auf dem widerrufenen Gerät vorhandene Daten und alte Schlüssel können nicht gelöscht werden. Die Rotation stellt sicher, dass es **künftige** Daten nicht entschlüsseln kann, selbst wenn es später Ciphertext erhält.
+
+### 9.5 Backup/Export
+
+- Der `.safeky`-Container enthält den verschlüsselten Vault-Zustand, die verschlüsselten Anhänge und die für die Wiederherstellung nötigen gewrappten Schlüssel.
+- Der RootKey wird im Backup zusätzlich mit einem aus der Backup-Passphrase abgeleiteten Schlüssel (Argon2id) gewrappt. Der Recovery-Code kann alternativ zum Entsperren verwendet werden.
+- Exporte sind versioniert und enthalten Suite, KDF-Parameter, Epoche und Integritätsschutz (AEAD). Klartext-Exporte sind nicht Teil dieser Spezifikation und werden separat behandelt.
+
+## 10. Implementierungsanforderungen
+
+- **Bibliotheken:** Kandidaten sind libcrux (ML-KEM, ML-DSA, X25519, Ed25519) und RustCrypto (`argon2`, `chacha20poly1305`, `hkdf`, `sha2`, `x25519-dalek`, `ed25519-dalek`, `ml-kem`, `ml-dsa`). Auswahl nach Reifegrad, Auditlage, WASM-/Android-Unterstützung und Performance. Keine selbst implementierten Primitive.
+- **Umsetzungsstand (Entwurf):** [`../crates/safeky-crypto`](../crates/safeky-crypto/src/lib.rs) implementiert AEAD, KDF, Hybrid-KEM und Hybrid-Signatur nach diesem Entwurf (26 Unit-Tests). [`../crates/safeky-vault`](../crates/safeky-vault/src/lib.rs) nutzt diese Bausteine für den lokalen Container (RootKey/VaultKey/ItemKeys, Recovery-Code, verschlüsselte Records). Erste Desktop-Messwerte: [`../spikes/crypto-benchmark.md`](../spikes/crypto-benchmark.md). Das `ml-kem`-README (0.3.8) warnt ausdrücklich, dass die Implementierung nie unabhängig auditiert wurde; das gleiche Prüfniveau ist für `ml-dsa` und die Hybrid-Kombiner sicherzustellen. Vor Produktion: unabhängiges Audit oder Wechsel auf eine auditierte/verifizierte Implementierung. Die Record- und Container-Formate sind in [`vault-format.md`](vault-format.md) dokumentiert.
+- **Konstantzeit:** Vergleich von Tags und Schlüsseln über konstante Zeitprimitiven; keine Geheimnisse in Fehlermeldungen oder Debug-Ausgaben.
+- **Fehlerbehandlung:** Krypto-Fehler werden nicht in der UI detailliert unterschieden, wenn sie Orakel bilden könnten. Parser lehnen nicht-kanonisches CBOR und unbekannte Suite-IDs ab.
+- **Testvektoren:** Known-Answer-Tests für ML-KEM-768, ML-DSA-65, X25519, Ed25519, Argon2id, XChaCha20-Poly1305 und die Hybrid-Kombiner; Property-Tests für Encode/Decode und Wrap/Unwrap; negative Tests für Downgrade, falsche AAD, manipulierte Signaturen.
+- **Fuzzing:** Parser für Vault-Records, CBOR, Backup-Container und Importformate.
+- **Speicher:** Zeroize für Schlüssel und Klartext; in Sprachen mit Garbage Collector (Kotlin/JS) werden Geheimnisse möglichst im Rust-/WASM-Core gehalten und nur als kurzlebige Kopien herausgegeben. WASM-Linearmemory lässt sich nicht garantiert sicher löschen; das wird im Threat Model als Restrisiko geführt.
+
+## 11. Offene Review-Fragen
+
+1. Ist der Hybrid-KEM-Kombiner (§ 5) korrekt und deckungsgleich mit einem etablierten Verfahren, oder sollte ein standardisierter Hybrid-KEM (z. B. X-Wing) verwendet werden?
+2. Ist die Hybrid-Signatur-Konstruktion (§ 6) sicher gegen Schlüsselmischung und Replay? Sind beide öffentlichen Schlüssel ausreichend im Kontext gebunden?
+3. Wie werden kanonisches CBOR und die AAD exakt definiert, inklusive Edge Cases (Duplikate, unendliche Längen, nicht-kanonische Integer)?
+4. Key-Commitment-Eigenschaften: Besteht für die gewählten AEAD-Envelopes ein relevantes Risiko, und braucht es eine zusätzliche Commitment-Prüfung?
+5. Sind die Argon2id-Parameter auf Low-End-Android und im WASM-Kontext vertretbar? Wie wird die Kalibrierung deterministisch im Header abgebildet?
+6. Wie wird der RootKey-Transfer beim Pairing gegen einen kompromittierten Broker/Relay abgesichert? Reicht SAS + hybrides KEM, oder ist ein zusätzlicher Kanal nötig?
+7. Wie wird der Recovery-Code kodiert und geprüft, ohne die Entropie zu verringern?
+8. Verhalten bei ML-KEM-Decapsulationsfehlern und bei ungültigen X25519-Punkten (einheitliche Fehler, keine Seitenkanäle).
+9. Sollen zukünftige Suiten (z. B. ML-KEM-1024, SLH-DSA) vorbereitet werden, und wie wird die Suite-Aushandlung versioniert?
+10. **Signatur-Overhead:** Eine hybride Signatur ist 3.373 Bytes groß und Signieren dauert auf dem Desktop ca. 0,5–2,1 ms (zwei Läufe, hohe Varianz). Soll jede Item-Änderung einzeln signiert werden, oder wird pro Sync-Runde ein Batch-/Merkle-Root signiert? Das Sync-Protokoll muss die gewählte Variante abbilden.
+11. **Key-Commitment und Hybrid-KEM-Standardisierung:** Vor Implementierungsfreigabe prüfen, ob ein standardisierter Hybrid-KEM (z. B. X-Wing) den Entwurf ersetzen sollte.

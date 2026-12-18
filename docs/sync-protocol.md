@@ -1,0 +1,263 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Safeky – P2P-Sync-Protokoll (Entwurf)
+
+- **Status:** Entwurf v0.1 – nicht implementiert, Review ausstehend
+- **Stand:** 18. Dezember 2026
+- **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`ROADMAP.md`](ROADMAP.md)
+
+Dieses Dokument beschreibt das geplante Sync- und Pairing-Protokoll für die direkte P2P-Synchronisation zwischen gepaarten Geräten. Es ist ein logischer Entwurf; Wire-Format, CBOR-Schemata und Testvektoren werden in M1/M3 eingefroren.
+
+## 1. Ziele und Nicht-Ziele
+
+### Ziele
+
+- Synchronisation zwischen Desktop- und Android-Geräten ohne zentralen Server.
+- Verlustfreie Behandlung gleichzeitiger Offline-Änderungen; keine stillen Überschreibungen von Geheimnissen.
+- Sicherheit gegen manipulierte oder wiederholte Nachrichten; Widerruf eines Geräts mit kryptografischer Wirkung für zukünftige Daten.
+- Funktionieren im LAN und – mit NAT-Traversal und Relay-Fallback – über das Internet.
+- Idempotente, unterbrechbare Synchronisation.
+
+### Nicht-Ziele
+
+- Kein Echtzeit-Sync und kein asynchroner Briefkasten in v1.0.
+- Keine zentrale Reihenfolge und kein Server, der Inhalte speichert oder interpretiert.
+- Kein Teilen zwischen Nutzern, keine Rollen und keine Schlüsselverzeichnisse.
+- Keine Synchronisation mit ungepaarten Geräten.
+
+## 2. Begriffe und Bezeichner
+
+| Begriff | Bedeutung |
+|---|---|
+| `VaultId` | zufällige 128-Bit-ID des Vaults |
+| `DeviceId` | 128-Bit-Hash der gebundenen Geräteschlüssel (siehe Crypto-Spec) |
+| `ItemId` | zufällige 128-Bit-ID eines Items |
+| `AttachmentId` | zufällige 128-Bit-ID eines Anhangs |
+| `Dot` | `(DeviceId, counter)` – eindeutige Kennung einer Änderung |
+| `CausalContext` | Version Vector: Abbildung `DeviceId → höchster gesehener Counter` |
+| `Epoch` | Zähler der Vault-Schlüsselgeneration |
+| `Record` | signierter, verschlüsselter Item-/Tombstone-/Metadaten-Record |
+
+Counter sind monoton pro Gerät und werden bei jeder lokalen Änderung erhöht. Sie werden nicht wiederverwendet.
+
+## 3. Merge-Modell
+
+Safeky verwendet ein **staatbasiertes Multi-Value-Register-Modell** (CRDT-artig) auf Feldebene. Es gibt kein globales Operationslog: Jedes Gerät speichert den aktuellen Zustand eines Items samt kausaler Metadaten und tauscht bei Bedarf vollständige, verschlüsselte Records aus.
+
+### 3.1 Item-Zustand
+
+Ein Item besteht aus:
+
+- `context`: `CausalContext` des Items,
+- `lifecycle`: Multi-Value-Register mit Werten `active` oder `deleted`; jede Feldbearbeitung schreibt zusätzlich ein frisches `active`-Dot,
+- `fields`: Map von Feldnamen auf Multi-Value-Register (z. B. `title`, `username`, `password`, `urls`, `totp`, `passkeys`, `notes`, `custom_fields`),
+- `payload`: verschlüsselter Inhalt, der die Werte und Konfliktwerte enthält,
+- `state_digest`: keyed Digest über den kanonischen Klartextzustand (siehe Crypto-Spec).
+
+Die Referenzimplementierung dieser Regeln liegt in [`../crates/safeky-sync`](../crates/safeky-sync/src/lib.rs) und wird mit Unit- und Random-Property-Tests (Kommutativität, Idempotenz, Assoziativität, Konfliktauflösung) geprüft.
+
+Ein Multi-Value-Register `R` ist eine Menge von Einträgen `(dot, value)` mit der Invariante, dass kein `dot` von einem anderen Eintrag desselben Registers kausal dominiert wird.
+
+### 3.2 Lokale Änderung
+
+Bei einer Änderung an Item `I` auf Gerät `D`:
+
+1. `counter = context[D] + 1`; `dot = (D, counter)`.
+2. `context[D] = counter`; alle anderen Einträge in `context` bleiben erhalten.
+3. Das geänderte Feld-Register wird durch `{(dot, neuer_wert)}` ersetzt.
+4. Andere Felder bleiben unverändert.
+5. Zusätzlich wird ein frisches `Active`-Lebenszyklus-Dot geschrieben (eigenes Dot, das den Lifecycle ersetzt). Eine Bearbeitung ist damit auch die Aussage „das Item existiert“. Erst dadurch wird „Löschen auf A gegen Bearbeiten auf B“ zu einem sichtbaren Lifecycle-Konflikt statt zu einem stillen Sieg des Löschens.
+6. Der Record wird neu verschlüsselt, signiert und lokal gespeichert.
+
+Eine Nutzerauflösung eines Konflikts ist ebenfalls eine lokale Änderung und erzeugt ein neues Dot, das die Konfliktwerte dominiert. Zwei gleichzeitige Löschungen auf verschiedenen Geräten erzeugen zwei `Deleted`-Dots, gelten aber nicht als Konflikt: Das Item ist gelöscht, sobald alle aktiven Lifecycle-Werte `Deleted` sind. Ein Konflikt liegt nur vor, wenn gleichzeitig `Active` und `Deleted` vorhanden sind.
+
+### 3.3 Merge zweier Zustände A und B
+
+Ein Eintrag `(dot, value)` in einem Register ist nur dann aktiv, wenn er noch nicht durch eine spätere Änderung ersetzt wurde. `context` enthält **alle** jemals gesehenen Dots – auch die noch aktiven. Deshalb reicht „Dot ist in context enthalten“ nicht als Superseded-Kriterium.
+
+1. `C = componentwise_max(A.context, B.context)`.
+2. Für jedes Feld-Register `R`:
+   - Bilde die Vereinigung der Einträge aus `A.register` und `B.register`.
+   - Entferne einen Eintrag `(d, v)` aus `A.register`, wenn `d` in `B.context` enthalten **und nicht** in `B.register` enthalten ist. Das bedeutet: B hat `d` gesehen und inzwischen durch eine neuere Änderung ersetzt.
+   - Entferne symmetrisch einen Eintrag `(d, v)` aus `B.register`, wenn `d` in `A.context` enthalten **und nicht** in `A.register` enthalten ist.
+   - Entferne Duplikate mit identischem `dot` und identischem Wert.
+   - Haben zwei Einträge dasselbe `dot`, aber unterschiedliche Werte, liegt eine Protokollverletzung oder Äquivokation vor: Record ablehnen und Sicherheitsereignis melden.
+3. Enthält ein Register nach dem Merge keinen Eintrag, ist der Record ungültig und wird abgelehnt. Jeder aktive Dot muss im zugehörigen `context` enthalten sein; auch das wird validiert.
+4. Die Konfliktwerte werden deterministisch sortiert (z. B. nach `DeviceId`, dann Counter), damit Digests und UI stabil sind.
+
+> **Review-Hinweis (M0):** Eine frühere Fassung dieses Entwurfs strich Einträge allein anhand von `context`. Das hätte einen gemeinsamen, unveränderten Eintrag gelöscht, sobald beide Geräte denselben Dot in ihrem Kontext tragen. Die obige Regel prüft zusätzlich, ob der Dot im anderen Register noch vorhanden ist. Diese Logik muss in M1 mit Property-Tests (Konvergenz, Idempotenz, Assoziativität, Kommutativität) abgesichert werden.
+
+### 3.4 Beispiele
+
+**Gleichzeitige Passwortänderung.** Gerät A und B ändern offline dasselbe Passwort. `dot_A` ist nicht in `B.context`, `dot_B` nicht in `A.context`. Nach dem Merge enthält das Passwort-Register beide Werte. Die UI zeigt einen Konflikt; der Nutzer wählt einen Wert oder gibt einen neuen ein. Die Auflösung auf A erzeugt `dot_C`; sobald B diesen Zustand merged, sind `dot_A` und `dot_B` dominiert und der Konflikt ist aufgelöst.
+
+**Sequentielle Änderung.** B hat A's Änderung bereits gesehen und ändert danach das Feld. `dot_A` ist in `B.context`; nach dem Merge bleibt nur B's neuerer Wert.
+
+**Löschen vs. Ändern.** A löscht, B ändert offline. `lifecycle` enthält nach dem Merge `deleted` und `active`; das Item bleibt mit Konfliktmarkierung sichtbar. Der Nutzer entscheidet: wiederherstellen oder endgültig löschen. Löschen dominiert nur dann, wenn es die Änderung kausal gesehen hat.
+
+**Löschen dominiert.** Wurde B's Änderung von A vor dem Löschen gesehen, ist `dot_B` in `A.context`; nach dem Merge bleibt nur `deleted`.
+
+### 3.5 Tombstones und Aufbewahrung
+
+- Ein gelöschtes Item bleibt als Tombstone-Record erhalten, bis **alle derzeit in der Geräteliste geführten Geräte** die Löschung kausal übernommen haben.
+- Ein Gerät signalisiert den Übernahme stand über seinen `CausalContext` in der Sync-Zusammenfassung. Ein Tombstone wird lokal entfernt, wenn alle aktiven Geräte ihn dominieren.
+- Geräte, die lange offline waren, erhalten Tombstones weiterhin, solange sie in der Geräteliste stehen. Wird ein Gerät widerrufen, entfällt es aus dieser Bedingung.
+- Ein neues Gerät erhält einen verschlüsselten Snapshot ohne bereits bereinigte Tombstones; es startet keinen Wiederbelebungsversuch.
+- Diese Regel kann dazu führen, dass Tombstones lange aufbewahrt werden. Das ist für einen persönlichen Vault akzeptabel; Speicheroptimierung ist nachrangig gegenüber Datenverlustfreiheit.
+
+## 4. Zusammenfassungen und Delta-Erkennung
+
+Zu Beginn einer Sync-Sitzung tauschen die Geräte **Zusammenfassungen** aus:
+
+```text
+VaultSummary {
+  vault_id, epoch, protocol_version, device_id,
+  device_list_digest,
+  items: [ { item_id, record_type, state_digest } ],
+  attachments: [ { attachment_id, size, digest? } ],
+  causal_context: CausalContext   // für Tombstone-Aufräumen
+}
+```
+
+- `state_digest` ist der keyed HMAC über den kanonischen Klartextzustand (siehe Crypto-Spec). Gleicher Digest bedeutet mit überwältigender Wahrscheinlichkeit gleicher Zustand; unterschiedliche Digests lösen eine Übertragung des Records aus.
+- Der Digest verrät ohne VaultKey nichts über den Inhalt. Die Zusammenfassung wird ausschließlich über die authentifizierte Verbindung zwischen gepaarten Geräten übertragen.
+- Große Vaults werden in Chunks übertragen; eine spätere Optimierung über Merkle-Bäume ist möglich, aber nicht für v1.0 erforderlich.
+- Anhänge werden nicht in die Item-Zusammenfassung gepackt, sondern über `attachment_id` und Größe referenziert. Das empfangende Gerät fordert nur fehlende Blobs an.
+
+## 5. Sync-Sitzung
+
+### 5.1 Voraussetzungen
+
+- Beide Geräte sind gepaart, entsperrt und kennen denselben Vault.
+- Die Verbindung ist authentifiziert (Geräteschlüssel) und transportverschlüsselt (QUIC/TLS 1.3, hybrid PQ wo verfügbar).
+- Die Geräteliste des Peers wird anhand der lokalen, signierten Liste geprüft.
+
+### 5.2 Ablauf
+
+```text
+A                                   B
+│──── Hello(vault, epoch, device) ──►│
+│◄─── Hello(vault, epoch, device) ────│
+│──── Summary (Chunks) ──────────────►│
+│◄─── Summary (Chunks) ───────────────│
+│◄─── Want(item_ids, attachment_ids) ─│
+│──── Records (signiert, verschlüsselt, gebatcht) ──►│
+│──── Blobs (verschlüsselt, gestreamt) ──────────────►│
+│◄─── Applied(state_digests) ─────────│
+│──── Applied(state_digests) ────────►│
+│──── Done / nächste Runde ──────────►│
+```
+
+1. **Hello:** Protokollversion, Vault-ID, Epoche, Geräte-ID und Gerätelisten-Digest austauschen. Unbekannte Vaults oder nicht vertrauenswürdige Geräte werden sofort abgelehnt.
+2. **Summary:** Beide Seiten senden ihre Zusammenfassung in Chunks. Aus den Differenzen ergeben sich die anzufordernden Records und fehlenden Anhänge.
+3. **Want / Records:** Der Empfänger fordert die fehlenden IDs an. Der Sender sendet signierte Records in Batches. Der Empfänger prüft für jeden Record:
+   - Signatur des sendenden Geräts gegen die Geräteliste,
+   - Vault-ID und Epoche,
+   - kanonische Kodierung und Größenlimits,
+   - `state_digest` nach dem Merge (muss dem erwarteten Zustand entsprechen).
+4. **Merge:** Der Record wird entschlüsselt und gemäß § 3 in den lokalen Zustand gemergt. Das Ergebnis wird in einer lokalen Transaktion gespeichert.
+5. **Anhänge:** Fehlende Blobs werden in Chunks gestreamt, entschlüsselt geprüft und gespeichert. Abbruch mitten im Blob führt nicht zu einem sichtbaren Teil-Anhang.
+6. **Applied / Done:** Empfangene Zustände werden bestätigt. Beide Seiten wiederholen den Abgleich, bis keine Differenzen mehr bestehen oder die maximale Rundenzahl erreicht ist.
+7. **Lokale Änderungen während des Syncs:** Sie bleiben in der lokalen Outbox und werden in der nächsten Runde oder beim nächsten Sync berücksichtigt. Der lokale Zustand wird nie durch einen älteren Peer-Stand überschrieben – es wird immer gemergt.
+
+### 5.3 Epochen-Konflikt
+
+- Hat ein Peer eine niedrigere Epoche (z. B. weil ein Gerät widerrufen wurde), verweigert das Gerät mit der höheren Epoche das Mergen von Inhalten der alten Epoche.
+- Ist der Peer noch in der aktuellen Geräteliste, erhält er den neuen RootKey (gewrappt an seinen hybriden KEM-Public-Key) und den aktuellen Snapshot. Voraussetzung: Der sendende Peer besitzt den neuen RootKey und die Signatur der Geräteliste.
+- Ist der Peer nicht mehr in der Geräteliste, wird die Verbindung abgelehnt.
+- Bei gleichzeitig entstandenen, unterschiedlichen Epochen mit derselben Nummer wird die höhere, gültig signierte Epoche bevorzugt; bleibt ein Widerspruch, muss der Nutzer entscheiden. Die genaue Konfliktregel ist in M3 als ADR festzuhalten.
+
+### 5.4 Fehler, Wiederaufnahme und Grenzen
+
+- Jede Nachricht ist idempotent behandelbar; Records werden anhand `(item_id, state_digest)` erkannt. Ein erneuter Merge desselben Zustands ändert nichts.
+- Verbindungsabbrüche sind erlaubt; die Sitzung beginnt mit einem neuen Summary-Abgleich. Es gibt keinen fragilen Sitzungszustand, der einen Neustart verhindert.
+- Limits (werden in M3 konkretisiert): maximale Record-Größe, maximale Batch-Größe, maximale Anzahl Items pro Summary-Chunk, maximale Anhangsgröße, Zeitlimits pro Schritt, maximale Rundenzahl.
+- Unbekannte Protokollversionen, Suiten oder Record-Typen werden abgelehnt, nicht ignoriert.
+- Fehlgeschlagene Signaturprüfung, nicht-kanonisches CBOR oder Äquivokation führen zum Abbruch der Sitzung und zu einem lokalen Sicherheitsereignis.
+
+## 6. Gerätepaarung
+
+### 6.1 Ausgangslage
+
+Das neue Gerät besitzt noch keine Vault-Schlüssel. Es erzeugt zunächst seine hybriden Geräteschlüssel (Signatur und KEM). Das Bestandsgerät ist entsperrt und vertraut.
+
+### 6.2 Ablauf mit QR-Code
+
+1. **Einladung:** Das Bestandsgerät erzeugt eine kurzlebige Einladung mit Protokollversion, eigener `DeviceId`, öffentlichen Signatur-/KEM-Schlüsseln, Nonce, Ablaufzeit und optional Relay-/Adresshinweisen. Sie wird als QR-Code angezeigt und kann zusätzlich als Textdatei exportiert werden. Die Einladung ist vom Bestandsgerät signiert.
+2. **Scannen:** Das neue Gerät scannt den QR-Code, erzeugt seine Schlüssel und eine eigene Nonce und nimmt Kontakt über den angegebenen Transportweg auf.
+3. **Schlüsselaustausch:** Beide Seiten führen einen hybriden KEM-Austausch mit Commitment-Reveal durch. Der Einladungs-Hash und beide Nonces gehen in das Transkript ein.
+4. **SAS:** Beide Geräte zeigen denselben Short Authentication String (z. B. 8 Ziffern oder eine gleichwertige Zeichenfolge). Der Nutzer bestätigt ihn auf **beiden** Geräten. Stimmt er nicht überein oder wird die Bestätigung abgelehnt, wird die Paarung abgebrochen.
+5. **Schlüsseltransfer:** Das Bestandsgerät wrappt den RootKey mit hybridem KEM an den neuen Geräte-KEM-Schlüssel und signiert die Übertragung. Das neue Gerät entsperrt und wrappt den RootKey unter seiner eigenen lokalen KEK.
+6. **Geräteliste:** Das Bestandsgerät trägt das neue Gerät in die signierte Geräteliste ein. Weitere Geräte übernehmen die Änderung nach Signaturprüfung.
+7. **Erstsynchronisation:** Das neue Gerät erhält einen verschlüsselten Snapshot und die fehlenden Anhänge. Es startet keine eigenen Änderungen, bevor der Snapshot vollständig und verifiziert ist.
+
+### 6.3 Paarung ohne Kamera
+
+Für Desktop-zu-Desktop steht derselbe Einladungsinhalt als Zeichenkette oder Datei zur Verfügung. Der SAS muss über einen zweiten Kanal verglichen werden (z. B. Anzeige auf beiden Geräten). Die kryptografischen Schritte bleiben identisch.
+
+### 6.4 Sicherheit der Paarung
+
+- Die Einladung ist zeitlich begrenzt und nur einmal verwendbar.
+- Das Bestandsgerät muss entsperrt sein; Paarung aus dem gesperrten Zustand ist nicht möglich.
+- Der SAS wird erst nach Austausch bindender Commitments angezeigt, damit ein Man-in-the-Middle ihn nicht durch Grinding beeinflussen kann.
+- Nach erfolgreicher Paarung werden alle Sitzungsschlüssel verworfen.
+- Ein kompromittiertes Bestandsgerät kann weitere Geräte hinzufügen; das ist bei Einzelbenutzer-Vaults unvermeidbar und wird durch die sichtbare Geräteliste und Widerrufsmöglichkeit adressiert.
+
+## 7. Geräteliste, Widerruf und Schlüsselrotation
+
+### 7.1 Geräteliste
+
+- Die Geräteliste enthält für jedes Gerät: `DeviceId`, öffentliche Signatur- und KEM-Schlüssel, Anzeigename, Aufnahmezeitpunkt, Status (`active`, `revoked`), Signatur der ausstellenden Geräte.
+- Änderungen werden als signierte Vault-Metadaten-Records synchronisiert.
+- Die Geräteliste ist für alle aktiven Geräte sichtbar. Unbekannte Geräte werden nie automatisch akzeptiert.
+
+### 7.2 Widerruf
+
+Ein Widerruf wird auf einem entsperrten, vertrauenswürdigen Gerät ausgelöst:
+
+1. Zielgerät in der Geräteliste auf `revoked` setzen und signieren.
+2. Neue zufällige Werte für RootKey, VaultKey (Epoche +1), alle ItemKeys und alle AttachmentKeys erzeugen.
+3. Alle Items und Anhänge neu verschlüsseln; neue Wraps mit dem neuen VaultKey und RootKey erzeugen.
+4. Den neuen RootKey für jede verbleibende aktive Geräte-ID per hybridem KEM wrappen und als „pending key transfer“ speichern, bis das jeweilige Gerät bestätigt hat.
+5. Recovery-Code mit dem neuen RootKey neu wrappen (der alte Recovery-Wrap wird ungültig).
+6. Geräteliste und neue Records signieren und an verbleibende Geräte synchronisieren.
+
+Verbleibende Geräte, die beim Widerruf offline sind, erhalten den neuen RootKey und den neuen Snapshot beim nächsten Sync. Sie prüfen die Signatur der Geräteliste und die neue Epoche, bevor sie ihren Zustand ersetzen.
+
+**Grenze:** Ein widerrufenes Gerät kann bereits heruntergeladene alte Daten und Schlüssel behalten. Es kann keine neuen Daten der aktuellen Epoche entschlüsseln. „Widerruf“ ist daher kein Löschen auf dem entfernten Gerät.
+
+### 7.3 Verhalten bei verlorenem Gerät
+
+- Sofort auf einem verbleibenden Gerät widerrufen, damit neue Änderungen nicht mehr mit dem alten Schlüssel geschützt sind.
+- Master-Passphrase auf verbleibenden Geräten ändern, falls sie auf dem verlorenen Gerät bekannt war.
+- Passkeys und Passwörter, die auf dem verlorenen Gerät exponiert waren, nach Möglichkeit beim jeweiligen Dienst rotieren.
+
+## 8. Transport-Abstraktion
+
+Der Sync-Core kennt nur eine `SyncTransport`-Schnittstelle:
+
+```text
+trait SyncTransport {
+    discover_peers() -> Vec<PeerHint>;
+    connect(device_id, hint) -> Session;
+    send(session, bytes);
+    recv(session) -> bytes;
+}
+```
+
+- **Gewählt:** `iroh` 1.7 (ADR-0005) mit QUIC, NAT-Traversal und Relay-Fallback. `libp2p` wurde im M0-Spike als Alternative geprüft und verworfen.
+- **Produktions-Preset:** kein `N0`-Preset; konfigurierte/selfhosted Relays, direkte Adressen und LAN-Discovery. Die Relay-URL wird in der Pairing-Einladung mitgegeben.
+- Relays sind reine Paketweiterleiter; sie terminieren keine Vault-Verschlüsselung und speichern nichts.
+- Discovery-Ergebnisse sind unverbindliche Hinweise; die Authentifizierung erfolgt immer über die gepaarten Geräteschlüssel.
+
+## 9. Offene Fragen (M0/M3)
+
+1. **State-Digest vs. kausale Zusammenfassung:** Reicht der keyed Digest, oder soll zusätzlich der Version Vector übertragen werden, um Manipulationen und Kollisionen robuster zu erkennen?
+2. **Geräteliste als CRDT:** Wie werden gleichzeitige Aufnahmen und Widerrufe verschiedener Geräte zusammengeführt, ohne dass ein ungültiger Zustand entsteht?
+3. **Epochen-Kollision:** Regel für gleichzeitig erzeugte Epochen mit derselben Nummer.
+4. **Pairing-Format:** Exakte QR-/Dateistruktur, Commitment-Reveal, SAS-Ableitung und Ablaufzeiten.
+5. **Transport:** `iroh` oder `libp2p`; Verhalten hinter CGNAT, IPv6, restriktiven Firmennetzen und auf Android.
+6. **Relay-Betrieb:** Standard-Relay, Selfhosting, Konfiguration und Transparenz.
+7. **Große Vaults:** Chunking, Merkle-Bäume, Speicherbedarf bei vielen Anhängen.
+8. **Gleichzeitige lokale Änderungen während des Syncs:** genaue Queue- und Transaktionssemantik.
+9. **Wiederherstellung:** Verhalten, wenn ein Gerät mit einer älteren, aber formal gültigen Geräteliste zurückkehrt.

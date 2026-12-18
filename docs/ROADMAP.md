@@ -1,0 +1,356 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Safeky – Architektur und Roadmap
+
+Stand: 18. Dezember 2026
+
+> **Status:** Planung (M0). Verbindliche Detaildokumente: [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md). Entscheidungen stehen in [`adr/`](adr/README.md).
+
+## 1. Festgelegte Entscheidungen
+
+| Thema | Entscheidung |
+|---|---|
+| Nutzung | Persönlicher Vault, ein Eigentümer, mehrere Geräte ([ADR-0003](adr/0003-single-user-scope.md)) |
+| Synchronisation | Peer-to-Peer (P2P), kein zentraler Safeky-Sync-Server und kein Safeky-Benutzerkonto ([ADR-0001](adr/0001-p2p-sync.md)) |
+| Desktop | Tauri 2 für Windows, macOS und Linux ([ADR-0002](adr/0002-tauri-desktop.md)) |
+| Weitere Plattformen | Android, Chrome-Extension, Firefox-Extension |
+| Funktionen | Passwörter, Passkeys, TOTP; Import und Export |
+| Kryptografie | Hybride Post-Quantum-Kryptografie, Zero Knowledge |
+| Lizenz | GPL-3.0-or-later ([ADR-0004](adr/0004-gpl-3.0-or-later.md)) |
+| Termin | Kein Zieltermin; Fortschritt über Meilensteine und Exit-Kriterien |
+| Nicht in v1.0 | Teilen, Familien/Teams, SaaS, Enterprise-Funktionen, iOS, P2P-Briefkasten |
+
+### Dokumentationsstatus
+
+| Dokument | Inhalt | Status |
+|---|---|---|
+| [`../README.md`](../README.md) | Projektüberblick, Einstieg, Lizenz | Entwurf |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Systemarchitektur, Komponenten, Datenmodell | Entwurf |
+| [`crypto-spec.md`](crypto-spec.md) | Krypto-Suite, Schlüsselhierarchie, Envelopes, Key Lifecycle | Entwurf v0.1, Review ausstehend |
+| [`sync-protocol.md`](sync-protocol.md) | Paarung, Merge-Modell, Sync-Sitzung, Widerruf | Entwurf v0.1, Review ausstehend |
+| [`threat-model.md`](threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken | Entwurf v0.1, Review ausstehend |
+| [`vault-format.md`](vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Grenzwerte, Golden Vector | Entwurf v0.1 |
+| [`adr/`](adr/README.md) | ADRs 0001–0005 akzeptiert; weitere Entscheidungen offen | laufend |
+| [`../CONTRIBUTING.md`](../CONTRIBUTING.md), [`../SECURITY.md`](../SECURITY.md) | Beiträge, DCO, Schwachstellenmeldung | Entwurf |
+
+## 2. Was P2P konkret bedeutet
+
+P2P ist die richtige Wahl für ein privates Einzelvault-Projekt ohne Betriebskosten. Es hat aber Konsequenzen, die von Anfang an im Produkt sichtbar sein müssen:
+
+- **Geräte müssen gleichzeitig erreichbar sein.** Es gibt keinen Server, der Änderungen zwischenspeichert. Synchronisiert wird, wenn sich zwei Geräte direkt erreichen – im LAN oder über das Internet mit NAT-Traversal.
+- **Relays sind nur Transport-Fallback.** Für Verbindungen hinter NAT ist meist ein Relay nötig. Es leitet verschlüsselten QUIC-Verkehr weiter, speichert keine Vault-Daten und sieht keine Klartextinhalte. Es sieht aber Verbindungsmetadaten wie IP-Adressen, Zeitpunkte und Größen. Relays müssen austauschbar und selbst hostbar sein.
+- **Browser-Extensions sind keine vollwertigen P2P-Knoten.** Extensions können keine UDP/TCP-P2P-Verbindungen wie eine native App betreiben. Sie sprechen über Native Messaging mit der Desktop-App als Sync- und Passkey-Broker. Ohne Desktop-App bleibt die Extension lokal (eigener Vault, Import/Export, Autofill), synchronisiert aber nicht direkt.
+- **Desktop und Android sind die Sync-Knoten.** Die Desktop-App betreibt einen optionalen Hintergrund-Agenten (Tray), damit Sync und Passkey-Provider auch ohne sichtbares Fenster funktionieren. Android synchronisiert beim Öffnen der App, optional über einen vom Nutzer aktivierten Foreground-Service.
+- **Kein Konto, keine Server-Anmeldung.** Es gibt kein OPAQUE, keine E-Mail, kein Passwort-Reset und keine 2FA gegenüber einem Server. Identität und Vertrauen entstehen ausschließlich durch Gerätepaarung und Geräteschlüssel.
+- **Backups bleiben Pflicht.** Fällt das letzte Gerät aus, gibt es keinen Cloud-Stand. Der Recovery-Code und verschlüsselte `.safeky`-Backups sind der einzige Weg zurück.
+- **Teilen ist ausgeschlossen.** Die Schlüsselhierarchie wird nicht für Sharing oder Key-Directory-Verfahren ausgelegt. Das hält das Projekt deutlich kleiner.
+
+### Optional, aber nicht Teil von v1.0
+
+Ein **verschlüsselter Briefkasten** (Store-and-Forward) würde asynchrones Sync ermöglichen: Geräte hinterlassen Ende-zu-Ende-verschlüsselte Änderungen bei einem kleinen, selbst hostbaren Dienst oder in einem vom Nutzer gewählten Speicher und holen sie später ab. Die Architektur hält diese Option offen, v1.0 wird aber ohne sie gebaut.
+
+## 3. Architektur
+
+### Leitprinzipien
+
+- **Local-first:** Jede App funktioniert vollständig offline.
+- **Zero Knowledge:** Klartext und Schlüssel verlassen das Gerät nie.
+- **Ein Rust-Core, dünne Plattformschalen:** Krypto, Datenmodell, Vault, P2P-Sync und Import/Export sind plattformunabhängig.
+- **Krypto-Agilität:** Versionierte Formate und Algorithmus-IDs; kein stiller Fallback von hybrid auf klassisch.
+- **Keine Eigenbau-Kryptografie:** Etablierte Bausteine und klar spezifizierte Kombinationen.
+- **Kanonische Serialisierung:** Deterministisches CBOR (RFC 8949) für verschlüsselte und signierte Strukturen; JSON nur für Import/Export und Diagnose.
+- **Open Source von Beginn an:** Öffentliches Repository, ADRs, Threat Model, reproduzierbare Builds, Security-Policy, GPL-3.0-or-later.
+
+Die ausführliche Architekturbeschreibung steht in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+### Komponenten
+
+| Bereich | Umsetzung |
+|---|---|
+| Gemeinsamer Core | Rust-Workspace: `crypto`, `model`, `vault`, `sync`, `p2p`, `import`, `export`, `ffi`, `wasm`, `cli` |
+| Desktop | Tauri 2 mit Rust-Host; UI in TypeScript; Tray-Agent für Sync und Passkey-Broker; native Adapter für Windows-Passkey-Plugin und macOS-Credential-Provider |
+| Android | Kotlin + Jetpack Compose; Rust-Core per UniFFI; Autofill-Service, Credential Manager, BiometricPrompt/Keystore |
+| Browser-Extensions | TypeScript mit Manifest V3; Rust-Core als WebAssembly; Native-Messaging-Host für Desktop-Brücke; Chrome `webAuthenticationProxy` |
+| P2P-Transport | `iroh` 1.7 (ADR-0005); QUIC, NAT-Traversal und Relay-Fallback; Produktions-Preset ohne n0-Abhängigkeit; LAN-Discovery und Relay-Konfiguration folgen in M3 |
+| Lokaler Speicher | SQLite mit verschlüsselten Inhalten; Suchindex nur im Speicher nach dem Entsperren |
+| Backup | Verschlüsselter `.safeky`-Container; manuell oder auf Nutzerwunsch in einem selbst gewählten Speicherort |
+
+### Repository-Struktur (Vorschlag)
+
+```text
+crates/
+  safeky-crypto/      Krypto-Primitive, Envelopes, Schlüsselableitung
+  safeky-model/       Kanonisches Datenmodell
+  safeky-vault/       Vault, Historie, Suche, lokale Persistenz
+  safeky-sync/        Merge-Logik, Konflikte, Sync-Zustandsmaschine
+  safeky-p2p/         Transport, Discovery, Paarung, Relay-Anbindung
+  safeky-import/      Importeure
+  safeky-export/      Exporte
+  safeky-wasm/        WebAssembly-Bindings für Extensions
+  safeky-ffi/         UniFFI-Bindings für Android
+  safeky-cli/         Referenz-Client, Tests, Admin-/Diagnosewerkzeuge
+apps/
+  desktop/            Tauri-App
+  android/            Kotlin-App
+  extension/          gemeinsame Extension-Basis, Chrome-/Firefox-Manifeste
+docs/
+  README.md
+  ROADMAP.md
+  ARCHITECTURE.md
+  crypto-spec.md
+  sync-protocol.md
+  threat-model.md
+  adr/
+```
+
+## 4. P2P-Synchronisation
+
+### 4.1 Transport und Discovery
+
+- **LAN:** mDNS/Discovery, direkte QUIC-Verbindung.
+- **Internet:** Adressierung über Geräteschlüssel; NAT-Traversal (Hole Punching); Relay nur als Fallback, wenn keine direkte Verbindung zustande kommt.
+- **Relay:** leitet ausschließlich transportverschlüsselten Verkehr weiter, speichert nichts. Standard-Relay und Selfhosting-Konfiguration werden in einem ADR festgelegt.
+- **Kein WebRTC:** nicht für Hintergrund-Sync in Tauri oder Extensions geeignet.
+- **Discovery ist nur ein Hinweis:** Vertrauen entsteht ausschließlich über die gepaarte Geräteliste und Gerätesignaturen. Ein fremdes Gerät im LAN wird nie automatisch akzeptiert.
+
+### 4.2 Paarung und Vertrauen
+
+- Jedes Gerät besitzt einen hybriden Identitätsschlüssel: Signatur (Ed25519 + ML-DSA-65) und Verschlüsselung (X25519 + ML-KEM-768).
+- Ein neues Gerät wird per **QR-Code plus Short Authentication String (SAS)** gepaart: Beide Geräte zeigen denselben kurzen Code, der Nutzer bestätigt ihn auf beiden Seiten. Damit wird ein Man-in-the-Middle beim Schlüsselaustausch erkannt.
+- Die Paarung überträgt den Root-Key ausschließlich mit hybrider KEM-Verpackung an das neue Gerät. Das neue Gerät wrappt ihn unter seiner eigenen lokalen KEK (Master-Passphrase).
+- Für Desktop-zu-Desktop ohne Kamera gibt es einen Einladungs-String oder eine Einladungsdatei mit demselben SAS-Verfahren.
+- Die Geräteliste wird als signierte, synchronisierte Struktur geführt. Jedes vertrauenswürdige Gerät kann ein weiteres Gerät hinzufügen oder widerrufen; die UI macht die Liste auf jedem Gerät sichtbar.
+- Detailprotokoll: [`sync-protocol.md`](sync-protocol.md), [`crypto-spec.md`](crypto-spec.md).
+
+### 4.3 Widerruf und Schlüsselrotation
+
+- Widerruf entfernt ein Gerät aus der Vertrauensliste und **rotiert den Root-Key, den Vault-Key (neue Epoche) sowie alle Item- und Attachment-Keys**. Bestehende Items und Anhänge werden dabei neu verschlüsselt.
+- Ehrliche Grenze: Bereits heruntergeladene Daten auf einem widerrufenen oder verlorenen Gerät lassen sich nicht löschen. Widerruf schützt nur davor, dass das Gerät künftige Änderungen entschlüsseln kann.
+- Ein Master-Passphrase-Wechsel wrappt nur den Root-Key neu; eine Schlüsselrotation wegen Gerätewiderruf ist ein eigener Vorgang.
+
+### 4.4 Merge-Modell und Konflikte
+
+Ohne zentralen Server gibt es keine globale Reihenfolge. Deshalb braucht Sync eine kausal geordnete, CRDT-artige Merge-Schicht:
+
+- Jede Änderung trägt kausale Metadaten (Version Vector bzw. Abhängigkeiten) und eine Geräte-ID.
+- Beim Verbinden tauschen Geräte zuerst nur Zusammenfassungen aus (welche Items in welcher Version vorliegen), danach die fehlenden verschlüsselten Änderungen.
+- **Kein stilles Last-Write-Wins für Geheimnisse:** Bei gleichzeitigen Änderungen am selben Feld bleiben beide Werte erhalten und werden in der UI als Konflikt angezeigt. Der Nutzer entscheidet.
+- Unkritische Metadaten dürfen deterministisch zusammengeführt werden; Löschungen sind Tombstones. Gleichzeitiges Löschen und Ändern führt zu einem sichtbaren Konflikt statt zu Datenverlust.
+- Anhänge werden separat verschlüsselt und über ihre Attachment-ID referenziert; die Zuordnung zum Item wird mit synchronisiert.
+- Neue oder lange offline gewesene Geräte erhalten einen verschlüsselten Snapshot. Tombstones bleiben erhalten, bis alle aktiven Geräte sie übernommen haben.
+- Die Merge-Logik wird mit Netzwerksimulationen getestet: Paketverlust, Reihenfolge, Duplikate, gleichzeitige Offline-Edits, Uhrzeitabweichungen und Abstürze mitten im Sync.
+- Detailbeschreibung: [`sync-protocol.md`](sync-protocol.md).
+
+### 4.5 Sync-Sicherheit
+
+- Alle Sync-Nutzlasten sind Ende-zu-Ende verschlüsselt (Item-/Attachment-Keys, gewrappt unter dem Vault-Key). Der Transport ist zusätzlich hybrid PQ-geschützt.
+- Jede Änderung wird vom sendenden Gerät hybrid signiert; Empfänger prüfen Signatur, Gerätezugehörigkeit und kausale Abhängigkeiten vor dem Anwenden.
+- Der Relay sieht nur Verbindungsmetadaten. Keine Vault-Inhalte, keine Item-Namen, keine Dateinamen, keine Logs mit Klartext.
+- Metadatenminimierung: keine sprechenden IDs, keine Klartext-Metadaten in Sync-Nachrichten, optionales Padding für Nutzlasten.
+
+## 5. Kryptografie
+
+Die vollständige Spezifikation (Entwurf) steht in [`crypto-spec.md`](crypto-spec.md).
+
+### Schlüsselhierarchie
+
+1. **Master-Passphrase → Argon2id → KEK** (gerätelokal, kalibrierte Parameter, im Format versioniert).
+2. Zufälliger **Root-Key**, mit der KEK gewrappt. Der Root-Key ist der vaultweite Vertrauensanker.
+3. Zufälliger **Vault-Key** pro Epoche, mit dem Root-Key gewrappt. Bei Gerätewiderruf werden Root-Key, Vault-Key und alle Item- sowie Attachment-Keys rotiert.
+4. Pro Item und Anhang ein eigener **Item-Key / Attachment-Key**, gewrappt unter dem Vault-Key. Inhalte werden mit **XChaCha20-Poly1305** (256 Bit) verschlüsselt; die AAD bindet Format, Suite, Vault-ID, Epoche, Record-Typ und Record-ID.
+5. Passwörter, TOTP-Secrets, Passkey-Private-Keys und Notizen liegen gemeinsam im verschlüsselten Item.
+6. **Recovery-Code** wrappt den Root-Key ebenfalls. Ohne Master-Passphrase, Recovery-Code oder Backup ist der Vault nicht wiederherstellbar. Jedes Gerät hat eine eigene KEK; die Master-Passphrase ist kein Konto-Passwort.
+
+### Post-Quantum-Sicherheit
+
+| Zweck | Verfahren |
+|---|---|
+| Symmetrische Verschlüsselung | 256-Bit-Schlüssel, XChaCha20-Poly1305 |
+| Passwort-KDF | Argon2id |
+| Schlüsselaustausch / Key Wrapping | Hybrid X25519 + ML-KEM-768 (FIPS 203), Kombination über HKDF mit Domain Separation |
+| Signaturen für Geräte, Sync-Änderungen und Paarung | Hybrid Ed25519 + ML-DSA-65 (FIPS 204) |
+| Transport | QUIC/TLS 1.3, hybrid PQ wo verfügbar; Vertraulichkeit hängt zusätzlich an der Payload-Verschlüsselung |
+
+Regeln:
+
+- Hybrid heißt: **beide** Verfahren müssen erfolgreich sein. Kein Downhill-Fallback.
+- Nur etablierte Konstruktionen und geprüfte Implementierungen verwenden; Kandidaten sind libcrux und RustCrypto. Auswahl und Auditlage kommen in die Crypto-Spezifikation.
+- Testvektoren (FIPS 203/204, weitere etablierte Vektoren), Property-Tests, Downgrade-Tests und Fuzzing der Parser.
+- **Passkeys sind heute nicht PQ-sicher:** WebAuthn-Relying-Parties unterstützen ES256, EdDSA und RS256. Safeky schützt die Passkey-Private-Keys im PQ-hybriden Vault, kann aber keine PQ-Passkeys erzeugen, solange die WebAuthn-Welt sie nicht unterstützt. Das wird in der Außenkommunikation klar getrennt.
+- **Grenzen:** Kompromittiertes Endgerät, schwaches Master-Passwort und Metadaten bleiben Angriffsflächen. Speicher-Hygiene (Zeroize, keine Secrets in Logs/Crash-Reports, Auto-Lock) ist Teil des Designs.
+
+## 6. Plattformen und Passkeys
+
+| Plattform | Umsetzung | Einschränkung |
+|---|---|---|
+| Chrome/Chromium-Extension | `chrome.webAuthenticationProxy` (Chrome 115+) für Passkey-Erstellung und -Nutzung; Sync und native Provider über Desktop-Broker | Kein Standalone-P2P-Sync in der Extension |
+| Firefox-Extension | Passwörter, TOTP, Autofill, lokaler Vault, Sync über Desktop-Broker; Passkeys speichern und verwalten | Kein Provider-API für beliebige Websites (Stand Dezember 2026); kein Passkey-Login als Provider |
+| Android 14+ | Credential Manager (`CredentialProviderService`) für Passwörter und Passkeys; klassischer Autofill für ältere Versionen; P2P-Knoten | Zuverlässige Drittanbieter-Provider ab Android 15/GMS-zertifiziert; OEM-Matrix testen |
+| Windows 11 (24H2/25H2+) | Plugin-Passkey-API, Windows Hello, paketierte App (MSIX); lokaler Broker | Tauri-MSIX-Paketierung in M0 prüfen |
+| macOS 14+ | Native Swift-Credential-Provider-Extension; Tauri-App als Broker | Zusätzlicher Swift-Code und App-Extension nötig |
+| Linux | Chromium-Extension für Passkeys; Desktop-App speichert/verwaltet | Keine OS-weite Passkey-Provider-API |
+
+**Broker-Anforderung:** Der lokale Broker zwischen OS-Provider/Extension und Vault-Core nutzt authentifizierte IPC (Named Pipe/Unix-Socket mit Peer-Prüfung), keinen offenen localhost-Port. Secrets werden nur so lange wie nötig im Speicher gehalten.
+
+## 7. Import und Export
+
+### Import – Priorität P0
+
+- Safeky-Backup (`.safeky`)
+- Bitwarden JSON/CSV
+- 1Password 1PUX/CSV
+- KeePass KDBX 3.1/4 (Passwort und optionales Keyfile)
+- LastPass CSV
+- Chrome/Edge/Firefox CSV
+- Generisches CSV mit Spaltenzuordnung
+
+Später: Dashlane, NordPass, Enpass, RoboForm, Apple Passwords CSV und weitere Formate über ein Parser-Modul.
+
+Regeln:
+
+- Immer lokal und offline parsen; niemals Inhalte an Dritte senden.
+- Vorschau mit Zusammenfassung, Konflikten, Duplikaten und nicht unterstützten Feldern; Import in einen eigenen Ordner, kein automatisches Überschreiben.
+- TOTP-Secrets, Ordner, Custom Fields, Passwort-Historie und Anhänge übernehmen, soweit das Quellformat sie hergibt.
+- Passkeys nur importieren, wenn das Quellformat sie exportierbar enthält.
+- Parser als untrusted Input behandeln: Größenlimits, Schutz vor Zip-Bombs/Path Traversal, Fuzzing.
+
+### Export
+
+- Standard: verschlüsseltes `.safeky` (Backup und Geräteumzug).
+- Zusätzlich Bitwarden-kompatibles JSON für Umzüge.
+- Klartext-CSV/JSON nur nach erneuter Authentifizierung, mit deutlicher Warnung und ohne Zwischenspeicherung.
+
+## 8. Roadmap
+
+Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, wenn die Exit-Kriterien des vorherigen erfüllt sind. Kein Zieltermin.
+
+### M0 – Planung, ADRs und Spikes
+
+**Ziel:** Größte Risiken empirisch klären und den Scope für v1.0 einfrieren.
+
+- Dokumentationsbasis (angelegt): [`README.md`](../README.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`SECURITY.md`](../SECURITY.md), ADRs 0001–0005.
+- Threat Model v1: Entwurf [`threat-model.md`](threat-model.md) reviewen, STRIDE-Analyse pro Vertrauensgrenze ergänzen.
+- ADRs: Merge-Modell und Konflikt-UI, Paarungsverfahren, Schlüsselrotation/Widerruf, Relay-/Discovery-Strategie, Tauri-Paketierung (MSIX), Repository-Struktur. **Erledigt:** P2P-Transport ([ADR-0005](adr/0005-p2p-transport-iroh.md)).
+- Spezifikationen: Crypto-Spec v1, Vault-Format v1, P2P-Sync-Protokoll v0, Plattformmatrix; Entwürfe reviewen und einfrieren. **Review-Fix:** MV-Register-Merge und Lifecycle-Regeln in [`sync-protocol.md`](sync-protocol.md) korrigiert und in [`crates/safeky-sync`](../crates/safeky-sync/src/lib.rs) mit Tests hinterlegt.
+- Spikes (Status siehe [`spikes/README.md`](../spikes/README.md)):
+  - **Durchgeführt (Smoke):** `iroh` vs. `libp2p`; lokale QUIC-Verbindung und iroh-`N0`-Relay-Pfad. Ergebnis: [`ADR-0005`](adr/0005-p2p-transport-iroh.md).
+  - **Erledigt (Basis):** Tauri-Tray-App baut und startet unter Windows ([`spikes/tauri-tray`](../spikes/tauri-tray/README.md)); MSIX-Paketierung (winapp CLI / Bundle-Tool) und Passkey-Plugin-Adapter bleiben offen.
+  - Chrome-`webAuthenticationProxy` mit einem lokalen Test-RP (Skelett vorhanden, Test offen).
+  - Android `CredentialProviderService` mit einem Test-RP (in dieser Umgebung blockiert: kein Android SDK/Gerät).
+  - Windows-Passkey-Plugin und macOS-Provider-Extension (macOS in dieser Umgebung blockiert).
+  - Zwei Geräte synchronisieren im LAN und über das Internet via Hole Punching/Relay (M3).
+  - KDBX- und 1PUX-Import mit echten Beispieldateien.
+  - **Durchgeführt (Desktop x86_64):** Hybrid-KEM/Signaturen in Rust implementiert und vermessen ([`spikes/crypto-benchmark.md`](../spikes/crypto-benchmark.md)); `ml-kem`/`ml-dsa` sind laut Crate-Hinweis nicht unabhängig auditiert. WASM- und Android-Benchmarks sowie Audit stehen aus.
+
+**Exit:** Go/No-Go für alle Plattformen; Specs reviewed; größte Risiken geklärt; bekannte Lücken dokumentiert.
+
+### M1 – Rust-Core, Krypto und Vault-Format
+
+**Status:** begonnen, M1-Exit noch nicht erreicht.
+
+- **Umgesetzt:** Root-Workspace ([`Cargo.toml`](../Cargo.toml)); [`safeky-sync`](../crates/safeky-sync/src/lib.rs) (kausales MV-Register, 11 Tests); [`safeky-crypto`](../crates/safeky-crypto/src/lib.rs) als Entwurf (AEAD, Argon2id/HKDF, Hybrid-KEM, Hybrid-Signatur, 26 Tests, Desktop-Benchmark); [`safeky-model`](../crates/safeky-model/src/lib.rs) (kanonisches CBOR, Item-/Ordner-Payloads v1, 18 Tests + Doc-Test, Golden Vector); [`safeky-vault`](../crates/safeky-vault/src/lib.rs) (Single-File-Container, RootKey/VaultKey/ItemKeys, Recovery-Code, 7 Unit- + 6 Integrationstests); [`safeky-cli`](../crates/safeky-cli/src/main.rs) (interaktives Entwicklungs-CLI `safeky`: init, add-login, add-note, list, show, delete, reset-passphrase). Details in [`vault-format.md`](vault-format.md). `clippy -D warnings` und `fmt --check` sauber.
+- Vault-Format v1: Payload-Schema, CBOR-Profil, AAD-Konstruktion und Single-File-Container umgesetzt. **Offen:** Sync-Metadaten, Device-Signaturen, Gerätewiderruf/Epochenrotation, Attachments-Blobs, Format-Freeze.
+- Lokaler verschlüsselter Store: Single-File-Container mit vollständiger Neuverschlüsselung bei jedem Speichern umgesetzt. **Offen:** inkrementeller SQLite-Record-Store, Item-Historie, Auto-Lock-Grundlagen, Schutz vor Abstürzen bei parallelen Instanzen.
+- Testvektoren: Golden Vector für Item-Payload vorhanden; **offen:** Container-/Record-Golden-Vectors, Property-Tests, Fuzzing, Import-/Export-Tests.
+- Frühes unabhängiges Crypto-Design-Review; Klärung der Signatur-Overhead-Frage (Batch/Merkle-Root); Passkey-/Card-/Identity-Volldarstellung in der CLI ist noch ein Entwicklungs-Platzhalter.
+
+**Exit:** KATs und Property-Tests grün; Crypto-Review bestanden; Format für die Beta eingefroren.
+
+### M2 – Desktop-Alpha (lokal, Tauri)
+
+- Tauri-App für Windows, macOS und Linux.
+- Onboarding, Master-Passwort, Recovery-Code, Entsperren, Auto-Lock.
+- Items, Passwort-Generator, TOTP, Ordner, Anhänge, Passwort-Historie.
+- Import P0, verschlüsselter Export und Backup-/Restore-Ablauf.
+- Clipboard-Schutz, keine Secrets in Logs oder Crash-Reports.
+
+**Exit:** Nutzbare lokale Alpha auf allen drei Betriebssystemen; Backup-Restore-Drill erfolgreich; Security-Checkliste erfüllt.
+
+### M3 – P2P-Sync, Paarung und Geräteverwaltung
+
+- P2P-Transport, Discovery, Relay-Fallback.
+- Paarung per QR/SAS und Einladungsdatei; signierte Geräteliste.
+- Kausale Merge-Schicht, Konflikt-UI, Tombstones, Snapshots/Rest-Sync.
+- Gerätewiderruf mit Schlüsselrotation und Neuverschlüsselung.
+- Tray-Agent für Hintergrund-Sync; „Jetzt synchronisieren“-Ablauf.
+- Netzwerksimulationen und Chaos-Tests.
+
+**Exit:** Mindestens drei Geräte synchronisieren Offline-Edits, Löschungen und Konflikte ohne Datenverlust; Widerruf und Rotation funktionieren; Relay sieht keinen Klartext; Pairing ist für normale Nutzer verständlich.
+
+### M4 – Browser-Extensions
+
+- Chrome- und Firefox-Extension (Manifest V3), lokaler Vault über WASM-Core.
+- Autofill und Speichern mit strikter Origin-/RP-Prüfung; TOTP-Autofill.
+- Native-Messaging-Brücke zur Desktop-App für P2P-Sync und Passkey-Broker.
+- Chrome: Passkey-Erstellung und -Nutzung als Beta über `webAuthenticationProxy`.
+- Firefox: Passkeys speichern/verwalten, kein Provider für fremde Websites.
+
+**Exit:** Autofill-Sicherheitstests bestanden; Store-Review-Anforderungen erfüllt; Chrome-Passkey-E2E-Tests grün; Firefox-Lücke dokumentiert und in der UI sichtbar.
+
+### M5 – Android
+
+- Kotlin-App mit Compose, Rust-Core per UniFFI.
+- Lokaler Vault, Autofill-Service, Biometrie/Keystore, Import, Backup.
+- Credential Manager für Passwörter und Passkeys (Android 14+, zuverlässig ab 15).
+- P2P-Knoten, QR-Paarung, Sync mit Desktop und weiteren Android-Geräten.
+
+**Exit:** Closed Testing im Play Store; OEM-Testmatrix; Multi-Device-Sync und Passkey-Flows gegen echte Relying Parties funktionieren.
+
+### M6 – Native Passkey-Provider (Windows/macOS)
+
+- Windows-11-Plugin (MSIX, COM, Windows Hello) und macOS-Provider-Extension (Swift).
+- Authentifizierter lokaler Broker zwischen Provider und Vault-Core.
+- Linux bleibt bei der Chromium-Extension; Firefox bleibt bei „speichern/verwalten“.
+
+**Exit:** OS-Testmatrix; Passkey-Erstellung und Login über Systemdialoge funktionieren; keine offenen High-Findings.
+
+### M7 – Hardening, Audit und v1.0
+
+- Externe Audits: Krypto/Protokoll, Desktop/Android/Extensions, P2P-Sync und Importeure.
+- Findings beheben; Fuzzing und Chaos-Tests erweitern.
+- Reproduzierbare Builds, SBOM, Abhängigkeitsprüfung, Code-Signing/Notarization, Store-Listings.
+- Dokumentation: Nutzerhandbuch, Backup/Recovery, Plattformgrenzen, Datenschutz, Security-Policy, Contribution Guide.
+- Release Candidate, finaler Recovery-Drill, Incident-Response-Plan.
+
+**Exit:** Keine offenen Critical/High-Findings; Audit bestanden; signierte Builds für alle Kanäle; v1.0 veröffentlicht.
+
+**Abhängigkeiten:** M1 → M2 → M3; M2 → M4; M3 → M4 (Sync-Brücke) und M5; M6 kann nach M3/M4 parallel zu M5 laufen; M7 erst wenn alle Plattformen ihren Exit erreicht haben.
+
+## 9. Definition of Done für v1.0
+
+- **Funktional:** Windows/macOS/Linux-Desktop, Android, Chrome- und Firefox-Extension; Passwörter, TOTP und Passkeys gemäß Plattformmatrix; P2P-Sync zwischen Desktop- und Android-Knoten; Extensions über Desktop-Broker; Import P0 und Export.
+- **Sicherheit:** Hybride PQ-Kryptografie mit versionierten Formaten; unabhängiges Audit; keine Klartext-Lecks in Logs, Crash-Reports oder Telemetrie; Gerätewiderruf und Schlüsselrotation getestet; Recovery und Backup-Restore getestet.
+- **Open Source:** Öffentliches Repository mit Lizenz, ADRs, Threat Model, Crypto-Spec, Sync-Protokoll, Security-Policy und Contribution Guide; reproduzierbare Builds und SBOM.
+- **Qualität:** Barrierefreiheit, Internationalisierung (Deutsch/Englisch als Start), Offline-Zuverlässigkeit, nachvollziehbare Fehlermeldungen ohne Secrets, Plattform-Testmatrix.
+- **Grenzen sichtbar:** Firefox-Passkey-Provider-Lücke, Linux-Passkey-Situation, „Geräte müssen erreichbar sein“, Backup-Pflicht und fehlende Wiederherstellung ohne Recovery-Code sind in UI und Doku klar benannt.
+
+## 10. Nach v1.0
+
+- Optionaler verschlüsselter Briefkasten für asynchrones Sync.
+- iOS-App.
+- Weitere Importeure und Exportformate.
+- Firefox-Passkey-Provider, sobald Mozilla eine API liefert.
+- Linux-Passkey-Provider, falls eine OS-API entsteht.
+- PQ-Passkeys, sobald WebAuthn und Relying Parties sie unterstützen.
+- Hardware-Key-/PRF-basierter Unlock und SSH-Agent/CLI-Komfortfunktionen.
+- Niemals in der persönlichen Linie: Teilen, Teams, Enterprise-SSO.
+
+## 11. Offene Entscheidungen (ADRs)
+
+Bereits entschieden und in [`adr/`](adr/README.md) dokumentiert:
+
+- **ADR-0001:** P2P-Synchronisation ohne zentralen Server
+- **ADR-0002:** Tauri 2 als Desktop-Framework
+- **ADR-0003:** Persönlicher Vault für einen Eigentümer
+- **ADR-0004:** Lizenz GPL-3.0-or-later
+- **ADR-0005:** P2P-Transport mit iroh (Produktions-Preset ohne n0-Abhängigkeit)
+
+Noch offen:
+
+1. **Merge-Modell und Konflikt-UI:** Entwurf in [`sync-protocol.md`](sync-protocol.md) reviewen und als ADR festhalten; Referenzlogik in [`crates/safeky-sync`](../crates/safeky-sync/src/lib.rs) testen und erweitern.
+2. **Paarungsprotokoll:** QR-/Dateiformate, Commitment-Reveal, SAS-Ableitung; Entwurf in [`sync-protocol.md`](sync-protocol.md) konkretisieren.
+3. **Relay-/Discovery-Strategie:** Produktions-Preset für iroh, Standard-Relay, Selfhosting, LAN-Discovery, Umgang mit Metadaten.
+4. **Briefkasten:** Nur als Post-1.0-Option bestätigen oder später streichen.
+5. **Tauri-Paketierung:** MSIX-fähiger Build für Windows-Passkey-Provider; macOS-App-Extension mit Tauri bündeln.
+6. **Extension ohne Desktop-App:** Bestätigen, dass die Extension dann lokal bleibt und nicht per P2P synchronisiert.
+7. **Audit-Partner und Budget:** Externes Audit ist ein Gate für v1.0, auch ohne Zieltermin.

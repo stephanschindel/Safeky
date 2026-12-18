@@ -1,0 +1,23 @@
+# Rust / Cargo
+/target/
+**/target/
+
+# Node / npm
+node_modules/
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE / local tooling
+.idea/
+.vscode/
+*.swp
+
+# Local environment and secrets
+.env
+.env.*
+*.pem
+*.pfx
+*.key
