@@ -4,12 +4,19 @@
 //! Supported so far:
 //! - Bitwarden JSON (unencrypted export)
 //! - Generic CSV, including Chrome/Edge, LastPass and 1Password CSV exports
+//! - KeePass KDBX (password and/or keyfile)
+//! - 1Password 1PUX (ZIP archive with `export.data`)
 //!
 //! All parsing happens locally. Importers return `Item`s and `Folder`s plus
 //! warnings for skipped elements; callers add them to a vault atomically.
 //! The importer never contacts the network.
 
 #![forbid(unsafe_code)]
+
+mod kdbx;
+mod onepux;
+pub use kdbx::import_kdbx;
+pub use onepux::import_onepux;
 
 use std::collections::BTreeMap;
 use std::fmt;

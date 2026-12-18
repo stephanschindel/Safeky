@@ -27,7 +27,7 @@ VERWENDUNG:
   safeky list <vault.safeky>
   safeky show <vault.safeky> <item-id>
   safeky delete <vault.safeky> <item-id>
-  safeky import <vault.safeky> <datei> --format bitwarden-json|csv
+  safeky import <vault.safeky> <datei> --format bitwarden-json|csv|kdbx|1pux [--keyfile <datei>]
   safeky export <vault.safeky> <ziel> --format bitwarden-json|csv
   safeky reset-passphrase <vault.safeky>
   safeky help
@@ -461,10 +461,10 @@ fn cmd_delete(args: Vec<String>) -> CliResult<()> {
 }
 
 fn cmd_import(args: Vec<String>) -> CliResult<()> {
-    let parsed = parse_args(args, &["format"])?;
+    let parsed = parse_args(args, &["format", "keyfile"])?;
     if parsed.positionals.len() != 2 {
         return Err(
-            "Verwendung: safeky import <vault.safeky> <datei> --format bitwarden-json|csv".into(),
+            "Verwendung: safeky import <vault.safeky> <datei> --format bitwarden-json|csv|kdbx|1pux [--keyfile <datei>]".into(),
         );
     }
     let vault_path = PathBuf::from(&parsed.positionals[0]);
@@ -475,9 +475,28 @@ fn cmd_import(args: Vec<String>) -> CliResult<()> {
     let result = match format {
         "bitwarden-json" => safeky_import::import_bitwarden_json(&input, now)?,
         "csv" => safeky_import::import_csv(&input, now)?,
+        "1pux" => safeky_import::import_onepux(&input, now)?,
+        "kdbx" => {
+            let keyfile = match flag(&parsed, "keyfile") {
+                Some(path) => Some(fs::read(path).map_err(|e| format!("{path}: {e}"))?),
+                None => None,
+            };
+            let password = rpassword::prompt_password(
+                "KDBX-Passwort (leer lassen, falls nur Keyfile verwendet wird): ",
+            )?;
+            let password = if password.is_empty() {
+                None
+            } else {
+                Some(password)
+            };
+            if password.is_none() && keyfile.is_none() {
+                return Err("KDBX-Import benötigt ein Passwort oder --keyfile".into());
+            }
+            safeky_import::import_kdbx(&input, password.as_deref(), keyfile.as_deref(), now)?
+        }
         other => {
             return Err(format!(
-                "unbekanntes Importformat {other:?}; unterstützt: bitwarden-json, csv"
+                "unbekanntes Importformat {other:?}; unterstützt: bitwarden-json, csv, kdbx, 1pux"
             )
             .into());
         }

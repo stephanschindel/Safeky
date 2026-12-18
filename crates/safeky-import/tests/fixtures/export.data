@@ -1,0 +1,78 @@
+{
+  "accounts": [
+    {
+      "attrs": {"accountName": "Alice", "name": "Alice", "email": "alice@example.com", "uuid": "A1", "domain": "https://example.1password.com/"},
+      "vaults": [
+        {
+          "attrs": {"uuid": "V1", "desc": "", "name": "Personal", "type": "P"},
+          "items": [
+            {
+              "uuid": "I1", "favIndex": 0, "createdAt": 1614298956, "updatedAt": 1635346445, "state": "active", "categoryUuid": "001",
+              "overview": {"title": "Dropbox", "url": "https://dropbox.com/", "urls": [{"label": "", "url": "https://dropbox.com/"}], "tags": ["cloud"]},
+              "details": {
+                "loginFields": [
+                  {"value": "alice@example.com", "id": "", "name": "email", "fieldType": "E", "designation": "username"},
+                  {"value": "most-secure-password-ever!", "id": "", "name": "password", "fieldType": "P", "designation": "password"}
+                ],
+                "notesPlain": "dropbox note",
+                "sections": [
+                  {"title": "Security", "name": "Section_sec", "fields": [
+                    {"title": "one-time password", "id": "TOTP_01", "value": {"totp": "otpauth://totp/Dropbox:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Dropbox"}},
+                    {"title": "PIN", "id": "PIN_01", "value": {"concealed": "12345"}},
+                    {"title": "Recovery file", "id": "FILE_01", "value": {"file": {"fileName": "recovery.pdf", "documentId": "D1", "decryptedSize": 123}}}
+                  ]}
+                ],
+                "passwordHistory": [{"value": "12345password", "time": 1458322355}]
+              }
+            },
+            {
+              "uuid": "I2", "favIndex": 0, "createdAt": 1614298956, "updatedAt": 1635346445, "state": "active", "categoryUuid": "002",
+              "overview": {"title": "Visa", "url": ""},
+              "details": {
+                "notesPlain": "",
+                "sections": [
+                  {"title": "Card", "name": "Section_card", "fields": [
+                    {"title": "cardholder name", "id": "cardholder", "value": {"string": "Alice Example"}},
+                    {"title": "card number", "id": "cardnumber", "value": {"creditCardNumber": "4111111111111111"}},
+                    {"title": "expiry date", "id": "expiry", "value": {"monthYear": "12/2030"}},
+                    {"title": "verification number", "id": "verification", "value": {"concealed": "123"}},
+                    {"title": "card type", "id": "type", "value": {"string": "Visa"}}
+                  ]}
+                ]
+              }
+            },
+            {
+              "uuid": "I3", "favIndex": 0, "createdAt": 1614298956, "updatedAt": 1635346445, "state": "active", "categoryUuid": "004",
+              "overview": {"title": "Alice Identity"},
+              "details": {
+                "notesPlain": "",
+                "sections": [
+                  {"title": "Identity", "name": "Section_id", "fields": [
+                    {"title": "first name", "id": "firstname", "value": {"string": "Alice"}},
+                    {"title": "last name", "id": "lastname", "value": {"string": "Example"}},
+                    {"title": "email", "id": "email", "value": {"email": "alice@example.com"}},
+                    {"title": "phone", "id": "phone", "value": {"phone": "+49 123"}},
+                    {"title": "address", "id": "address", "value": {"address": "Main Street 1"}},
+                    {"title": "city", "id": "city", "value": {"string": "Berlin"}},
+                    {"title": "postal code", "id": "zip", "value": {"string": "10115"}},
+                    {"title": "country", "id": "country", "value": {"string": "DE"}}
+                  ]}
+                ]
+              }
+            },
+            {
+              "uuid": "I4", "favIndex": 1, "createdAt": 1614298956, "updatedAt": 1635346445, "state": "active", "categoryUuid": "003",
+              "overview": {"title": "Recovery Note"},
+              "details": {"notesPlain": "some recovery text"}
+            },
+            {
+              "uuid": "I5", "favIndex": 0, "createdAt": 1614298956, "updatedAt": 1635346445, "state": "active", "categoryUuid": "999",
+              "overview": {"title": "API Thing"},
+              "details": {"notesPlain": "api secret note"}
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -42,8 +42,8 @@ Im Mittelpunkt stehen:
   - [`crates/safeky-model`](crates/safeky-model/src/lib.rs) – kanonisches CBOR-Profil (RFC 8949) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`docs/vault-format.md`](docs/vault-format.md).
   - [`crates/safeky-vault`](crates/safeky-vault/src/lib.rs) – lokaler verschlüsselter Single-File-Container: Passphrase-/Recovery-Wrap des RootKeys, VaultKey, ItemKeys, verschlüsselte Item-Records, Ordner-Metadaten; 7 Unit- + 6 Integrationstests. Formatbeschreibung in [`docs/vault-format.md`](docs/vault-format.md).
   - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `delete`, `import`, `export`, `reset-passphrase`.
-  - [`crates/safeky-import`](crates/safeky-import/src/lib.rs) und [`crates/safeky-export`](crates/safeky-export/src/lib.rs) – Bitwarden JSON (unverschlüsselt), flexibles CSV (Chrome/Edge, LastPass, 1Password CSV, generisch) sowie Export nach Bitwarden JSON/CSV; Details in [`docs/import-export.md`](docs/import-export.md).
-- **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX), KDBX-/1PUX-Import, inkrementeller SQLite-Record-Store, Sync-Metadaten/Signaturen, Desktop-/Mobile-UI und Plattform-Apps, unabhängiges Audit.
+  - [`crates/safeky-import`](crates/safeky-import/src/lib.rs) und [`crates/safeky-export`](crates/safeky-export/src/lib.rs) – Import aus Bitwarden JSON (unverschlüsselt), flexibler CSV (Chrome/Edge, LastPass, 1Password CSV, generisch), KeePass KDBX (Passwort/Keyfile) und 1Password 1PUX; Export nach Bitwarden JSON/CSV; Details in [`docs/import-export.md`](docs/import-export.md).
+- **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX), inkrementeller SQLite-Record-Store, Sync-Metadaten/Signaturen, Desktop-/Mobile-UI und Plattform-Apps, unabhängiges Audit.
 
 ## Lokaler Vault ausprobieren (M1-Entwurf)
 

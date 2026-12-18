@@ -17,11 +17,18 @@ Alle Importeure laufen ausschließlich lokal. Es werden keine Inhalte an Dritte 
 | Export | Bitwarden JSON | **Umgesetzt** | Klartext; Passkeys/Anhänge nicht portabel, Warnungen |
 | Export | CSV (`name,url,username,password,notes,totp,folder`) | **Umgesetzt** | Nur Logins und sichere Notizen; Karten/Identitäten werden übersprungen |
 | Import/Export | Safeky `.safeky` | **Teilweise** | Der Vault-Container selbst ist das Backup-/Transferformat; eine Merge-Importfunktion in bestehende Vaults folgt |
-| Import | KeePass KDBX 3.1/4 | **Offen** | Geplant mit Passwort und optionalem Keyfile |
-| Import | 1Password 1PUX | **Offen** | ZIP + `export.data` |
+| Import | KeePass KDBX 3.1/4 | **Umgesetzt** | Passwort und/oder Keyfile; Gruppen werden zu flachen Ordnern; TOTP und Custom Fields; keine Attachments |
+| Import | 1Password 1PUX | **Umgesetzt** | ZIP mit `export.data`; Vaults werden zu Ordnern; Login, Passwort, Karte, Identität, Notiz; TOTP, Passwort-Historie, Custom Fields; Anhänge/Passkeys werden übersprungen |
 | Import | LastPass, Dashlane, NordPass, Enpass, RoboForm, Apple Passwords CSV | **Teilweise** | LastPass und 1Password CSV werden über den flexiblen CSV-Importer abgedeckt; weitere Formate folgen |
 
-Die CLI bindet Import/Export über `safeky import` und `safeky export` ein.
+Die CLI bindet Import/Export über `safeky import` und `safeky export` ein:
+
+```text
+safeky import <vault.safeky> <datei> --format bitwarden-json|csv|kdbx|1pux [--keyfile <datei>]
+safeky export <vault.safeky> <ziel> --format bitwarden-json|csv
+```
+
+Beim KDBX-Import wird das Passwort verdeckt abgefragt (leer lassen bei reiner Keyfile-Nutzung); `--keyfile` gibt die Keyfile an.
 
 ## 2. Bitwarden JSON – Mapping
 
@@ -63,6 +70,29 @@ Die Kopfzeile wird normalisiert (Kleinschreibung, Leerzeichen/Unterstriche entfe
 - Fehlerhafte CSV-Zeilen werden mit Zeilennummer gemeldet und übersprungen.
 - CSV ohne erkennbare Spalten für Titel/URL/Benutzername/Passwort/Notizen wird abgelehnt.
 
+## 3a. KeePass KDBX
+
+- Öffnen mit `keepass` (KDBX 3.1/4); Passwort und/oder Keyfile. Falsche Zugangsdaten oder beschädigte Dateien führen zu einem Fehler.
+- Jeder Eintrag wird als Login importiert (`Title`, `UserName`, `Password`, `URL`, `Notes`).
+- Die übergeordnete Gruppe wird – außer der Wurzelgruppe – zu einem flachen Ordner (Name der Gruppe). Eine vollständige Hierarchie wird noch nicht abgebildet.
+- Das `otp`-Feld wird über denselben Parser wie bei Bitwarden gelesen (`otpauth://` oder Base32); ungültige Werte erzeugen eine Warnung.
+- Weitere Felder außer `Title`, `UserName`, `Password`, `URL`, `Notes`, `otp` werden zu `custom_fields`; geschützte Felder werden als `hidden` markiert. Tags werden übernommen.
+- Zeitstempel werden auf den Importzeitpunkt gesetzt; Passwort-Historie und Attachments werden noch nicht übernommen.
+
+## 3b. 1Password 1PUX
+
+- `.1pux` ist ein ZIP-Archiv mit `export.data`; der Importer liest ausschließlich diese Datei mit einem Größenlimit von 256 MiB und lehnt ungültige ZIPs/fehlende `export.data` ab.
+- Jeder Vault wird zu einem flachen Ordner (Name aus `vaults[].attrs.name`).
+- Kategorien:
+  - `001` Login, `005` Password, `112` API Credential → Login (Benutzername/Passwort aus `loginFields` bzw. `details.password`).
+  - `002` Credit Card → Karte, wenn Kartenfelder (Nummer, Ablauf, Inhaber, CVV) erkennbar sind; sonst sichere Notiz mit Warnung.
+  - `003` Secure Note → sichere Notiz.
+  - `004` Identity → Identität (Name, E-Mail, Telefon, Adresse).
+  - Unbekannte Kategorien → sichere Notiz mit Warnung.
+- `overview.title`, `overview.urls`/`url`, `overview.tags`, `details.notesPlain`, `favIndex` und `createdAt`/`updatedAt` werden übernommen.
+- `details.sections[].fields[]` werden zu `custom_fields` (inkl. verborgener Werte); TOTP-Felder (`{ "totp": "otpauth://..." }` oder `otpauth://`-Strings in TOTP-Feldern) werden als TOTP übernommen. `passwordHistory` wird übernommen.
+- Anhänge (`file`), SSH-Keys, Passkey-/FIDO2-Blöcke und unbekannte komplexe Werte werden übersprungen und als Warnung gemeldet.
+
 ## 4. Export
 
 ### Bitwarden JSON
@@ -92,12 +122,13 @@ Der verschlüsselte `.safeky`-Container aus [`vault-format.md`](vault-format.md)
 
 ## 6. Offene Punkte
 
-1. **KDBX 3.1/4:** Parser-Crate evaluieren (KDBX 4 mit Argon2id, Passwort + Keyfile), Gruppen/Untergruppen, Custom Fields, TOTP (`otp`-Feld), Attachments; Fuzzing.
-2. **1PUX:** ZIP-Entpacken mit Größenlimits und Path-Traversal-Schutz, `export.data`-Parser, Kategorien, Felder, TOTP; Attachments.
+1. **KDBX:** Gruppenhierarchie (statt flacher Ordner), Passwort-Historie, Attachments, Zeitstempel, Recycle-Bin-Behandlung; Fuzzing der Parser.
+2. **1PUX:** Echte 1Password-Beispieldateien als Fixtures, vollständige Identitäts-/Kartenfeld-Mappings, Anhänge über `files/`, Passkey-/FIDO2-Blöcke, Schutz vor Zip-Bombs (zusätzlich zu Größenlimits).
 3. **Verschlüsselter Bitwarden-JSON-Import:** Klärung des Formats und der Schlüsselableitung; sonst klar ablehnen (aktueller Stand).
 4. **Passkey-Import/Export:** Nur wenn das Quellformat Passkeys portabel exportiert; Bitwarden-`fido2Credentials` ist derzeit nicht direkt kompatibel.
 5. **Anhänge:** Import/Export von Blobs und Zuordnung im Vault-Format.
 6. **Zeitstempel:** ISO-8601-Parsing beim Import, damit `creationDate`/`revisionDate` und Passwort-Historie exakt erhalten bleiben.
 7. **`.safeky`-Merge-Import:** Import eines verschlüsselten Backups in einen bestehenden Vault inklusive Konfliktbehandlung.
-8. **Weitere Formate:** Dashlane, NordPass, Enpass, RoboForm, Apple Passwords CSV, KeePass CSV.
+8. **Weitere Formate:** Dashlane, NordPass, Enpass, RoboForm, Apple Passwords CSV, KeePass CSV, Proton Pass, Keeper.
 9. **Import-UI:** Vorschau, Duplikaterkennung und Konfliktbericht in der Desktop-/Android-UI.
+10. **CLI-Tests:** Interaktive Passphrase-/Passwort-Prompts automatisiert testbar machen (z. B. über injizierbare Reader in Tests).

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 csv = "1.4.0"
+keepass = { version = "0.18.9", features = ["save_kdbx4"] }
 safeky-crypto = { path = "../safeky-crypto" }
 safeky-model = { path = "../safeky-model" }
 serde_json = "1.0.157"
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }

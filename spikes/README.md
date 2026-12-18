@@ -13,8 +13,7 @@ Stand: 2026-12-18. Diese Übersicht wird während M0 fortgeschrieben.
 | Passkey Android | `CredentialProviderService` mit Test-RP | **Blockiert** | Kein Android SDK, kein `adb`, kein Emulator/Gerät in dieser Umgebung. |
 | Passkey Windows | Plugin-Provider mit Windows Hello | **Offen** | Windows 11 Build 26200 vorhanden; COM-Adapter, Registrierung und paketierte App nötig. |
 | Passkey macOS | Credential-Provider-App-Extension | **Blockiert** | Kein macOS/Xcode in dieser Umgebung. |
-| Import/Export | Bitwarden JSON, CSV, KDBX, 1PUX | **Teilweise umgesetzt** | `safeky-import`/`safeky-export` decken Bitwarden JSON (unverschlüsselt) und CSV ab; KDBX/1PUX und verschlüsselte Formate offen. |
-| Import KDBX / 1PUX | Echte Beispieldateien parsen | **Offen** | Noch keine Beispieldateien und kein Parser-Spike. |
+| Import/Export | Bitwarden JSON, CSV, KDBX, 1PUX | **Umgesetzt (Kern)** | `safeky-import`/`safeky-export`: Bitwarden JSON (unverschlüsselt), CSV, KDBX (Passwort/Keyfile, Test mit generierter KDBX) und 1PUX (Fixture); verschlüsselte Bitwarden-Formate, Anhänge und Passkeys offen. |
 | Hybrid-Krypto-Benchmark | KEM/Signaturen in Rust, WASM, Android | **Durchgeführt (Desktop x86_64)** | [`crypto-benchmark.md`](crypto-benchmark.md): RustCrypto-Entwurf implementiert, 26 Tests grün. Argon2id ~95–102 ms, Hybrid-KEM < 0,1 ms, Hybrid-Signatur 0,5–2,1 ms / 3.373 B. WASM/Android und Audit offen. |
 | Sync-Merge-Referenz | MV-Register + Konfliktregeln | **Umgesetzt (M1-Vorarbeit)** | `crates/safeky-sync`, 11 Tests grün; Review-Fehler in `docs/sync-protocol.md` korrigiert. |
 | M1-Core-Crates | `safeky-crypto`, `safeky-model`, `safeky-vault`, `safeky-cli` | **Weit fortgeschritten (Entwurf)** | `safeky-sync`, `safeky-crypto`, `safeky-model`, `safeky-vault` (Single-File-Container, Recovery, 13 Tests) und `safeky-cli` (interaktiv) vorhanden. Offen: Crypto-Review, inkrementeller SQLite-Store, Sync-Metadaten/Signaturen, Fuzzing, Container-Golden-Vectors. |

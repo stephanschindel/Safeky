@@ -261,8 +261,8 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 **Status:** begonnen – Import-/Export-Kern und CLI-Anbindung vorhanden, Desktop-UI noch offen.
 
-- **Umgesetzt (M2-Vorarbeit):** [`safeky-import`](../crates/safeky-import/src/lib.rs) (Bitwarden JSON unverschlüsselt, flexibles CSV für Chrome/Edge/LastPass/1Password/generisch) und [`safeky-export`](../crates/safeky-export/src/lib.rs) (Bitwarden JSON, CSV) mit Tests; CLI `import`/`export`; Spezifikation in [`import-export.md`](import-export.md).
-- **Offen:** KDBX- und 1PUX-Import, verschlüsselter Bitwarden-Import, `.safeky`-Merge-Import, Anhänge/Passkeys, ISO-8601-Zeitstempel-Parsing.
+- **Umgesetzt (M2-Vorarbeit):** [`safeky-import`](../crates/safeky-import/src/lib.rs) (Bitwarden JSON unverschlüsselt, flexibles CSV für Chrome/Edge/LastPass/1Password/generisch, KeePass KDBX mit Passwort/Keyfile, 1Password 1PUX) und [`safeky-export`](../crates/safeky-export/src/lib.rs) (Bitwarden JSON, CSV) mit Tests; CLI `import`/`export`; Spezifikation in [`import-export.md`](import-export.md).
+- **Offen:** verschlüsselter Bitwarden-Import, `.safeky`-Merge-Import, Anhänge/Passkeys, ISO-8601-Zeitstempel-Parsing, KDBX-Gruppenhierarchie/Historie, 1PUX-Anhänge, weitere Formate.
 - Tauri-App für Windows, macOS und Linux.
 - Onboarding, Master-Passwort, Recovery-Code, Entsperren, Auto-Lock.
 - Items, Passwort-Generator, TOTP, Ordner, Anhänge, Passwort-Historie.
