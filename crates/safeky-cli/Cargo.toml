@@ -1,0 +1,18 @@
+[package]
+name = "safeky-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "safeky"
+path = "src/main.rs"
+
+[dependencies]
+safeky-crypto = { path = "../safeky-crypto" }
+safeky-model = { path = "../safeky-model" }
+safeky-vault = { path = "../safeky-vault" }
+rpassword = "7.5.5"
