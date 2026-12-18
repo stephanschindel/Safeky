@@ -54,7 +54,7 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 - Die Master-Passphrase bleibt während der entsperrten Sitzung im Speicher, damit eine Epochenrotation (Widerruf durch ein anderes Gerät) lokal neu wrappen kann; beim Sperren/Beenden wird sie zeroized. Auto-Lock entfernt die Sitzung nach Inaktivität (Standard 15 Minuten).
 - Clipboard-Auto-Clear ist best effort (30 s, nur bei fokussiertem Fenster) und kein OS-weiter Clipboard-Schutz; keine Benachrichtigungen bei Hintergrund-Sync-Fehlern außer Tooltip/Event.
 - Ordner werden lokal gespeichert; die Ordner-Metadaten selbst werden noch nicht über den Sync-Kern synchronisiert (Items tragen zwar ihre Ordner-ID, Peer-Geräte kennen den Ordnernamen ggf. nicht). Ordner-Hierarchien/Umbenennen/Löschen in der GUI fehlen.
-- Passkeys und Anhänge werden in Import/Container unterstützt, aber in der GUI noch nicht angezeigt oder bearbeitet; Karten-/Identitätsitems sind in der GUI nur lesbar, nicht anlegbar/bearbeitbar.
+- Passkeys, Anhänge, Karten- und Identitätsdaten werden in der Detailansicht nur lesend angezeigt (inkl. Custom Fields und Tags); Anlegen/Bearbeiten, Passkey-Provider und Anhangs-Blobs fehlen in der GUI noch.
 - Backup-Merge arbeitet auf Item-Ebene (updated_at-Vergleich bei Option „neuere Version übernehmen“), nicht auf kausalem Feld-Merge; Backup/Restore enthält keine Sync-Geräteliste (Sync-Store wird bei inkompatiblen Schlüsseln neu aufgebaut).
 - Kein Windows-Passkey-Provider/MSIX und keine macOS-App-Extension (M6); nur Windows-Build und Start wurden in dieser Umgebung geprüft, macOS/Linux-Builds sind offen.
 - Echte Cross-NAT-/CGNAT-/IPv6-/Android-Feldtests stehen aus; mDNS-Tests sind nicht als automatisierter LAN-Test beansprucht.

@@ -396,6 +396,52 @@ pub struct HistoryEntryView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct CustomFieldView {
+    pub name: String,
+    pub value: String,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PasskeyView {
+    pub rp_id: String,
+    pub username: String,
+    pub algorithm: i64,
+    pub sign_count: u32,
+    pub transports: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AttachmentView {
+    pub name: String,
+    pub size_bytes: u64,
+    pub media_type: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CardView {
+    pub cardholder_name: String,
+    pub number: String,
+    pub expiry_month: u8,
+    pub expiry_year: u16,
+    pub cvv: String,
+    pub brand: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IdentityView {
+    pub first_name: String,
+    pub last_name: String,
+    pub email: String,
+    pub phone: String,
+    pub address_line1: String,
+    pub address_line2: String,
+    pub city: String,
+    pub postal_code: String,
+    pub country: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ItemDetail {
     pub id: String,
     pub title: String,
@@ -405,9 +451,15 @@ pub struct ItemDetail {
     pub url: String,
     pub notes: String,
     pub favorite: bool,
+    pub tags: Vec<String>,
     pub folder_id: String,
     pub totp_uri: String,
     pub password_history: Vec<HistoryEntryView>,
+    pub custom_fields: Vec<CustomFieldView>,
+    pub passkeys: Vec<PasskeyView>,
+    pub attachments: Vec<AttachmentView>,
+    pub card: Option<CardView>,
+    pub identity: Option<IdentityView>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -573,34 +625,99 @@ fn item_summary(item: &Item) -> ItemSummary {
     }
 }
 
+fn transport_label(transport: &safeky_model::PasskeyTransport) -> String {
+    match transport {
+        safeky_model::PasskeyTransport::Usb => "usb",
+        safeky_model::PasskeyTransport::Nfc => "nfc",
+        safeky_model::PasskeyTransport::Ble => "ble",
+        safeky_model::PasskeyTransport::Internal => "internal",
+        safeky_model::PasskeyTransport::Hybrid => "hybrid",
+    }
+    .to_owned()
+}
+
 fn item_detail(item: &Item) -> ItemDetail {
-    let (username, password, url, totp_uri, password_history) = match &item.kind {
-        ItemKind::Login(login) => (
-            login.username.clone(),
-            login.password.clone(),
-            login.urls.first().cloned().unwrap_or_default(),
-            login
+    let mut username = String::new();
+    let mut password = String::new();
+    let mut url = String::new();
+    let mut totp_uri = String::new();
+    let mut password_history = Vec::new();
+    let mut passkeys = Vec::new();
+    let mut card = None;
+    let mut identity = None;
+    match &item.kind {
+        ItemKind::Login(login) => {
+            username = login.username.clone();
+            password = login.password.clone();
+            url = login.urls.first().cloned().unwrap_or_default();
+            totp_uri = login
                 .totp
                 .as_ref()
                 .map(safeky_export::format_otpauth)
-                .unwrap_or_default(),
-            login
+                .unwrap_or_default();
+            password_history = login
                 .password_history
                 .iter()
                 .map(|entry| HistoryEntryView {
                     password: entry.password.clone(),
                     changed_at: entry.changed_at,
                 })
-                .collect(),
-        ),
-        _ => (
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            Vec::new(),
-        ),
-    };
+                .collect();
+            passkeys = login
+                .passkeys
+                .iter()
+                .map(|passkey| PasskeyView {
+                    rp_id: passkey.rp_id.clone(),
+                    username: passkey.username.clone().unwrap_or_default(),
+                    algorithm: passkey.algorithm,
+                    sign_count: passkey.sign_count,
+                    transports: passkey.transports.iter().map(transport_label).collect(),
+                })
+                .collect();
+        }
+        ItemKind::Card(data) => {
+            card = Some(CardView {
+                cardholder_name: data.cardholder_name.clone(),
+                number: data.number.clone(),
+                expiry_month: data.expiry_month,
+                expiry_year: data.expiry_year,
+                cvv: data.cvv.clone(),
+                brand: data.brand.clone().unwrap_or_default(),
+            });
+        }
+        ItemKind::Identity(data) => {
+            identity = Some(IdentityView {
+                first_name: data.first_name.clone(),
+                last_name: data.last_name.clone(),
+                email: data.email.clone(),
+                phone: data.phone.clone(),
+                address_line1: data.address_line1.clone(),
+                address_line2: data.address_line2.clone().unwrap_or_default(),
+                city: data.city.clone(),
+                postal_code: data.postal_code.clone(),
+                country: data.country.clone(),
+            });
+        }
+        ItemKind::SecureNote => {}
+    }
+    let custom_fields = item
+        .custom_fields
+        .iter()
+        .map(|field| CustomFieldView {
+            name: field.name.clone(),
+            value: field.value.clone(),
+            hidden: field.hidden,
+        })
+        .collect();
+    let attachments = item
+        .attachments
+        .iter()
+        .map(|attachment| AttachmentView {
+            name: attachment.name.clone(),
+            size_bytes: attachment.size_bytes,
+            media_type: attachment.media_type.clone().unwrap_or_default(),
+        })
+        .collect();
     ItemDetail {
         id: hex_encode(item.id.as_bytes()),
         title: item.title.clone(),
@@ -610,12 +727,18 @@ fn item_detail(item: &Item) -> ItemDetail {
         url,
         notes: item.notes.clone(),
         favorite: item.favorite,
+        tags: item.tags.clone(),
         folder_id: item
             .folder_id
             .map(|id| hex_encode(id.as_bytes()))
             .unwrap_or_default(),
         totp_uri,
         password_history,
+        custom_fields,
+        passkeys,
+        attachments,
+        card,
+        identity,
         created_at: item.created_at,
         updated_at: item.updated_at,
     }

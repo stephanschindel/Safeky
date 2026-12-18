@@ -922,7 +922,101 @@ function renderItemDetailOnly() {
       );
     }
   }
+  if (item.kind === "card" && item.card) {
+    rows.push(h("dt", { text: "Karteninhaber" }), h("dd", { text: item.card.cardholder_name || "-" }));
+    rows.push(h("dt", { text: "Kartennummer" }), h("dd", { class: "secret", text: item.card.number || "-" }));
+    rows.push(
+      h("dt", { text: "Ablauf" }),
+      h("dd", { text: `${String(item.card.expiry_month).padStart(2, "0")}/${item.card.expiry_year}` }),
+    );
+    rows.push(h("dt", { text: "CVV" }), h("dd", { class: "secret", text: item.card.cvv || "-" }));
+    if (item.card.brand) rows.push(h("dt", { text: "Marke" }), h("dd", { text: item.card.brand }));
+  }
+  if (item.kind === "identity" && item.identity) {
+    const id = item.identity;
+    rows.push(
+      h("dt", { text: "Name" }),
+      h("dd", { text: `${id.first_name} ${id.last_name}`.trim() || "-" }),
+    );
+    rows.push(h("dt", { text: "E-Mail" }), h("dd", { text: id.email || "-" }));
+    rows.push(h("dt", { text: "Telefon" }), h("dd", { text: id.phone || "-" }));
+    rows.push(
+      h("dt", { text: "Adresse" }),
+      h("dd", {
+        text: [id.address_line1, id.address_line2, `${id.postal_code} ${id.city}`.trim(), id.country]
+          .filter(Boolean)
+          .join(", "),
+      }),
+    );
+  }
+  if (item.tags && item.tags.length) {
+    rows.push(h("dt", { text: "Tags" }), h("dd", { text: item.tags.join(", ") }));
+  }
   rows.push(h("dt", { text: "Notizen" }), h("dd", { text: item.notes || "-" }));
+  if (item.custom_fields && item.custom_fields.length) {
+    rows.push(
+      h("dt", { text: "Benutzerdefiniert" }),
+      h(
+        "dd",
+        null,
+        h(
+          "ul",
+          { class: "history-list" },
+          item.custom_fields.map((field) =>
+            h("li", null, `${field.name}: ${field.value}${field.hidden ? " (verborgen)" : ""}`),
+          ),
+        ),
+      ),
+    );
+  }
+  if (item.passkeys && item.passkeys.length) {
+    rows.push(
+      h("dt", { text: "Passkeys" }),
+      h(
+        "dd",
+        null,
+        h(
+          "ul",
+          { class: "history-list" },
+          item.passkeys.map((passkey) =>
+            h(
+              "li",
+              null,
+              `${passkey.rp_id}${passkey.username ? ` · ${passkey.username}` : ""} · Algorithmus ${passkey.algorithm} · Sign-Counter ${passkey.sign_count}${passkey.transports.length ? ` · ${passkey.transports.join(", ")}` : ""}`,
+            ),
+          ),
+        ),
+        h("p", {
+          class: "hint",
+          text: "Passkey-Anmeldung/Provider-Integration folgt mit M6; hier nur lesbar.",
+        }),
+      ),
+    );
+  }
+  if (item.attachments && item.attachments.length) {
+    rows.push(
+      h("dt", { text: "Anhänge" }),
+      h(
+        "dd",
+        null,
+        h(
+          "ul",
+          { class: "history-list" },
+          item.attachments.map((attachment) =>
+            h(
+              "li",
+              null,
+              `${attachment.name} (${attachment.size_bytes} Bytes${attachment.media_type ? `, ${attachment.media_type}` : ""})`,
+            ),
+          ),
+        ),
+        h("p", {
+          class: "hint",
+          text: "Anhangs-Blobs/Download und -Bearbeitung folgen; hier nur Metadaten.",
+        }),
+      ),
+    );
+  }
   rows.push(h("dt", { text: "Geändert" }), h("dd", { text: formatTime(item.updated_at) }));
   if (item.kind === "login" && item.password_history.length > 0) {
     rows.push(
