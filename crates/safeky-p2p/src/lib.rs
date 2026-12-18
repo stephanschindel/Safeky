@@ -1392,6 +1392,12 @@ impl SyncNode {
         &self.vault_key
     }
 
+    /// Clone the current epoch keys for adoption into the local vault after a
+    /// revocation key grant. Callers must only use this while unlocked.
+    pub fn epoch_keys(&self) -> (SymmetricKey, SymmetricKey) {
+        (self.root_key.clone(), self.vault_key.clone())
+    }
+
     /// Create a signed pairing offer for this device with the given expiry and
     /// relay hints. The device name from the device list is used.
     pub fn create_pairing_offer(

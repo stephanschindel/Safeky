@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Safeky</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body data-theme="system">
+    <div id="app">
+      <header id="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <div>
+            <strong>Safeky</strong>
+            <span id="vault-label" class="muted"></span>
+          </div>
+        </div>
+        <div id="topbar-actions" class="topbar-actions"></div>
+      </header>
+      <nav id="nav" class="nav" hidden></nav>
+      <main id="screen" class="screen" aria-live="polite"></main>
+      <div id="toast" class="toast" role="status" hidden></div>
+      <div id="modal-root"></div>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,1615 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+"use strict";
+
+const tauri = window.__TAURI__;
+const invoke = (command, args) => {
+  if (!tauri || !tauri.core) {
+    return Promise.reject(new Error("Tauri-IPC ist nicht verfügbar."));
+  }
+  return tauri.core.invoke(command, args || {});
+};
+
+const state = {
+  status: null,
+  tab: "items",
+  items: [],
+  selectedId: null,
+  selected: null,
+  revealPassword: false,
+  conflicts: [],
+  pairing: { invite: null, join: null },
+  joinSas: null,
+  joinInviter: "",
+  authMode: "create",
+  busy: false,
+  inviteBusy: false,
+  search: "",
+};
+
+const $ = (id) => document.getElementById(id);
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === "class") el.className = value;
+      else if (key === "text") el.textContent = value;
+      else if (key === "html") el.innerHTML = value;
+      else if (key === "dataset") Object.assign(el.dataset, value);
+      else if (key.startsWith("on") && typeof value === "function") {
+        el.addEventListener(key.slice(2).toLowerCase(), value);
+      } else if (key in el && key !== "list" && key !== "form") {
+        try {
+          el[key] = value;
+        } catch {
+          el.setAttribute(key, value);
+        }
+      } else {
+        el.setAttribute(key, value);
+      }
+    }
+  }
+  appendChildren(el, children);
+  return el;
+}
+
+function appendChildren(el, children) {
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    if (Array.isArray(child)) appendChildren(el, child);
+    else if (child instanceof Node) el.appendChild(child);
+    else el.appendChild(document.createTextNode(String(child)));
+  }
+}
+
+function clear(el) {
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
+
+let toastTimer = null;
+function toast(message, isError = false) {
+  const el = $("toast");
+  el.textContent = message;
+  el.className = isError ? "toast error" : "toast";
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.hidden = true;
+  }, isError ? 6000 : 3500);
+}
+
+function errorMessage(err) {
+  if (typeof err === "string") return err;
+  if (err && typeof err.message === "string") return err.message;
+  return String(err);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("In die Zwischenablage kopiert.");
+    return;
+  } catch {
+    // Fallback for WebViews without clipboard API permission.
+  }
+  const textarea = h("textarea", { value: text });
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    document.execCommand("copy");
+    toast("In die Zwischenablage kopiert.");
+  } catch {
+    toast("Kopieren nicht möglich; Text bitte manuell markieren.", true);
+  }
+  document.body.removeChild(textarea);
+}
+
+function applyTheme(theme) {
+  document.body.dataset.theme = theme;
+  localStorage.setItem("safeky-theme", theme);
+}
+
+function formatTime(secs) {
+  if (!secs) return "-";
+  try {
+    return new Date(secs * 1000).toLocaleString("de-DE");
+  } catch {
+    return String(secs);
+  }
+}
+
+function shortId(id, length = 10) {
+  if (!id) return "-";
+  return id.length > length ? `${id.slice(0, length)}…` : id;
+}
+
+// ---------------------------------------------------------------------------
+// Status / data refresh
+// ---------------------------------------------------------------------------
+
+async function refreshData() {
+  if (!state.status || !state.status.unlocked) {
+    state.items = [];
+    state.conflicts = [];
+    state.selected = null;
+    return;
+  }
+  const [items, conflicts] = await Promise.all([
+    invoke("list_items"),
+    invoke("list_conflicts"),
+  ]);
+  state.items = items;
+  state.conflicts = conflicts;
+  if (state.selectedId) {
+    const stillThere = items.some((item) => item.id === state.selectedId);
+    if (!stillThere) {
+      state.selectedId = null;
+      state.selected = null;
+    }
+  }
+}
+
+async function refreshStatus(options = {}) {
+  try {
+    state.status = await invoke("get_status");
+    await refreshData();
+    if (state.status.unlocked) {
+      try {
+        state.pairing = await invoke("get_pairing_state");
+      } catch {
+        // Polling/refresh should never block the UI.
+      }
+    } else {
+      state.pairing = { invite: null, join: null };
+    }
+    if (options.render !== false) renderAll();
+  } catch (err) {
+    toast(errorMessage(err), true);
+  }
+}
+
+async function refreshPairingAndRender() {
+  if (!state.status || !state.status.unlocked) return;
+  if (state.inviteBusy) return;
+  try {
+    const before = state.pairing?.invite;
+    const pairing = await invoke("get_pairing_state");
+    state.pairing = pairing;
+    const after = pairing.invite;
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      if (state.tab === "sync") renderInvitePanelOnly();
+      if (before && !after) {
+        // Invitation finished or was cancelled elsewhere; refresh full state.
+        refreshStatus();
+      }
+    }
+  } catch {
+    // ignore transient polling errors
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Render: frame, header, nav
+// ---------------------------------------------------------------------------
+
+function renderAll() {
+  const status = state.status;
+  applyTheme(localStorage.getItem("safeky-theme") || "system");
+  renderHeader();
+  renderNav();
+  renderScreen();
+}
+
+function renderHeader() {
+  const status = state.status;
+  const label = $("vault-label");
+  const actions = $("topbar-actions");
+  clear(label);
+  clear(actions);
+  if (!status) return;
+  if (status.unlocked) {
+    label.textContent = status.vault_name ? `– ${status.vault_name}` : "";
+    if (status.last_sync) {
+      const cls = status.last_sync.ok ? "badge ok" : "badge danger";
+      actions.appendChild(
+        h("span", {
+          class: cls,
+          text: status.last_sync.ok
+            ? `Sync ok · ${formatTime(status.last_sync.at)}`
+            : "Letzter Sync fehlgeschlagen",
+          title: status.last_sync.message,
+        }),
+      );
+    }
+    actions.appendChild(
+      h(
+        "button",
+        {
+          class: "primary",
+          disabled: status.syncing || status.invite_active || status.join_active || state.busy,
+          onClick: doSyncNow,
+          title: "Alle konfigurierten Peers synchronisieren",
+        },
+        status.syncing ? "Synchronisiere…" : "Jetzt synchronisieren",
+      ),
+    );
+    actions.appendChild(
+      h("button", { onClick: doLock, disabled: state.busy }, "Sperren"),
+    );
+  } else {
+    label.textContent = status.vault_exists ? "– gesperrt" : "– Einrichtung";
+    actions.appendChild(
+      h("span", { class: "badge", text: `Version ${status.version}` }),
+    );
+  }
+}
+
+function renderNav() {
+  const nav = $("nav");
+  clear(nav);
+  const status = state.status;
+  if (!status || !status.unlocked) {
+    nav.hidden = true;
+    return;
+  }
+  nav.hidden = false;
+  const tabs = [
+    ["items", "Einträge"],
+    ["sync", "Sync & Geräte"],
+    ["conflicts", `Konflikte${status.conflicts_count ? ` (${status.conflicts_count})` : ""}`],
+    ["settings", "Einstellungen"],
+  ];
+  for (const [id, label] of tabs) {
+    nav.appendChild(
+      h("button", {
+        class: state.tab === id ? "active" : "",
+        text: label,
+        onClick: async () => {
+          state.tab = id;
+          state.revealPassword = false;
+          if (id === "sync") {
+            try {
+              state.pairing = await invoke("get_pairing_state");
+            } catch (err) {
+              toast(errorMessage(err), true);
+            }
+          }
+          if (id === "items" && state.status) {
+            await refreshData();
+          }
+          renderAll();
+        },
+      }),
+    );
+  }
+}
+
+function renderScreen() {
+  const screen = $("screen");
+  clear(screen);
+  const status = state.status;
+  if (!status) {
+    screen.appendChild(h("p", { class: "muted", text: "Lade…" }));
+    return;
+  }
+  if (!status.vault_exists) {
+    screen.className = "screen narrow";
+    renderOnboarding(screen);
+    return;
+  }
+  if (!status.unlocked) {
+    screen.className = "screen narrow";
+    renderUnlock(screen);
+    return;
+  }
+  screen.className = "screen";
+  if (state.tab === "items") renderItemsTab(screen);
+  else if (state.tab === "sync") renderSyncTab(screen);
+  else if (state.tab === "conflicts") renderConflictsTab(screen);
+  else if (state.tab === "settings") renderSettingsTab(screen);
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding, join, unlock
+// ---------------------------------------------------------------------------
+
+function renderOnboarding(screen) {
+  if (state.joinSas) {
+    renderJoinSas(screen);
+    return;
+  }
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card auth-card" },
+      h("h1", { text: "Willkommen bei Safeky" }),
+      h("p", {
+        class: "muted",
+        text: "Lege einen neuen persönlichen Vault an oder paare dieses Gerät mit einer Einladung eines bestehenden Geräts. Es gibt kein Konto und keinen zentralen Server.",
+      }),
+      h(
+        "div",
+        { class: "auth-tabs" },
+        h("button", {
+          class: state.authMode === "create" ? "active" : "",
+          text: "Neuer Vault",
+          onClick: () => {
+            state.authMode = "create";
+            renderAll();
+          },
+        }),
+        h("button", {
+          class: state.authMode === "join" ? "active" : "",
+          text: "Mit Einladung paaren",
+          onClick: () => {
+            state.authMode = "join";
+            renderAll();
+          },
+        }),
+      ),
+      state.authMode === "create" ? buildCreateForm() : buildJoinForm(),
+    ),
+  );
+}
+
+function buildCreateForm() {
+  const status = state.status;
+  const error = h("div", { class: "error-text" });
+  const pass = h("input", { type: "password", placeholder: "Mindestens 8 Zeichen", autocomplete: "new-password" });
+  const pass2 = h("input", { type: "password", autocomplete: "new-password" });
+  const vaultName = h("input", { type: "text", value: "Mein Safeky Vault" });
+  const deviceName = h("input", { type: "text", value: status.device_name || "Desktop" });
+  const submit = h("button", { class: "primary", type: "submit", text: "Vault erstellen" });
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        if (pass.value.length < 8) {
+          error.textContent = "Die Passphrase muss mindestens 8 Zeichen lang sein.";
+          return;
+        }
+        if (pass.value !== pass2.value) {
+          error.textContent = "Die Passphrasen stimmen nicht überein.";
+          return;
+        }
+        submit.disabled = true;
+        submit.textContent = "Erstelle Vault (Argon2id)…";
+        try {
+          const result = await invoke("create_vault", {
+            passphrase: pass.value,
+            vaultName: vaultName.value,
+            deviceName: deviceName.value,
+          });
+          state.status = result.status;
+          state.tab = "items";
+          await refreshData();
+          renderAll();
+          openRecoveryModal(result.recovery_code);
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Vault erstellen";
+        }
+      },
+    },
+    h("div", { class: "field" }, h("label", { text: "Vault-Name" }), vaultName),
+    h("div", { class: "field" }, h("label", { text: "Gerätename" }), deviceName),
+    h("div", { class: "field" }, h("label", { text: "Master-Passphrase" }), pass),
+    h("div", { class: "field" }, h("label", { text: "Passphrase wiederholen" }), pass2),
+    h("p", {
+      class: "hint",
+      text: "Die Passphrase schützt den Vault nur auf diesem Gerät. Vergisst du sie, hilft nur der Recovery-Code oder ein Backup.",
+    }),
+    error,
+    h("div", { class: "modal-actions" }, submit),
+  );
+  return form;
+}
+
+function buildJoinForm() {
+  const status = state.status;
+  const error = h("div", { class: "error-text" });
+  const invite = h("textarea", {
+    class: "invite-text",
+    placeholder: "safeky-invite-v1\n…",
+  });
+  const vaultName = h("input", { type: "text", value: "Mein Safeky Vault" });
+  const deviceName = h("input", { type: "text", value: status.device_name || "Desktop" });
+  const pass = h("input", { type: "password", placeholder: "Mindestens 8 Zeichen", autocomplete: "new-password" });
+  const pass2 = h("input", { type: "password", autocomplete: "new-password" });
+  const submit = h("button", { class: "primary", type: "submit", text: "Pairing starten" });
+  return h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        if (pass.value.length < 8) {
+          error.textContent = "Die Passphrase muss mindestens 8 Zeichen lang sein.";
+          return;
+        }
+        if (pass.value !== pass2.value) {
+          error.textContent = "Die Passphrasen stimmen nicht überein.";
+          return;
+        }
+        submit.disabled = true;
+        submit.textContent = "Verbinde mit dem Bestandsgerät…";
+        try {
+          const result = await invoke("join_start", {
+            inviteText: invite.value,
+            vaultName: vaultName.value,
+            deviceName: deviceName.value,
+            passphrase: pass.value,
+          });
+          state.joinSas = result.sas;
+          state.joinInviter = result.inviterName;
+          renderAll();
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Pairing starten";
+        }
+      },
+    },
+    h(
+      "div",
+      { class: "field" },
+      h("label", { text: "Einladung (Text/QR-Inhalt vom Bestandsgerät)" }),
+      invite,
+    ),
+    h("div", { class: "row" },
+      h("div", { class: "field" }, h("label", { text: "Vault-Name" }), vaultName),
+      h("div", { class: "field" }, h("label", { text: "Gerätename" }), deviceName),
+    ),
+    h("div", { class: "field" }, h("label", { text: "Neue lokale Master-Passphrase für dieses Gerät" }), pass),
+    h("div", { class: "field" }, h("label", { text: "Passphrase wiederholen" }), pass2),
+    h("p", {
+      class: "hint",
+      text: "Das Bestandsgerät muss entsperrt sein und die Einladung muss innerhalb von 10 Minuten verwendet werden. Der SAS-Code muss auf beiden Geräten identisch sein.",
+    }),
+    error,
+    h("div", { class: "modal-actions" }, submit),
+  );
+}
+
+function renderJoinSas(screen) {
+  const error = h("div", { class: "error-text" });
+  const confirm = h("button", {
+    class: "primary",
+    text: "SAS stimmt – Paarung abschließen",
+    onClick: async () => {
+      error.textContent = "";
+      confirm.disabled = true;
+      confirm.textContent = "Warte auf Bestätigung des Bestandsgeräts…";
+      try {
+        const result = await invoke("join_confirm");
+        state.joinSas = null;
+        state.joinInviter = "";
+        state.status = result.status;
+        state.tab = "items";
+        await refreshData();
+        renderAll();
+        openRecoveryModal(result.recovery_code);
+      } catch (err) {
+        error.textContent = errorMessage(err);
+        confirm.disabled = false;
+        confirm.textContent = "SAS stimmt – Paarung abschließen";
+      }
+    },
+  });
+  const cancel = h("button", {
+    text: "Abbrechen",
+    onClick: async () => {
+      try {
+        await invoke("join_cancel");
+      } catch (err) {
+        toast(errorMessage(err), true);
+      }
+      state.joinSas = null;
+      state.joinInviter = "";
+      renderAll();
+    },
+  });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card auth-card" },
+      h("h1", { text: "SAS vergleichen" }),
+      h("p", {
+        class: "muted",
+        text: `Einladung von „${state.joinInviter || "Bestandsgerät"}“ empfangen. Vergleiche die 8 Ziffern mit der Anzeige auf dem Bestandsgerät.`,
+      }),
+      h("div", { class: "sas", text: state.joinSas }),
+      h("p", {
+        class: "hint",
+        text: "Erst wenn der Code auf beiden Geräten übereinstimmt und dort bestätigt wurde, wird der Vault übertragen. Stimmt er nicht, brich die Paarung ab.",
+      }),
+      error,
+      h("div", { class: "modal-actions" }, cancel, confirm),
+    ),
+  );
+}
+
+function renderUnlock(screen) {
+  const error = h("div", { class: "error-text" });
+  const pass = h("input", {
+    type: "password",
+    placeholder: "Master-Passphrase",
+    autocomplete: "current-password",
+    autofocus: true,
+  });
+  const submit = h("button", { class: "primary", type: "submit", text: "Entsperren" });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card auth-card" },
+      h("h1", { text: "Vault entsperren" }),
+      h("p", {
+        class: "muted",
+        text: "Alle Daten bleiben verschlüsselt auf diesem Gerät. Nach dem Schließen des Fensters läuft Safeky im Tray weiter, bis du sperrst oder beendest.",
+      }),
+      h(
+        "form",
+        {
+          onSubmit: async (event) => {
+            event.preventDefault();
+            error.textContent = "";
+            submit.disabled = true;
+            submit.textContent = "Entsperre…";
+            try {
+              state.status = await invoke("unlock_vault", { passphrase: pass.value });
+              state.pairing = await invoke("get_pairing_state");
+              state.tab = "items";
+              state.selectedId = null;
+              state.selected = null;
+              await refreshData();
+              renderAll();
+            } catch (err) {
+              error.textContent = errorMessage(err);
+            } finally {
+              submit.disabled = false;
+              submit.textContent = "Entsperren";
+            }
+          },
+        },
+        h("div", { class: "field" }, h("label", { text: "Master-Passphrase" }), pass),
+        error,
+        h("div", { class: "modal-actions" }, submit),
+      ),
+      h("p", { class: "hint mono", text: `Vault-Datei: ${state.status.vault_path}` }),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Header actions
+// ---------------------------------------------------------------------------
+
+async function doSyncNow() {
+  if (state.busy) return;
+  state.busy = true;
+  renderHeader();
+  try {
+    const status = await invoke("sync_now");
+    state.status = status;
+    state.pairing = await invoke("get_pairing_state");
+    await refreshData();
+    if (status.last_sync) {
+      toast(status.last_sync.message, !status.last_sync.ok);
+    } else {
+      toast("Synchronisation abgeschlossen.");
+    }
+  } catch (err) {
+    const message = errorMessage(err);
+    try {
+      state.status = await invoke("get_status");
+      await refreshData();
+    } catch {
+      // ignore
+    }
+    if (message.includes("NEUE_EPOCHE:")) {
+      openEpochRotationModal(message);
+    } else {
+      toast(message, true);
+    }
+  } finally {
+    state.busy = false;
+    renderAll();
+  }
+}
+
+function openEpochRotationModal(message) {
+  if (document.querySelector(".modal-backdrop")) return;
+  const error = h("div", { class: "error-text" });
+  const recovery = h("input", { type: "text", placeholder: "XXXX-XXXX-…", autocomplete: "off" });
+  const submit = h("button", { type: "primary", type: "submit", text: "Lokale Schlüssel umstellen" });
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        submit.disabled = true;
+        try {
+          await invoke("complete_epoch_rotation", { recoveryCode: recovery.value });
+          closeModal();
+          toast("Lokale Schlüssel auf die neue Epoche umgestellt.");
+          await refreshStatus();
+          if (state.status && state.status.unlocked) {
+            try {
+              state.status = await invoke("sync_now");
+              await refreshData();
+              renderAll();
+              toast("Synchronisation abgeschlossen.");
+            } catch (syncErr) {
+              toast(errorMessage(syncErr), true);
+            }
+          }
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Lokale Schlüssel umstellen";
+        }
+      },
+    },
+    h("p", {
+      text: "Ein anderes Gerät hat ein widerrufenes Gerät entfernt und die Vault-Schlüssel rotiert. Damit dieses Gerät weiter synchronisieren kann, müssen die neuen Schlüssel auch lokal unter deiner Passphrase und deinem Recovery-Code gesichert werden.",
+    }),
+    h("div", { class: "warning-box", text: message.replace("NEUE_EPOCHE:", "").trim() }),
+    h("div", { class: "field" },
+      h("label", { text: "Recovery-Code dieses Vaults" }),
+      recovery,
+    ),
+    error,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
+      submit,
+    ),
+  );
+  openModal("Neue Vault-Epoche übernehmen", form);
+}
+
+async function doLock() {
+  state.busy = true;
+  try {
+    state.status = await invoke("lock_vault");
+    state.selectedId = null;
+    state.selected = null;
+    state.revealPassword = false;
+    state.tab = "items";
+    state.pairing = { invite: null, join: null };
+    renderAll();
+  } catch (err) {
+    toast(errorMessage(err), true);
+  } finally {
+    state.busy = false;
+    renderHeader();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+function renderItemsTab(screen) {
+  const toolbar = h(
+    "div",
+    { class: "toolbar" },
+    h("input", {
+      type: "search",
+      placeholder: "Einträge durchsuchen…",
+      value: state.search,
+      onInput: (event) => {
+        state.search = event.target.value;
+        renderItemListOnly();
+      },
+    }),
+    h("span", { class: "muted small", text: `${state.items.length} Einträge` }),
+    h("span", { class: "spacer" }),
+    h("button", {
+      class: "primary",
+      text: "+ Login",
+      onClick: () => openItemModal("login", null),
+    }),
+    h("button", { text: "+ Notiz", onClick: () => openItemModal("note", null) }),
+  );
+  const layout = h(
+    "div",
+    { class: "items-layout" },
+    h("div", { class: "card flat", id: "item-list-card" }, h("div", { class: "item-list", id: "item-list" })),
+    h("div", { class: "card flat", id: "item-detail-card" }),
+  );
+  screen.appendChild(toolbar);
+  screen.appendChild(layout);
+  renderItemListOnly();
+  renderItemDetailOnly();
+}
+
+function renderItemListOnly() {
+  const list = $("item-list");
+  if (!list) return;
+  clear(list);
+  const query = state.search.trim().toLowerCase();
+  const filtered = state.items.filter((item) => {
+    if (!query) return true;
+    return (
+      item.title.toLowerCase().includes(query) ||
+      item.username.toLowerCase().includes(query) ||
+      item.url.toLowerCase().includes(query) ||
+      item.kind.toLowerCase().includes(query)
+    );
+  });
+  if (filtered.length === 0) {
+    list.appendChild(
+      h("p", {
+        class: "muted",
+        text: state.items.length === 0 ? "Noch keine Einträge. Lege einen Login oder eine Notiz an." : "Keine Treffer.",
+      }),
+    );
+    return;
+  }
+  for (const item of filtered) {
+    const metaParts = [];
+    if (item.username) metaParts.push(item.username);
+    if (item.url) metaParts.push(item.url);
+    metaParts.push(item.kind === "login" ? "Login" : item.kind === "note" ? "Notiz" : item.kind);
+    list.appendChild(
+      h(
+        "button",
+        {
+          class: `item-row${state.selectedId === item.id ? " selected" : ""}`,
+          onClick: () => selectItem(item.id),
+        },
+        h("span", { class: "title", text: item.title }),
+        h("span", { class: "meta", text: metaParts.join(" · ") }),
+      ),
+    );
+  }
+}
+
+async function selectItem(id) {
+  state.selectedId = id;
+  state.revealPassword = false;
+  try {
+    state.selected = await invoke("get_item", { id });
+  } catch (err) {
+    toast(errorMessage(err), true);
+    state.selected = null;
+  }
+  renderItemListOnly();
+  renderItemDetailOnly();
+}
+
+function renderItemDetailOnly() {
+  const card = $("item-detail-card");
+  if (!card) return;
+  clear(card);
+  const item = state.selected;
+  if (!item) {
+    card.appendChild(
+      h("p", {
+        class: "muted",
+        text: "Wähle links einen Eintrag aus oder lege einen neuen an.",
+      }),
+    );
+    return;
+  }
+  const kindLabel =
+    item.kind === "login" ? "Login" : item.kind === "note" ? "Sichere Notiz" : item.kind;
+  const rows = [];
+  rows.push(h("dt", { text: "Titel" }), h("dd", { text: item.title }));
+  rows.push(h("dt", { text: "Typ" }), h("dd", { text: kindLabel }));
+  if (item.kind === "login") {
+    rows.push(h("dt", { text: "Benutzername" }), h("dd", { text: item.username || "-" }));
+    const passwordText = state.revealPassword ? item.password : "•".repeat(Math.min(item.password.length, 24));
+    rows.push(
+      h("dt", { text: "Passwort" }),
+      h(
+        "dd",
+        null,
+        h("span", { class: "secret", text: passwordText || "-" }),
+        " ",
+        h("button", {
+          class: "link",
+          text: state.revealPassword ? "Verbergen" : "Anzeigen",
+          onClick: () => {
+            state.revealPassword = !state.revealPassword;
+            renderItemDetailOnly();
+          },
+        }),
+        " ",
+        h("button", {
+          class: "link",
+          text: "Kopieren",
+          onClick: () => copyText(item.password),
+        }),
+      ),
+    );
+    rows.push(h("dt", { text: "URL" }), h("dd", { text: item.url || "-" }));
+  }
+  rows.push(h("dt", { text: "Notizen" }), h("dd", { text: item.notes || "-" }));
+  rows.push(h("dt", { text: "Geändert" }), h("dd", { text: formatTime(item.updated_at) }));
+  card.appendChild(h("h2", { text: item.title }));
+  card.appendChild(h("dl", { class: "detail-grid" }, rows));
+  card.appendChild(
+    h(
+      "div",
+      { class: "row compact" },
+      item.kind === "login" || item.kind === "note"
+        ? h("button", {
+            text: "Bearbeiten",
+            onClick: () => openItemModal(item.kind, item),
+          })
+        : h("span", { class: "muted small", text: "Dieser Eintragstyp ist hier nur lesbar." }),
+      h("button", {
+        class: "danger",
+        text: "Löschen",
+        onClick: () => confirmDeleteItem(item),
+      }),
+    ),
+  );
+}
+
+function openItemModal(kind, item) {
+  const isEdit = Boolean(item);
+  const error = h("div", { class: "error-text" });
+  const title = h("input", { type: "text", value: item ? item.title : "" });
+  const notes = h("textarea", { value: item ? item.notes : "" });
+  let username = null;
+  let password = null;
+  let url = null;
+  if (kind === "login") {
+    username = h("input", { type: "text", value: item ? item.username : "" });
+    password = h("input", { type: "password", value: item ? item.password : "", autocomplete: "off" });
+    url = h("input", { type: "url", value: item ? item.url : "", placeholder: "https://…" });
+  }
+  const submit = h("button", {
+    class: "primary",
+    type: "submit",
+    text: isEdit ? "Speichern" : "Anlegen",
+  });
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        submit.disabled = true;
+        try {
+          let result;
+          if (kind === "login") {
+            if (isEdit) {
+              result = await invoke("update_login", {
+                id: item.id,
+                title: title.value,
+                username: username.value,
+                password: password.value,
+                url: url.value,
+                notes: notes.value,
+              });
+            } else {
+              result = await invoke("add_login", {
+                title: title.value,
+                username: username.value,
+                password: password.value,
+                url: url.value,
+                notes: notes.value,
+              });
+            }
+          } else if (isEdit) {
+            result = await invoke("update_note", {
+              id: item.id,
+              title: title.value,
+              notes: notes.value,
+            });
+          } else {
+            result = await invoke("add_note", {
+              title: title.value,
+              notes: notes.value,
+            });
+          }
+          closeModal();
+          state.status = await invoke("get_status");
+          await refreshData();
+          state.selectedId = result.id;
+          state.selected = result;
+          state.tab = "items";
+          renderAll();
+          toast(isEdit ? "Eintrag gespeichert." : "Eintrag angelegt.");
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+        }
+      },
+    },
+    h("div", { class: "field" }, h("label", { text: "Titel" }), title),
+    kind === "login"
+      ? [
+          h("div", { class: "field" }, h("label", { text: "Benutzername" }), username),
+          h("div", { class: "field" }, h("label", { text: "Passwort" }), password),
+          h("div", { class: "field" }, h("label", { text: "URL" }), url),
+        ]
+      : null,
+    h("div", { class: "field" }, h("label", { text: "Notizen" }), notes),
+    error,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
+      submit,
+    ),
+  );
+  openModal(isEdit ? (kind === "login" ? "Login bearbeiten" : "Notiz bearbeiten") : kind === "login" ? "Neuer Login" : "Neue Notiz", form);
+}
+
+function confirmDeleteItem(item) {
+  const body = h(
+    "div",
+    null,
+    h("p", { text: `Eintrag „${item.title}“ wirklich löschen?` }),
+    h("p", {
+      class: "hint",
+      text: "Die Löschung wird als Tombstone synchronisiert; andere Geräte übernehmen sie beim nächsten Sync.",
+    }),
+    h("div", { class: "modal-actions" },
+      h("button", { text: "Abbrechen", onClick: closeModal }),
+      h("button", {
+        class: "danger",
+        text: "Löschen",
+        onClick: async () => {
+          try {
+            closeModal();
+            state.status = await invoke("delete_item", { id: item.id });
+            state.selectedId = null;
+            state.selected = null;
+            await refreshData();
+            renderAll();
+            toast("Eintrag gelöscht.");
+          } catch (err) {
+            toast(errorMessage(err), true);
+          }
+        },
+      }),
+    ),
+  );
+  openModal("Eintrag löschen", body);
+}
+
+// ---------------------------------------------------------------------------
+// Sync & devices, pairing, peers
+// ---------------------------------------------------------------------------
+
+function renderSyncTab(screen) {
+  const status = state.status;
+  // Devices
+  const rows = status.devices.map((device) =>
+    h(
+      "tr",
+      null,
+      h("td", null,
+        h("strong", { text: device.name }),
+        device.is_local ? h("span", { class: "badge ok", text: "dieses Gerät" }) : null,
+        h("div", { class: "mono muted", text: device.id, title: device.id }),
+      ),
+      h("td", null,
+        h("span", {
+          class: device.status === "active" ? "badge ok" : "badge danger",
+          text: device.status === "active" ? "aktiv" : "widerrufen",
+        }),
+      ),
+      h("td", null,
+        device.status === "active" && !device.is_local
+          ? h("button", {
+              class: "danger",
+              text: "Widerrufen",
+              onClick: () => openRevokeModal(device),
+            })
+          : h("span", { class: "muted small", text: "-" }),
+      ),
+    ),
+  );
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Geräte" }),
+      h("p", {
+        class: "muted",
+        text: `Lokales Gerät: ${status.device_name} · Epoche ${status.epoch ?? "-"} · Geräteliste-Revision ${status.vault_id ? "" : ""}`,
+      }),
+      h(
+        "table",
+        { class: "device-table" },
+        h("thead", null, h("tr", null, h("th", { text: "Gerät" }), h("th", { text: "Status" }), h("th", { text: "Aktion" }))),
+        h("tbody", null, rows.length ? rows : h("tr", null, h("td", { colspan: 3, class: "muted", text: "Keine Geräte." }))),
+      ),
+      h("p", {
+        class: "hint",
+        text: "Ein Widerruf erhöht die Epoche und rotiert RootKey, VaultKey und alle ItemKeys. Andere aktive Geräte erhalten die neuen Schlüssel beim nächsten Sync.",
+      }),
+    ),
+  );
+
+  // Pairing card
+  const inviteContainer = h("div", { id: "invite-panel" });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Neues Gerät paaren" }),
+      inviteContainer,
+    ),
+  );
+  renderInvitePanelInto(inviteContainer);
+
+  // Peers
+  const peerContainer = h(
+    "div",
+    null,
+    status.peers.length === 0
+      ? h("p", { class: "muted", text: "Noch keine Sync-Peers. Nach einem Pairing wird der Peer automatisch eingetragen; du kannst auch manuell einen Peer hinzufügen." })
+      : status.peers.map((peer) =>
+          h(
+            "div",
+            { class: "peer-row" },
+            h("div", { class: "row" },
+              h("div", null,
+                h("strong", { text: peer.label }),
+                h("div", { class: "mono muted", text: `Endpoint: ${peer.endpoint_id}` }),
+                h("div", { class: "mono muted", text: peer.addresses.length ? peer.addresses.join(", ") : "Adressen: mDNS/Discovery" }),
+              ),
+              h("button", {
+                class: "danger",
+                text: "Entfernen",
+                onClick: async () => {
+                  try {
+                    state.status = await invoke("remove_peer", { id: peer.id });
+                    renderAll();
+                  } catch (err) {
+                    toast(errorMessage(err), true);
+                  }
+                },
+              }),
+            ),
+          ),
+        ),
+    h(
+      "form",
+      {
+        style: undefined,
+        onSubmit: async (event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const label = form.querySelector("[name=peer-label]").value;
+          const endpointId = form.querySelector("[name=peer-endpoint]").value;
+          const addresses = form.querySelector("[name=peer-addresses]").value;
+          try {
+            state.status = await invoke("add_peer", {
+              label,
+              endpointId,
+              addressesText: addresses,
+            });
+            renderAll();
+            toast("Peer hinzugefügt.");
+          } catch (err) {
+            toast(errorMessage(err), true);
+          }
+        },
+      },
+      h("h3", { text: "Peer hinzufügen" }),
+      h("div", { class: "row" },
+        h("div", { class: "field" }, h("label", { text: "Bezeichnung" }), h("input", { name: "peer-label", type: "text", placeholder: "z. B. Handy" })),
+        h("div", { class: "field" }, h("label", { text: "Endpoint-ID" }), h("input", { name: "peer-endpoint", type: "text", placeholder: "iroh Endpoint-ID" })),
+      ),
+      h("div", { class: "field" },
+        h("label", { text: "Adresshinweise (optional, eine Zeile pro Eintrag)" }),
+        h("textarea", { name: "peer-addresses", placeholder: "ip:192.168.1.20:4444\nrelay:https://relay.example" }),
+        h("p", { class: "hint", text: "Ohne Adresse wird der Peer per mDNS/Discovery über seine Endpoint-ID gesucht. Die Endpoint-ID findest du unter Einstellungen." }),
+      ),
+      h("div", { class: "modal-actions" }, h("button", { class: "primary", type: "submit", text: "Peer speichern" })),
+    ),
+  );
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Sync-Peers" }),
+      peerContainer,
+    ),
+  );
+
+  // Last sync
+  const last = status.last_sync;
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Letzter Sync" }),
+      last
+        ? h("div", null,
+            h("span", { class: last.ok ? "badge ok" : "badge danger", text: last.ok ? "Erfolgreich" : "Fehlgeschlagen" }),
+            h("p", { class: "mono small", text: formatTime(last.at) }),
+            h("p", { text: last.message }),
+            h("p", { class: "muted small", text: `${last.peers_ok} Peer(s) ok, ${last.peers_failed} fehlgeschlagen, ${last.conflicts} Konflikt(e)` }),
+          )
+        : h("p", { class: "muted", text: "Noch nicht synchronisiert. Der Tray-Agent synchronisiert automatisch im konfigurierten Intervall, sobald Peers eingetragen sind." }),
+    ),
+  );
+}
+
+function buildInvitePanel() {
+  const invite = state.pairing?.invite;
+  if (!invite) {
+    return h(
+      "div",
+      null,
+      h("p", {
+        class: "muted",
+        text: "Erzeuge eine Einladung, zeige sie dem neuen Gerät als QR-Code oder kopiere den Text. Die Einladung ist 10 Minuten gültig und nur einmal verwendbar.",
+      }),
+      h("button", {
+        class: "primary",
+        text: "Einladung erzeugen",
+        disabled: state.inviteBusy || state.status.syncing,
+        onClick: async () => {
+          state.inviteBusy = true;
+          renderInvitePanelOnly();
+          try {
+            const view = await invoke("create_invite");
+            state.pairing = { ...(state.pairing || {}), invite: view };
+            toast("Einladung erstellt.");
+          } catch (err) {
+            toast(errorMessage(err), true);
+          } finally {
+            state.inviteBusy = false;
+            renderInvitePanelOnly();
+          }
+        },
+      }),
+    );
+  }
+  const qr = invite.qr_svg
+    ? h("img", {
+        class: "qr",
+        alt: "QR-Code mit Pairing-Einladung",
+        src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(invite.qr_svg)}`,
+      })
+    : h("p", { class: "muted", text: "QR-Code konnte nicht erzeugt werden; bitte Text verwenden." });
+
+  const children = [
+    h("p", { class: "muted", text: "Einladung auf dem neuen Gerät unter „Mit Einladung paaren“ einfügen oder QR-Code scannen." }),
+    h("div", { class: "row" },
+      qr,
+      h("div", null,
+        h("div", { class: "field" },
+          h("label", { text: `Gültig bis ${formatTime(invite.expires_at)}` }),
+          h("textarea", { class: "invite-text", readOnly: true, value: invite.invite_text }),
+        ),
+        h("button", { text: "Einladung kopieren", onClick: () => copyText(invite.invite_text) }),
+        h("p", { class: "hint mono", text: `Endpoint-ID dieses Geräts: ${invite.endpoint_id}` }),
+      ),
+    ),
+  ];
+
+  if (invite.pending) {
+    children.push(h("hr"));
+    children.push(h("h3", { text: `Neues Gerät: ${invite.pending.joiner_name}` }));
+    children.push(h("p", { class: "muted", text: "SAS vergleichen – er muss auf beiden Geräten identisch sein:" }));
+    children.push(h("div", { class: "sas", text: invite.pending.sas }));
+    children.push(h("p", { class: "mono muted", text: `Geräte-ID: ${invite.pending.joiner_device}` }));
+    if (invite.confirmed) {
+      children.push(h("div", { class: "warning-box", text: "SAS bestätigt. Warte auf die Übernahme des Pairing-Bundles durch das neue Gerät…" }));
+    } else {
+      children.push(
+        h("div", { class: "row compact" },
+          h("button", {
+            class: "primary",
+            text: state.inviteBusy ? "Warte auf Abschluss…" : "SAS bestätigen & Paarung abschließen",
+            disabled: state.inviteBusy,
+            onClick: async () => {
+              state.inviteBusy = true;
+              renderInvitePanelOnly();
+              try {
+                const status = await invoke("confirm_invite", { sas: invite.pending.sas });
+                state.status = status;
+                state.pairing = await invoke("get_pairing_state");
+                await refreshData();
+                toast("Gerät erfolgreich gepaart.");
+                renderAll();
+              } catch (err) {
+                toast(errorMessage(err), true);
+                renderInvitePanelOnly();
+              } finally {
+                state.inviteBusy = false;
+                if (state.tab === "sync") renderInvitePanelOnly();
+              }
+            },
+          }),
+        ),
+      );
+    }
+  } else {
+    children.push(h("p", { class: "muted", text: "Warte auf Verbindung des neuen Geräts…" }));
+  }
+
+  children.push(
+    h("div", { class: "modal-actions" },
+      h("button", {
+        text: "Einladung abbrechen",
+        disabled: state.inviteBusy,
+        onClick: async () => {
+          state.inviteBusy = true;
+          try {
+            state.status = await invoke("cancel_invite");
+            state.pairing = await invoke("get_pairing_state");
+            toast("Einladung abgebrochen.");
+          } catch (err) {
+            toast(errorMessage(err), true);
+          } finally {
+            state.inviteBusy = false;
+            renderAll();
+          }
+        },
+      }),
+    ),
+  );
+  return h("div", null, children);
+}
+
+function renderInvitePanelInto(container) {
+  clear(container);
+  container.appendChild(buildInvitePanel());
+}
+
+function renderInvitePanelOnly() {
+  const panel = $("invite-panel");
+  if (panel) renderInvitePanelInto(panel);
+  renderHeader();
+}
+
+function openRevokeModal(device) {
+  const error = h("div", { class: "error-text" });
+  const pass = h("input", { type: "password", autocomplete: "current-password" });
+  const recovery = h("input", { type: "text", placeholder: "XXXX-XXXX-…", autocomplete: "off" });
+  const submit = h("button", { class: "danger", type: "submit", text: "Gerät widerrufen & Schlüssel rotieren" });
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        submit.disabled = true;
+        submit.textContent = "Rotiere Schlüssel (Argon2id)…";
+        try {
+          const status = await invoke("revoke_device", {
+            deviceId: device.id,
+            passphrase: pass.value,
+            recoveryCode: recovery.value,
+          });
+          state.status = status;
+          state.pairing = await invoke("get_pairing_state");
+          await refreshData();
+          closeModal();
+          renderAll();
+          toast(`Gerät „${device.name}“ widerrufen; neue Epoche ${status.epoch}.`);
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Gerät widerrufen & Schlüssel rotieren";
+        }
+      },
+    },
+    h("p", { text: `Gerät „${device.name}“ (${shortId(device.id, 16)}) widerrufen?` }),
+    h("div", { class: "warning-box", text: "Der Widerruf entfernt das Gerät aus der Vertrauensliste und rotiert RootKey, VaultKey und alle ItemKeys. Das Gerät kann zukünftige Daten nicht mehr entschlüsseln; bereits heruntergeladene Daten bleiben auf dem Gerät." }),
+    h("div", { class: "field" }, h("label", { text: "Deine Master-Passphrase (zur Bestätigung)" }), pass),
+    h("div", { class: "field" },
+      h("label", { text: "Recovery-Code (für neues Root-Key-Wrapping)" }),
+      recovery,
+      h("p", { class: "hint", text: "Erforderlich, damit der Recovery-Code auch nach der Rotation gültig bleibt." }),
+    ),
+    error,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
+      submit,
+    ),
+  );
+  openModal("Gerät widerrufen", form);
+}
+
+// ---------------------------------------------------------------------------
+// Conflicts
+// ---------------------------------------------------------------------------
+
+function renderConflictsTab(screen) {
+  if (state.conflicts.length === 0) {
+    screen.appendChild(
+      h(
+        "div",
+        { class: "card" },
+        h("h2", { text: "Keine Konflikte" }),
+        h("p", {
+          class: "muted",
+          text: "Gleichzeitige Offline-Änderungen an demselben Feld oder Löschen vs. Bearbeiten werden hier sichtbar und niemals still überschrieben.",
+        }),
+      ),
+    );
+    return;
+  }
+  screen.appendChild(
+    h("div", { class: "card" },
+      h("h2", { text: `Konflikte (${state.conflicts.length})` }),
+      h("p", { class: "muted", text: "Wähle für jedes konfliktbehaftete Feld einen Wert oder entscheide bei einem Lösch-/Bearbeiten-Konflikt, ob der Eintrag bleibt oder gelöscht wird." }),
+    ),
+  );
+  for (const conflict of state.conflicts) {
+    const card = h("div", { class: "conflict-card" });
+    card.appendChild(h("h3", { text: conflict.title }));
+    card.appendChild(h("p", { class: "mono muted small", text: `Item-ID: ${conflict.item_id}` }));
+    if (conflict.lifecycle_conflict) {
+      card.appendChild(h("div", { class: "warning-box", text: "Lösch-/Bearbeiten-Konflikt: Ein Gerät hat gelöscht, ein anderes gleichzeitig bearbeitet." }));
+      card.appendChild(
+        h("div", { class: "row compact" },
+          h("button", {
+            class: "primary",
+            text: "Eintrag behalten (wiederherstellen)",
+            onClick: async () => {
+              try {
+                state.status = await invoke("resolve_conflict_lifecycle", { itemId: conflict.item_id, keep: true });
+                await refreshData();
+                renderAll();
+                toast("Konflikt aufgelöst: Eintrag behalten.");
+              } catch (err) {
+                toast(errorMessage(err), true);
+              }
+            },
+          }),
+          h("button", {
+            class: "danger",
+            text: "Endgültig löschen",
+            onClick: async () => {
+              try {
+                state.status = await invoke("resolve_conflict_lifecycle", { itemId: conflict.item_id, keep: false });
+                await refreshData();
+                renderAll();
+                toast("Konflikt aufgelöst: Eintrag gelöscht.");
+              } catch (err) {
+                toast(errorMessage(err), true);
+              }
+            },
+          }),
+        ),
+      );
+    }
+    for (const field of conflict.fields) {
+      card.appendChild(h("h3", { text: `Feld: ${field.name}` }));
+      field.values.forEach((value, index) => {
+        card.appendChild(
+          h(
+            "div",
+            { class: "conflict-option" },
+            h("span", { class: "value", text: value }),
+            h("button", {
+              text: "Diesen Wert wählen",
+              onClick: async () => {
+                try {
+                  state.status = await invoke("resolve_conflict_field", {
+                    itemId: conflict.item_id,
+                    field: field.name,
+                    index,
+                  });
+                  await refreshData();
+                  renderAll();
+                  toast("Feldkonflikt aufgelöst.");
+                } catch (err) {
+                  toast(errorMessage(err), true);
+                }
+              },
+            }),
+          ),
+        );
+      });
+    }
+    screen.appendChild(card);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+function renderSettingsTab(screen) {
+  const status = state.status;
+  const error = h("div", { class: "error-text" });
+  const deviceName = h("input", { type: "text", value: status.device_name });
+  const relays = h("textarea", {
+    placeholder: "https://relay.example.org\n(leer = kein Relay, nur LAN/Direkt/mDNS)",
+    value: status.relays.join("\n"),
+  });
+  const interval = h("input", {
+    type: "number",
+    min: "0",
+    max: "86400",
+    value: String(status.sync_interval_secs),
+  });
+  const theme = h(
+    "select",
+    { value: localStorage.getItem("safeky-theme") || "system" },
+    h("option", { value: "system", text: "System" }),
+    h("option", { value: "light", text: "Hell" }),
+    h("option", { value: "dark", text: "Dunkel" }),
+    h("option", { value: "high-contrast", text: "Hoher Kontrast" }),
+  );
+  theme.value = localStorage.getItem("safeky-theme") || "system";
+  theme.addEventListener("change", () => applyTheme(theme.value));
+  const submit = h("button", { class: "primary", type: "submit", text: "Einstellungen speichern" });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Einstellungen" }),
+      h(
+        "form",
+        {
+          onSubmit: async (event) => {
+            event.preventDefault();
+            error.textContent = "";
+            submit.disabled = true;
+            try {
+              const relayList = relays.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+              state.status = await invoke("update_settings", {
+                deviceName: deviceName.value,
+                relays: relayList,
+                syncIntervalSecs: Number(interval.value) || 0,
+              });
+              renderAll();
+              toast("Einstellungen gespeichert.");
+            } catch (err) {
+              error.textContent = errorMessage(err);
+            } finally {
+              submit.disabled = false;
+            }
+          },
+        },
+        h("div", { class: "field" }, h("label", { text: "Gerätename" }), deviceName),
+        h("div", { class: "field" },
+          h("label", { text: "Custom-Relays (eine URL pro Zeile, optional)" }),
+          relays,
+          h("p", { class: "hint", text: "Kein N0-Preset und kein Standard-Relay: Ohne Eintrag bleibt der Transport auf LAN/Direktverbindungen und mDNS beschränkt." }),
+        ),
+        h("div", { class: "field" },
+          h("label", { text: "Automatischer Hintergrund-Sync (Sekunden, 0 = aus)" }),
+          interval,
+          h("p", { class: "hint", text: "Der Tray-Agent synchronisiert bei entsperrtem Vault und konfigurierten Peers automatisch im Hintergrund." }),
+        ),
+        h("div", { class: "field" },
+          h("label", { text: "Farbschema" }),
+          theme,
+          h("p", { class: "hint", text: "Hell, Dunkel, System und Hoher Kontrast sind gerätelokale Einstellungen." }),
+        ),
+        error,
+        h("div", { class: "modal-actions" }, submit),
+      ),
+    ),
+  );
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Lokales Gerät" }),
+      h("dl", { class: "detail-grid" },
+        h("dt", { text: "Vault-ID" }), h("dd", { class: "mono", text: status.vault_id || "-" }),
+        h("dt", { text: "Geräte-ID" }), h("dd", { class: "mono", text: status.device_id || "-" }),
+        h("dt", { text: "Epoche" }), h("dd", { text: String(status.epoch ?? "-") }),
+        h("dt", { text: "Transport-Endpoint-ID" }), h("dd", { class: "mono", text: status.transport_endpoint_id }),
+        h("dt", { text: "Vault-Datei" }), h("dd", { class: "mono", text: status.vault_path }),
+        h("dt", { text: "Sync-Store" }), h("dd", { class: "mono", text: status.db_path }),
+      ),
+      h("p", { class: "hint", text: "Die Transport-Endpoint-ID bleibt über Neustarts stabil und kann für manuelle Peer-Einträge verwendet werden." }),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Modals / recovery code
+// ---------------------------------------------------------------------------
+
+function openModal(title, content) {
+  closeModal();
+  const backdrop = h("div", {
+    class: "modal-backdrop",
+    onClick: (event) => {
+      if (event.target === backdrop) closeModal();
+    },
+  });
+  backdrop.appendChild(
+    h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": title },
+      h("h2", { text: title }),
+      content,
+    ),
+  );
+  $("modal-root").appendChild(backdrop);
+}
+
+function closeModal() {
+  const root = $("modal-root");
+  if (root) clear(root);
+}
+
+function openRecoveryModal(code) {
+  const body = h(
+    "div",
+    null,
+    h("p", { text: "Bewahre diesen Recovery-Code jetzt sicher und getrennt von der Passphrase auf. Er wird nur einmal angezeigt." }),
+    h("div", { class: "recovery-code", text: code }),
+    h("div", { class: "modal-actions" },
+      h("button", { text: "Code kopieren", onClick: () => copyText(code) }),
+      h("button", { class: "primary", text: "Ich habe den Code gespeichert", onClick: closeModal }),
+    ),
+    h("div", { class: "warning-box", text: "Ohne Passphrase, Recovery-Code oder Backup ist der Vault nicht wiederherstellbar. Es gibt kein Konto und keinen Passwort-Reset." }),
+  );
+  openModal("Recovery-Code", body);
+}
+
+// ---------------------------------------------------------------------------
+// Event wiring / polling / boot
+// ---------------------------------------------------------------------------
+
+async function pollPairing() {
+  if (!state.status || !state.status.unlocked || state.inviteBusy) return;
+  await refreshPairingAndRender();
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeModal();
+});
+
+async function boot() {
+  applyTheme(localStorage.getItem("safeky-theme") || "system");
+  if (tauri && tauri.event && tauri.event.listen) {
+    try {
+      await tauri.event.listen("state-changed", async () => {
+        try {
+          state.status = await invoke("get_status");
+          if (state.status.unlocked) await refreshData();
+          const modalOpen = Boolean(document.querySelector(".modal-backdrop"));
+          const typing = document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+          if (!modalOpen && !typing) renderAll();
+          else renderHeader();
+        } catch {
+          // ignore
+        }
+      });
+      await tauri.event.listen("sync-finished", async (event) => {
+        const payload = event.payload || {};
+        if (payload.ok) {
+          toast("Hintergrund-Sync abgeschlossen.");
+        } else {
+          const message = String(payload.error || "Unbekannter Fehler");
+          if (message.includes("NEUE_EPOCHE:")) openEpochRotationModal(message);
+          else toast(`Hintergrund-Sync fehlgeschlagen: ${message}`, true);
+        }
+        try {
+          await refreshStatus({ render: false });
+          const modalOpen = Boolean(document.querySelector(".modal-backdrop"));
+          const typing = document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+          if (!modalOpen && !typing) renderAll();
+          else renderHeader();
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      // events are optional fallback to polling/actions
+    }
+  }
+  await refreshStatus();
+  setInterval(pollPairing, 2000);
+}
+
+window.addEventListener("DOMContentLoaded", boot);

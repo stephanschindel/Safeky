@@ -17,8 +17,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::{
     Endpoint, RelayMode, TransportAddr,
@@ -33,10 +34,58 @@ use safeky_p2p::{
     DeviceId, DeviceIdentity, DeviceList, EpochKeyGrant, PairedVault, PairingBundle, PairingOffer,
     SyncNode, inspect_bundle, pairing_sas,
 };
-use std::time::Duration;
 use tokio::sync::Mutex;
 
 pub use iroh::{EndpointAddr, EndpointId};
+
+/// Parse address hints (`ip:host:port` or `relay:https://...`) into an
+/// [`EndpointAddr`] for a given endpoint id.
+pub fn endpoint_addr_from_hints(endpoint_id: &str, hints: &[String]) -> Result<EndpointAddr> {
+    let id: EndpointId = endpoint_id
+        .parse()
+        .map_err(|err| anyerr!("invalid endpoint id: {err}"))?;
+    let mut addrs = Vec::new();
+    for hint in hints {
+        if let Some(ip) = hint.strip_prefix("ip:") {
+            let socket = ip
+                .parse()
+                .map_err(|err| anyerr!("invalid ip address hint: {err}"))?;
+            addrs.push(TransportAddr::Ip(socket));
+        } else if let Some(relay) = hint.strip_prefix("relay:") {
+            let url: iroh::RelayUrl = relay
+                .parse()
+                .map_err(|err| anyerr!("invalid relay hint: {err}"))?;
+            addrs.push(TransportAddr::Relay(url));
+        } else if hint.is_empty() {
+            continue;
+        } else {
+            return Err(anyerr!(
+                "invalid address hint {hint:?}; expected ip:<addr> or relay:<url>"
+            ));
+        }
+    }
+    Ok(EndpointAddr::from_parts(id, addrs))
+}
+
+/// Serialize an endpoint address into stable `ip:`/`relay:` hints.
+pub fn endpoint_addr_hints(addr: &EndpointAddr) -> Vec<String> {
+    let mut hints = Vec::new();
+    for transport in &addr.addrs {
+        match transport {
+            TransportAddr::Ip(socket) => hints.push(format!("ip:{socket}")),
+            TransportAddr::Relay(url) => hints.push(format!("relay:{url}")),
+            _ => {}
+        }
+    }
+    hints
+}
+
+/// Stable iroh endpoint id string for a persisted 32-byte transport key.
+pub fn endpoint_id_for_key(transport_key: [u8; 32]) -> String {
+    iroh::SecretKey::from_bytes(&transport_key)
+        .public()
+        .to_string()
+}
 
 const ALPN_SYNC: &[u8] = b"safeky-sync/1";
 const ALPN_PAIR: &[u8] = b"safeky-pair/1";
@@ -155,6 +204,7 @@ fn build_endpoint(
     relay_override: Option<RelayMode>,
     ca: Option<CaTlsConfig>,
     force_relay_only: bool,
+    transport_key: Option<[u8; 32]>,
 ) -> impl std::future::Future<Output = Result<Endpoint>> {
     let relay_mode = relay_override
         .clone()
@@ -168,6 +218,9 @@ fn build_endpoint(
         }
         if let Some(ca) = ca {
             builder = builder.ca_tls_config(ca);
+        }
+        if let Some(key) = transport_key {
+            builder = builder.secret_key(iroh::SecretKey::from_bytes(&key));
         }
         builder = builder.relay_mode(relay_mode?);
         if config.discovery == DiscoveryMode::Mdns {
@@ -215,6 +268,18 @@ fn parse_frame(bytes: &[u8]) -> Result<(u8, Vec<&[u8]>)> {
 
 fn error_frame(message: &str) -> Vec<u8> {
     encode_frame(1, &[message.as_bytes()])
+}
+
+fn parse_address_hint_lines(bytes: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(16)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn parse_hex(text: &str) -> Result<Vec<u8>> {
@@ -350,9 +415,30 @@ struct PairingSession {
     bundle: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Debug)]
+struct LearnedPeer {
+    endpoint_id: EndpointId,
+    addresses: Vec<String>,
+}
+
 struct HandlerState {
-    node: SyncNode,
+    node: Option<SyncNode>,
     pairing: Option<PairingSession>,
+    learned_peers: BTreeMap<DeviceId, LearnedPeer>,
+}
+
+impl HandlerState {
+    fn node(&self) -> Result<&SyncNode> {
+        self.node
+            .as_ref()
+            .ok_or_else(|| anyerr!("sync node is unavailable"))
+    }
+
+    fn node_mut(&mut self) -> Result<&mut SyncNode> {
+        self.node
+            .as_mut()
+            .ok_or_else(|| anyerr!("sync node is unavailable"))
+    }
 }
 
 /// Public view of a pending pairing after the joiner offered its keys. The
@@ -395,7 +481,8 @@ impl ProtocolHandler for SyncHandler {
         let Ok(request) = recv.read_to_end(MAX_MESSAGE_BYTES).await else {
             return Ok(());
         };
-        let response = match handle_sync_frame(&self.state, &request).await {
+        let remote = Some(connection.remote_id());
+        let response = match handle_sync_frame(&self.state, &request, remote).await {
             Ok(response) => response,
             Err(err) => error_frame(&err.to_string()),
         };
@@ -457,15 +544,23 @@ fn key_update_response(node: &SyncNode, recipient: DeviceId) -> Result<Vec<u8>> 
     Ok(encode_frame(2, &[&list, &grant, &snapshot]))
 }
 
-async fn handle_sync_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> Result<Vec<u8>> {
+async fn handle_sync_frame(
+    state: &Arc<Mutex<HandlerState>>,
+    request: &[u8],
+    remote: Option<EndpointId>,
+) -> Result<Vec<u8>> {
     let (kind, fields) = parse_frame(request)?;
     let mut guard = state.lock().await;
-    let node = &mut guard.node;
     match kind {
         0 => {
-            if fields.len() != 2 {
+            if fields.len() != 2 && fields.len() != 3 {
                 return Err(anyerr!("sync request must carry device list and bundle"));
             }
+            let hints = fields
+                .get(2)
+                .map(|bytes| parse_address_hint_lines(bytes))
+                .unwrap_or_default();
+            let node = guard.node_mut()?;
             apply_incoming_list(node, fields[0])?;
             let bundle = fields[1];
             let header = inspect_bundle(bundle).anyerr()?;
@@ -478,7 +573,7 @@ async fn handle_sync_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
             if sender_entry.status != safeky_p2p::DeviceStatus::Active {
                 return Err(anyerr!("sender device is revoked"));
             }
-            if header.epoch == node.epoch() {
+            let result = if header.epoch == node.epoch() {
                 node.import_bundle_from_peer(bundle).anyerr()?;
                 sync_response(node)
             } else if header.epoch < node.epoch() {
@@ -487,18 +582,48 @@ async fn handle_sync_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
             } else {
                 // We are behind: ask the sender to push list, grant, snapshot.
                 Ok(encode_frame(3, &[&node.device_id()]))
+            };
+            if result.is_ok()
+                && let Some(remote) = remote
+            {
+                guard.learned_peers.insert(
+                    header.sender,
+                    LearnedPeer {
+                        endpoint_id: remote,
+                        addresses: hints,
+                    },
+                );
             }
+            result
         }
         1 => {
-            if fields.len() != 3 {
+            if fields.len() != 3 && fields.len() != 4 {
                 return Err(anyerr!(
                     "key update request must carry device list, grant and snapshot"
                 ));
             }
-            let list = DeviceList::from_bytes(fields[0]).anyerr()?;
-            let grant = EpochKeyGrant::from_bytes(fields[1]).anyerr()?;
-            node.apply_epoch_update(&list, &grant, fields[2]).anyerr()?;
-            sync_response(node)
+            let hints = fields
+                .get(3)
+                .map(|bytes| parse_address_hint_lines(bytes))
+                .unwrap_or_default();
+            let (sender, response) = {
+                let node = guard.node_mut()?;
+                let list = DeviceList::from_bytes(fields[0]).anyerr()?;
+                let grant = EpochKeyGrant::from_bytes(fields[1]).anyerr()?;
+                let sender = grant.sender();
+                node.apply_epoch_update(&list, &grant, fields[2]).anyerr()?;
+                (sender, sync_response(node))
+            };
+            if let Some(remote) = remote {
+                guard.learned_peers.insert(
+                    sender,
+                    LearnedPeer {
+                        endpoint_id: remote,
+                        addresses: hints,
+                    },
+                );
+            }
+            response
         }
         _ => Err(anyerr!("unknown sync frame type {kind}")),
     }
@@ -516,7 +641,7 @@ async fn handle_pair_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
             if joiner_offer.is_expired(now_secs()) {
                 return Err(anyerr!("joiner pairing offer is expired"));
             }
-            let node_public = guard.node.public_identity();
+            let node_public = guard.node()?.public_identity();
             let Some(session) = guard.pairing.as_mut() else {
                 return Err(anyerr!("no pairing invitation is active"));
             };
@@ -585,12 +710,31 @@ struct BindOverrides {
     relay_mode: Option<RelayMode>,
     ca: Option<CaTlsConfig>,
     force_relay_only: bool,
+    transport_key: Option<[u8; 32]>,
 }
 
 impl IrohSyncNode {
     /// Bind an endpoint using the production/custom endpoint configuration.
     pub async fn bind(node: SyncNode, config: EndpointConfig) -> Result<Self> {
         Self::bind_internal(node, config, BindOverrides::default()).await
+    }
+
+    /// Bind with a persistent 32-byte transport key so the iroh endpoint id
+    /// stays stable across restarts (needed for peer hints and mDNS discovery).
+    pub async fn bind_with_key(
+        node: SyncNode,
+        config: EndpointConfig,
+        transport_key: [u8; 32],
+    ) -> Result<Self> {
+        Self::bind_internal(
+            node,
+            config,
+            BindOverrides {
+                transport_key: Some(transport_key),
+                ..BindOverrides::default()
+            },
+        )
+        .await
     }
 
     async fn bind_internal(
@@ -603,11 +747,13 @@ impl IrohSyncNode {
             overrides.relay_mode,
             overrides.ca,
             overrides.force_relay_only,
+            overrides.transport_key,
         )
         .await?;
         let state = Arc::new(Mutex::new(HandlerState {
-            node,
+            node: Some(node),
             pairing: None,
+            learned_peers: BTreeMap::new(),
         }));
         let router = Router::builder(endpoint)
             .accept(
@@ -654,19 +800,64 @@ impl IrohSyncNode {
         action: impl FnOnce(&mut SyncNode) -> std::result::Result<R, safeky_p2p::P2pError>,
     ) -> Result<R> {
         let mut guard = self.state.lock().await;
-        action(&mut guard.node).anyerr()
+        action(guard.node_mut()?).anyerr()
     }
 
     pub async fn item_count(&self) -> usize {
-        self.state.lock().await.node.item_count()
+        self.state
+            .lock()
+            .await
+            .node()
+            .map(|node| node.item_count())
+            .unwrap_or(0)
     }
 
     pub async fn epoch(&self) -> u64 {
-        self.state.lock().await.node.epoch()
+        self.state
+            .lock()
+            .await
+            .node()
+            .map(|node| node.epoch())
+            .unwrap_or(0)
     }
 
     pub async fn device_list(&self) -> DeviceList {
-        self.state.lock().await.node.device_list().clone()
+        self.state
+            .lock()
+            .await
+            .node()
+            .expect("sync node is available while endpoint is running")
+            .device_list()
+            .clone()
+    }
+
+    /// Endpoint id and address hints most recently observed for a device
+    /// during an accepted sync.
+    pub async fn learned_peer(&self, device_id: &DeviceId) -> Option<(EndpointId, Vec<String>)> {
+        self.state
+            .lock()
+            .await
+            .learned_peers
+            .get(device_id)
+            .map(|peer| (peer.endpoint_id, peer.addresses.clone()))
+    }
+
+    /// Endpoint id most recently observed for a device during an accepted sync.
+    pub async fn learned_endpoint(&self, device_id: &DeviceId) -> Option<EndpointId> {
+        self.learned_peer(device_id)
+            .await
+            .map(|(endpoint_id, _)| endpoint_id)
+    }
+
+    /// Shut down the endpoint and return ownership of the sync node.
+    pub async fn shutdown_into_node(self) -> Result<SyncNode> {
+        let Self { router, state, .. } = self;
+        router.shutdown().await.anyerr()?;
+        let mut guard = state.lock().await;
+        guard
+            .node
+            .take()
+            .ok_or_else(|| anyerr!("sync node was already taken"))
     }
 
     /// Create a one-time pairing invitation bound to this endpoint's current
@@ -679,7 +870,7 @@ impl IrohSyncNode {
             return Err(anyerr!("a pairing session is already active"));
         }
         let offer = guard
-            .node
+            .node()?
             .create_pairing_offer(expires_at, self.config.relay_urls().to_vec())
             .anyerr()?;
         guard.pairing = Some(PairingSession {
@@ -739,7 +930,7 @@ impl IrohSyncNode {
             return Err(anyerr!("SAS mismatch; pairing not confirmed"));
         }
         let bundle = guard
-            .node
+            .node_mut()?
             .accept_joiner(&inviter_offer, &joiner_offer)
             .anyerr()?;
         let bundle_bytes = bundle.to_bytes().anyerr()?;
@@ -779,12 +970,14 @@ impl IrohSyncNode {
             }
             let (list_bytes, bundle_bytes) = {
                 let guard = self.state.lock().await;
+                let node = guard.node()?;
                 (
-                    guard.node.device_list().to_bytes().anyerr()?,
-                    guard.node.export_bundle().anyerr()?,
+                    node.device_list().to_bytes().anyerr()?,
+                    node.export_bundle().anyerr()?,
                 )
             };
-            let request = encode_frame(0, &[&list_bytes, &bundle_bytes]);
+            let own_hints = endpoint_addr_hints(&self.addr()).join("\n");
+            let request = encode_frame(0, &[&list_bytes, &bundle_bytes, own_hints.as_bytes()]);
             let response = self.rpc(peer.clone(), ALPN_SYNC, &request).await?;
             let (kind, fields) = parse_frame(&response)?;
             match kind {
@@ -793,8 +986,9 @@ impl IrohSyncNode {
                         return Err(anyerr!("sync response is malformed"));
                     }
                     let mut guard = self.state.lock().await;
-                    apply_incoming_list(&mut guard.node, fields[0])?;
-                    guard.node.import_bundle_from_peer(fields[1]).anyerr()?;
+                    let node = guard.node_mut()?;
+                    apply_incoming_list(node, fields[0])?;
+                    node.import_bundle_from_peer(fields[1]).anyerr()?;
                     return Ok(());
                 }
                 1 => {
@@ -812,7 +1006,7 @@ impl IrohSyncNode {
                     let list = DeviceList::from_bytes(fields[0]).anyerr()?;
                     let grant = EpochKeyGrant::from_bytes(fields[1]).anyerr()?;
                     guard
-                        .node
+                        .node_mut()?
                         .apply_epoch_update(&list, &grant, fields[2])
                         .anyerr()?;
                     // Retry so the peer receives our (new-epoch) bundle too.
@@ -825,25 +1019,26 @@ impl IrohSyncNode {
                     peer_id.copy_from_slice(fields[0]);
                     let (list_bytes, grant_bytes, snapshot) = {
                         let guard = self.state.lock().await;
+                        let node = guard.node()?;
                         (
-                            guard.node.device_list().to_bytes().anyerr()?,
-                            guard
-                                .node
-                                .key_grant_for(peer_id)
-                                .anyerr()?
-                                .to_bytes()
-                                .anyerr()?,
-                            guard.node.export_bundle().anyerr()?,
+                            node.device_list().to_bytes().anyerr()?,
+                            node.key_grant_for(peer_id).anyerr()?.to_bytes().anyerr()?,
+                            node.export_bundle().anyerr()?,
                         )
                     };
-                    let request = encode_frame(1, &[&list_bytes, &grant_bytes, &snapshot]);
+                    let own_hints = endpoint_addr_hints(&self.addr()).join("\n");
+                    let request = encode_frame(
+                        1,
+                        &[&list_bytes, &grant_bytes, &snapshot, own_hints.as_bytes()],
+                    );
                     let response = self.rpc(peer.clone(), ALPN_SYNC, &request).await?;
                     let (kind, fields) = parse_frame(&response)?;
                     match kind {
                         0 if fields.len() == 2 => {
                             let mut guard = self.state.lock().await;
-                            apply_incoming_list(&mut guard.node, fields[0])?;
-                            guard.node.import_bundle_from_peer(fields[1]).anyerr()?;
+                            let node = guard.node_mut()?;
+                            apply_incoming_list(node, fields[0])?;
+                            node.import_bundle_from_peer(fields[1]).anyerr()?;
                             return Ok(());
                         }
                         1 => {
@@ -875,7 +1070,7 @@ impl IrohSyncNode {
     ) -> Result<DeviceList> {
         let mut guard = self.state.lock().await;
         guard
-            .node
+            .node_mut()?
             .revoke_device(target, new_root_key, new_vault_key)
             .anyerr()
     }
@@ -908,6 +1103,7 @@ pub struct PendingJoiner {
     sas: String,
     inviter_addr: EndpointAddr,
     config: EndpointConfig,
+    transport_key: Option<[u8; 32]>,
 }
 
 async fn ephemeral_rpc(
@@ -923,6 +1119,7 @@ async fn ephemeral_rpc(
         overrides.relay_mode,
         overrides.ca,
         overrides.force_relay_only,
+        overrides.transport_key,
     )
     .await?;
     if needs_relay {
@@ -959,6 +1156,28 @@ impl PendingJoiner {
         .await
     }
 
+    /// Like [`Self::start`], but binds the final node with a persistent
+    /// transport key so its endpoint id stays stable.
+    pub async fn start_with_key(
+        invite: &PairingInvite,
+        identity: DeviceIdentity,
+        device_name: &str,
+        config: &EndpointConfig,
+        transport_key: [u8; 32],
+    ) -> Result<Self> {
+        Self::start_internal(
+            invite,
+            identity,
+            device_name,
+            config,
+            BindOverrides {
+                transport_key: Some(transport_key),
+                ..BindOverrides::default()
+            },
+        )
+        .await
+    }
+
     async fn start_internal(
         invite: &PairingInvite,
         identity: DeviceIdentity,
@@ -969,6 +1188,7 @@ impl PendingJoiner {
         if invite.offer.is_expired(now_secs()) {
             return Err(anyerr!("pairing invitation is expired"));
         }
+        let transport_key = overrides.transport_key;
         let joiner_offer = PairingOffer::create_named(&identity, device_name).anyerr()?;
         let offer_bytes = joiner_offer.to_bytes().anyerr()?;
         let request = encode_frame(0, &[&offer_bytes]);
@@ -989,6 +1209,7 @@ impl PendingJoiner {
                     sas,
                     inviter_addr: invite.addr.clone(),
                     config: config.clone(),
+                    transport_key,
                 })
             }
             1 => {
@@ -1018,24 +1239,30 @@ impl PendingJoiner {
         &self.inviter_addr
     }
 
+    fn join_overrides(&self) -> BindOverrides {
+        BindOverrides {
+            transport_key: self.transport_key,
+            ..BindOverrides::default()
+        }
+    }
+
     /// Fetch the inviter-approved pairing bundle, adopt the paired vault
     /// material, bind the new node and pull the initial snapshot.
     pub async fn finish(self) -> Result<JoinedSession> {
-        let bundle_bytes = self.fetch_bundle_once(&BindOverrides::default()).await?;
-        self.adopt_bundle(&bundle_bytes, BindOverrides::default())
-            .await
+        let overrides = self.join_overrides();
+        let bundle_bytes = self.fetch_bundle_once(&overrides).await?;
+        self.adopt_bundle(&bundle_bytes, overrides).await
     }
 
     /// Like [`Self::finish`], but waits up to `timeout` for the inviter's SAS
     /// confirmation before giving up. Useful for interactive pairing UIs.
     pub async fn finish_waiting(self, timeout: Duration) -> Result<JoinedSession> {
+        let overrides = self.join_overrides();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            match self.fetch_bundle_once(&BindOverrides::default()).await {
+            match self.fetch_bundle_once(&overrides).await {
                 Ok(bundle_bytes) => {
-                    return self
-                        .adopt_bundle(&bundle_bytes, BindOverrides::default())
-                        .await;
+                    return self.adopt_bundle(&bundle_bytes, overrides).await;
                 }
                 Err(err) => {
                     if tokio::time::Instant::now() >= deadline {

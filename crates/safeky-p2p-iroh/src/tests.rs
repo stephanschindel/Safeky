@@ -299,6 +299,7 @@ async fn sync_over_relay_only_with_custom_relay_and_no_plaintext_on_wire() -> Re
         relay_mode: Some(RelayMode::Custom(relay_map)),
         ca: Some(CaTlsConfig::insecure_skip_verify()),
         force_relay_only: true,
+        transport_key: None,
     };
     let vault_id = [0x77u8; 16];
     let root_key = SymmetricKey::generate().unwrap();

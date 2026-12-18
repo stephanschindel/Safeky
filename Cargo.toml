@@ -2,6 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 exclude = [
+    "apps/desktop/src-tauri",
     "spikes/transport/iroh-spike",
     "spikes/transport/libp2p-spike",
     "spikes/tauri-tray/src-tauri",
