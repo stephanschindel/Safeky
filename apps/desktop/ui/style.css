@@ -329,6 +329,10 @@ label {
   flex: 0 0 auto;
 }
 
+.row.center-row {
+  justify-content: center;
+}
+
 .stack {
   display: flex;
   flex-direction: column;
@@ -510,6 +514,22 @@ label {
   font-weight: 800;
   color: var(--accent);
   padding: 12px 0;
+}
+
+.totp-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 26px;
+  letter-spacing: 0.12em;
+  font-weight: 800;
+  color: var(--accent);
+}
+
+.history-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .qr {

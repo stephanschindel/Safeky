@@ -9,8 +9,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use backend::{
-    AppPaths, AppState, AppStatus, ConflictSummary, CreateVaultResult, ItemDetail, ItemSummary,
-    JoinFinishResult, JoinStartView, PairingStateView,
+    AppPaths, AppState, AppStatus, BackupInfo, BackupPreview, ConflictSummary, CreateVaultResult,
+    ExportSummary, FolderInfo, ImportPreview, ImportSummary, ItemDetail, ItemSummary,
+    JoinFinishResult, JoinStartView, MergeResult, PairingStateView, TotpView,
 };
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
@@ -76,6 +77,23 @@ async fn background_sync_loop(app: AppHandle) {
             Ok(settings) => settings,
             Err(_) => continue,
         };
+        let session_active = {
+            let inner = state.inner.lock().await;
+            inner.session.is_some()
+        };
+        if session_active && settings.auto_lock_minutes > 0 {
+            let idle = state
+                .last_activity
+                .lock()
+                .map(|last| last.elapsed())
+                .unwrap_or(Duration::ZERO);
+            if idle >= Duration::from_secs(settings.auto_lock_minutes.saturating_mul(60)) {
+                let _ = state.lock_session().await;
+                update_tray_and_emit(&app).await;
+                last_auto = tokio::time::Instant::now();
+                continue;
+            }
+        }
         if settings.sync_interval_secs == 0 {
             last_auto = tokio::time::Instant::now();
             continue;
@@ -149,9 +167,19 @@ async fn add_login(
     password: String,
     url: String,
     notes: String,
+    totp_input: String,
+    folder_id: String,
 ) -> Result<ItemDetail, String> {
     state
-        .add_login(&title, &username, &password, &url, &notes)
+        .add_login(
+            &title,
+            &username,
+            &password,
+            &url,
+            &notes,
+            &totp_input,
+            &folder_id,
+        )
         .await
 }
 
@@ -160,8 +188,9 @@ async fn add_note(
     state: State<'_, AppState>,
     title: String,
     notes: String,
+    folder_id: String,
 ) -> Result<ItemDetail, String> {
-    state.add_note(&title, &notes).await
+    state.add_note(&title, &notes, &folder_id).await
 }
 
 #[tauri::command]
@@ -174,9 +203,20 @@ async fn update_login(
     password: String,
     url: String,
     notes: String,
+    totp_input: String,
+    folder_id: String,
 ) -> Result<ItemDetail, String> {
     state
-        .update_login(&id, &title, &username, &password, &url, &notes)
+        .update_login(
+            &id,
+            &title,
+            &username,
+            &password,
+            &url,
+            &notes,
+            &totp_input,
+            &folder_id,
+        )
         .await
 }
 
@@ -186,8 +226,34 @@ async fn update_note(
     id: String,
     title: String,
     notes: String,
+    folder_id: String,
 ) -> Result<ItemDetail, String> {
-    state.update_note(&id, &title, &notes).await
+    state.update_note(&id, &title, &notes, &folder_id).await
+}
+
+#[tauri::command]
+async fn list_folders(state: State<'_, AppState>) -> Result<Vec<FolderInfo>, String> {
+    state.list_folders().await
+}
+
+#[tauri::command]
+async fn add_folder(state: State<'_, AppState>, name: String) -> Result<FolderInfo, String> {
+    state.add_folder(&name).await
+}
+
+#[tauri::command]
+async fn totp_now(state: State<'_, AppState>, id: String) -> Result<TotpView, String> {
+    state.totp_now(&id).await
+}
+
+#[tauri::command]
+fn generate_password(length: usize, symbols: bool) -> Result<String, String> {
+    backend::generate_password(length, symbols)
+}
+
+#[tauri::command]
+fn touch_activity(state: State<'_, AppState>) {
+    state.touch_activity();
 }
 
 #[tauri::command]
@@ -237,9 +303,10 @@ async fn update_settings(
     device_name: String,
     relays: Vec<String>,
     sync_interval_secs: u64,
+    auto_lock_minutes: u64,
 ) -> Result<AppStatus, String> {
     state
-        .update_settings(&device_name, relays, sync_interval_secs)
+        .update_settings(&device_name, relays, sync_interval_secs, auto_lock_minutes)
         .await
 }
 
@@ -307,6 +374,103 @@ async fn complete_epoch_rotation(
     recovery_code: String,
 ) -> Result<AppStatus, String> {
     state.complete_epoch_rotation(&recovery_code).await
+}
+
+#[tauri::command]
+async fn pick_open_file(
+    title: String,
+    filter_name: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    Ok(backend::pick_open_file(&title, &filter_name, extensions).await)
+}
+
+#[tauri::command]
+async fn pick_save_file(
+    title: String,
+    default_name: String,
+    filter_name: String,
+    extensions: Vec<String>,
+) -> Result<Option<String>, String> {
+    Ok(backend::pick_save_file(&title, &default_name, &filter_name, extensions).await)
+}
+
+#[tauri::command]
+async fn export_backup_to(state: State<'_, AppState>, path: String) -> Result<BackupInfo, String> {
+    state.export_backup_to(&path).await
+}
+
+#[tauri::command]
+async fn preview_backup(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: String,
+    recovery_code: String,
+) -> Result<BackupPreview, String> {
+    state
+        .preview_backup(&path, &passphrase, &recovery_code)
+        .await
+}
+
+#[tauri::command]
+async fn restore_backup(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: String,
+    recovery_code: String,
+) -> Result<AppStatus, String> {
+    state
+        .restore_backup(&path, &passphrase, &recovery_code)
+        .await
+}
+
+#[tauri::command]
+async fn merge_backup(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: String,
+    recovery_code: String,
+    prefer_newer: bool,
+) -> Result<MergeResult, String> {
+    state
+        .merge_backup(&path, &passphrase, &recovery_code, prefer_newer)
+        .await
+}
+
+#[tauri::command]
+async fn preview_import(
+    state: State<'_, AppState>,
+    path: String,
+    format: String,
+    keyfile_path: String,
+    password: String,
+) -> Result<ImportPreview, String> {
+    state
+        .preview_import(&path, &format, &keyfile_path, &password)
+        .await
+}
+
+#[tauri::command]
+async fn import_file(
+    state: State<'_, AppState>,
+    path: String,
+    format: String,
+    keyfile_path: String,
+    password: String,
+) -> Result<ImportSummary, String> {
+    state
+        .import_file(&path, &format, &keyfile_path, &password)
+        .await
+}
+
+#[tauri::command]
+async fn export_plaintext(
+    state: State<'_, AppState>,
+    path: String,
+    format: String,
+    passphrase: String,
+) -> Result<ExportSummary, String> {
+    state.export_plaintext(&path, &format, &passphrase).await
 }
 
 #[tauri::command]
@@ -401,6 +565,11 @@ fn main() {
             add_note,
             update_login,
             update_note,
+            list_folders,
+            add_folder,
+            totp_now,
+            generate_password,
+            touch_activity,
             delete_item,
             list_conflicts,
             resolve_conflict_field,
@@ -417,6 +586,15 @@ fn main() {
             join_confirm,
             join_cancel,
             complete_epoch_rotation,
+            pick_open_file,
+            pick_save_file,
+            export_backup_to,
+            preview_backup,
+            restore_backup,
+            merge_backup,
+            preview_import,
+            import_file,
+            export_plaintext,
             sync_now,
         ])
         .run(tauri::generate_context!())

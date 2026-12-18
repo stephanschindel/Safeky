@@ -11,11 +11,15 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 safeky-crypto = { path = "../../../crates/safeky-crypto" }
+safeky-export = { path = "../../../crates/safeky-export" }
+safeky-import = { path = "../../../crates/safeky-import" }
 safeky-model = { path = "../../../crates/safeky-model" }
+safeky-otp = { path = "../../../crates/safeky-otp" }
 safeky-p2p = { path = "../../../crates/safeky-p2p" }
 safeky-p2p-iroh = { path = "../../../crates/safeky-p2p-iroh" }
 safeky-vault = { path = "../../../crates/safeky-vault" }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+rfd = "0.15.4"
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

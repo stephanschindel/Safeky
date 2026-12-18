@@ -30,13 +30,15 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 
 - **Onboarding:** Neuen persönlichen Vault anlegen oder als neues Gerät per Einladung paaren (Einladungstext/QR, SAS auf beiden Geräten, einmalige Schlüsselübergabe). Recovery-Code wird einmalig angezeigt und kann kopiert werden.
 - **Entsperren/Sperren:** Master-Passphrase über Argon2id, Vault bleibt bis zum Sperren/Beenden im Speicher; Schließen des Fensters blendet es in den Tray aus.
-- **Einträge:** Logins (Titel, Benutzername, Passwort mit Anzeigen/Kopieren, URL, Notizen) und sichere Notizen anlegen, bearbeiten, löschen und durchsuchen. Löschungen erzeugen Tombstones für den Sync.
+- **Einträge:** Logins (Titel, Benutzername, Passwort mit Anzeigen/Kopieren und Generator, URL, TOTP als otpauth-URI/Base32-Secret mit Code-Anzeige/Aktualisieren/Kopieren, Passwort-Historie) und sichere Notizen anlegen, bearbeiten, löschen und durchsuchen. Ordner anlegen, Einträge zuordnen und nach Ordner filtern. Löschungen erzeugen Tombstones für den Sync.
+- **Backup & Restore:** Verschlüsseltes `.safeky`-Backup über nativen Speichern-Dialog; Wiederherstellen in einen leeren/gesperrten oder bestehenden Vault (mit Warnung; Sync-Store bleibt bei kompatiblen Schlüsseln/Epoche erhalten); Backup zusammenführen mit Vorschau, optionalem „neuere Version bei gleicher ID übernehmen“ und Konfliktbericht; Backup-Wiederherstellung auch direkt vom Sperr-/Onboarding-Bildschirm.
+- **Import/Export:** Import aus Bitwarden JSON (unverschlüsselt), CSV, 1Password 1PUX und KeePass KDBX (Passwort/Keyfile) mit Vorschau, Warnungen, Dublettenhinweisen und Import in einen eigenen Ordner; Klartext-Export nach Bitwarden JSON/CSV nur nach erneuter Passphrase-Bestätigung und mit Warnhinweis.
 - **Pairing:** Einladung mit QR-Code, Gültigkeitsdauer und kopierbarem Text; Polling des Pairing-Status; SAS-Bestätigung auf dem Bestandsgerät; automatischer Peer-Eintrag nach dem Erstsync.
 - **Sync & Geräte:** Geräteliste mit Status, Widerruf mit Schlüsselrotation (Passphrase + Recovery-Code erforderlich), Peer-Verwaltung mit Adresshinweisen (`ip:`/`relay:` oder manuell), manueller „Jetzt synchronisieren“-Abruf, Anzeige des letzten Sync-Ergebnisses und gelernter Peer-Adressen.
 - **Konflikte:** Feldkonflikte mit Wertauswahl sowie Lösch-/Bearbeiten-Konflikte (Behalten vs. endgültig Löschen) werden sichtbar gemacht und aufgelöst.
 - **Epochenwechsel:** Erhält ein aktives Gerät per Sync neue Epochenschlüssel (nach Widerruf eines anderen Geräts), werden die lokalen Schlüssel mit Passphrase und Recovery-Code umgestellt; ohne bekannten Recovery-Code fragt die UI danach.
-- **Einstellungen:** Gerätename, Custom-Relays (kein `N0`-Preset, kein Standard-Relay), automatisches Sync-Intervall (Sekunden, 0 = aus), Farbschema (System/Hell/Dunkel/Hoher Kontrast), lokale IDs und Pfade. Relay-Änderungen werden beim nächsten Entsperren/Neustart wirksam.
-- **Tray-Agent:** Tray-Icon mit Menü „Fenster anzeigen“, „Jetzt synchronisieren“, „Sperren“, „Beenden“; Linksklick öffnet das Fenster; Schließen blendet in den Tray aus; Tooltip zeigt Sperr-/Sync-Status; Hintergrund-Sync läuft bei entsperrtem Vault und konfigurierten Peers im eingestellten Intervall.
+- **Einstellungen & Schutz:** Gerätename, Custom-Relays (kein `N0`-Preset, kein Standard-Relay), automatisches Sync-Intervall (Sekunden, 0 = aus), Auto-Lock nach Inaktivität (Minuten, 0 = aus, Standard 15), Farbschema (System/Hell/Dunkel/Hoher Kontrast), lokale IDs und Pfade. Relay-Änderungen werden beim nächsten Entsperren/Neustart wirksam. Sensible Clipboard-Inhalte (Passwörter, TOTP-Codes, Recovery-Code) werden nach 30 s best-effort geleert, sofern das Fenster den Fokus hat.
+- **Tray-Agent:** Tray-Icon mit Menü „Fenster anzeigen“, „Jetzt synchronisieren“, „Sperren“, „Beenden“; Linksklick öffnet das Fenster; Schließen blendet in den Tray aus; Tooltip zeigt Sperr-/Sync-Status; Hintergrund-Sync läuft bei entsperrtem Vault und konfigurierten Peers im eingestellten Intervall; Auto-Lock greift auch im Hintergrund.
 
 ## Architektur
 
@@ -49,16 +51,19 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 ## Sicherheits- und Entwurfsgrenzen
 
 - Keine Produktionsreife: Krypto/Protokoll sind Entwurf und nicht extern auditiert; Argon2-Parameter sind Produktionsdefaults (64 MiB, t=3, p=1).
-- Die Master-Passphrase bleibt während der entsperrten Sitzung im Speicher, damit eine Epochenrotation (Widerruf durch ein anderes Gerät) lokal neu wrappen kann; beim Sperren/Beenden wird sie zeroized.
-- Kein Auto-Lock-Timer, kein Clipboard-Auto-Clear, keine Benachrichtigungen bei Hintergrund-Sync-Fehlern außer Tooltip/Event.
-- Kein Import/Export in der GUI, kein Passwort-Generator, kein TOTP-Editor, keine Ordner-/Anhangsverwaltung, keine Passwort-Historie, kein Backup-/Restore-Assistent (M2-Rest).
+- Die Master-Passphrase bleibt während der entsperrten Sitzung im Speicher, damit eine Epochenrotation (Widerruf durch ein anderes Gerät) lokal neu wrappen kann; beim Sperren/Beenden wird sie zeroized. Auto-Lock entfernt die Sitzung nach Inaktivität (Standard 15 Minuten).
+- Clipboard-Auto-Clear ist best effort (30 s, nur bei fokussiertem Fenster) und kein OS-weiter Clipboard-Schutz; keine Benachrichtigungen bei Hintergrund-Sync-Fehlern außer Tooltip/Event.
+- Ordner werden lokal gespeichert; die Ordner-Metadaten selbst werden noch nicht über den Sync-Kern synchronisiert (Items tragen zwar ihre Ordner-ID, Peer-Geräte kennen den Ordnernamen ggf. nicht). Ordner-Hierarchien/Umbenennen/Löschen in der GUI fehlen.
+- Passkeys und Anhänge werden in Import/Container unterstützt, aber in der GUI noch nicht angezeigt oder bearbeitet; Karten-/Identitätsitems sind in der GUI nur lesbar, nicht anlegbar/bearbeitbar.
+- Backup-Merge arbeitet auf Item-Ebene (updated_at-Vergleich bei Option „neuere Version übernehmen“), nicht auf kausalem Feld-Merge; Backup/Restore enthält keine Sync-Geräteliste (Sync-Store wird bei inkompatiblen Schlüsseln neu aufgebaut).
 - Kein Windows-Passkey-Provider/MSIX und keine macOS-App-Extension (M6); nur Windows-Build und Start wurden in dieser Umgebung geprüft, macOS/Linux-Builds sind offen.
 - Echte Cross-NAT-/CGNAT-/IPv6-/Android-Feldtests stehen aus; mDNS-Tests sind nicht als automatisierter LAN-Test beansprucht.
 
 ## Verifikation (Windows 11, Build 26200)
 
 - `cargo clippy --all-targets -- -D warnings`: sauber.
-- `cargo test`: 3 Backend-Tests grün (Adresshinweise/QR/Hex; Vault-CRUD, Lock/Unlock, Settings/Peers; Pairing, bidirektionaler Sync, Widerruf mit Epochenrotation dreier Geräte).
+- `node scripts/check-contrast.mjs`: alle Farbpaare in Hell/Dunkel/Hoher Kontrast ≥ 4,5:1 (WCAG AA).
+- `cargo test`: 4 Backend-Tests grün (Adresshinweise/QR/Hex; Vault-CRUD inkl. TOTP, Generator, Ordner, Passwort-Historie, Lock/Unlock, Settings/Auto-Lock, Peers; Backup/Restore/Merge und Import/Export mit Bitwarden-JSON/CSV-Vorschau; Pairing, bidirektionaler Sync, Widerruf mit Epochenrotation dreier Geräte).
 - `npx tauri build --debug --no-bundle`: baut `src-tauri/target/debug/safeky-desktop.exe`.
 - Start geprüft: Prozess läuft, Fenstertitel „Safeky“, `Responding=True`; Tray-Aufbau ohne Fehler.
 

@@ -13,6 +13,8 @@ const state = {
   status: null,
   tab: "items",
   items: [],
+  folders: [],
+  folderFilter: "",
   selectedId: null,
   selected: null,
   revealPassword: false,
@@ -85,24 +87,45 @@ function errorMessage(err) {
   return String(err);
 }
 
-async function copyText(text) {
+let clipboardClearTimer = null;
+async function copyText(text, sensitive = false) {
+  let copied = false;
   try {
     await navigator.clipboard.writeText(text);
-    toast("In die Zwischenablage kopiert.");
-    return;
+    copied = true;
   } catch {
     // Fallback for WebViews without clipboard API permission.
   }
-  const textarea = h("textarea", { value: text });
-  document.body.appendChild(textarea);
-  textarea.select();
-  try {
-    document.execCommand("copy");
-    toast("In die Zwischenablage kopiert.");
-  } catch {
-    toast("Kopieren nicht möglich; Text bitte manuell markieren.", true);
+  if (!copied) {
+    const textarea = h("textarea", { value: text });
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand("copy");
+      copied = true;
+    } catch {
+      toast("Kopieren nicht möglich; Text bitte manuell markieren.", true);
+    }
+    document.body.removeChild(textarea);
   }
-  document.body.removeChild(textarea);
+  if (!copied) return;
+  toast(
+    sensitive
+      ? "In die Zwischenablage kopiert (wird nach 30 s automatisch geleert)."
+      : "In die Zwischenablage kopiert.",
+  );
+  if (sensitive) {
+    clearTimeout(clipboardClearTimer);
+    clipboardClearTimer = setTimeout(async () => {
+      try {
+        if (document.hasFocus()) {
+          await navigator.clipboard.writeText("");
+        }
+      } catch {
+        // Clipboard clearing is best effort.
+      }
+    }, 30000);
+  }
 }
 
 function applyTheme(theme) {
@@ -131,16 +154,19 @@ function shortId(id, length = 10) {
 async function refreshData() {
   if (!state.status || !state.status.unlocked) {
     state.items = [];
+    state.folders = [];
     state.conflicts = [];
     state.selected = null;
     return;
   }
-  const [items, conflicts] = await Promise.all([
+  const [items, conflicts, folders] = await Promise.all([
     invoke("list_items"),
     invoke("list_conflicts"),
+    invoke("list_folders"),
   ]);
   state.items = items;
   state.conflicts = conflicts;
+  state.folders = folders;
   if (state.selectedId) {
     const stillThere = items.some((item) => item.id === state.selectedId);
     if (!stillThere) {
@@ -257,6 +283,7 @@ function renderNav() {
   const tabs = [
     ["items", "Einträge"],
     ["sync", "Sync & Geräte"],
+    ["transfers", "Backup & Import"],
     ["conflicts", `Konflikte${status.conflicts_count ? ` (${status.conflicts_count})` : ""}`],
     ["settings", "Einstellungen"],
   ];
@@ -306,6 +333,7 @@ function renderScreen() {
   screen.className = "screen";
   if (state.tab === "items") renderItemsTab(screen);
   else if (state.tab === "sync") renderSyncTab(screen);
+  else if (state.tab === "transfers") renderTransfersTab(screen);
   else if (state.tab === "conflicts") renderConflictsTab(screen);
   else if (state.tab === "settings") renderSettingsTab(screen);
 }
@@ -349,6 +377,17 @@ function renderOnboarding(screen) {
         }),
       ),
       state.authMode === "create" ? buildCreateForm() : buildJoinForm(),
+    ),
+  );
+  screen.appendChild(
+    h(
+      "div",
+      { class: "row compact center-row" },
+      h("button", {
+        class: "link",
+        text: "Vorhandenes .safeky-Backup wiederherstellen",
+        onClick: () => openRestoreBackupModal(),
+      }),
     ),
   );
 }
@@ -584,6 +623,17 @@ function renderUnlock(screen) {
       h("p", { class: "hint mono", text: `Vault-Datei: ${state.status.vault_path}` }),
     ),
   );
+  screen.appendChild(
+    h(
+      "div",
+      { class: "row compact center-row" },
+      h("button", {
+        class: "link",
+        text: "Vault aus Backup wiederherstellen",
+        onClick: () => openRestoreBackupModal(),
+      }),
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -697,7 +747,26 @@ async function doLock() {
 // Items
 // ---------------------------------------------------------------------------
 
+function folderNameById(id) {
+  if (!id) return "";
+  const folder = state.folders.find((entry) => entry.id === id);
+  return folder ? folder.name : "";
+}
+
 function renderItemsTab(screen) {
+  const folderSelect = h(
+    "select",
+    {
+      value: state.folderFilter,
+      onChange: (event) => {
+        state.folderFilter = event.target.value;
+        renderItemListOnly();
+      },
+    },
+    h("option", { value: "", text: "Alle Ordner" }),
+    state.folders.map((folder) => h("option", { value: folder.id, text: folder.name })),
+  );
+  folderSelect.value = state.folderFilter;
   const toolbar = h(
     "div",
     { class: "toolbar" },
@@ -709,6 +778,12 @@ function renderItemsTab(screen) {
         state.search = event.target.value;
         renderItemListOnly();
       },
+    }),
+    folderSelect,
+    h("button", {
+      text: "+ Ordner",
+      onClick: openFolderModal,
+      title: "Neuen Ordner anlegen",
     }),
     h("span", { class: "muted small", text: `${state.items.length} Einträge` }),
     h("span", { class: "spacer" }),
@@ -737,12 +812,14 @@ function renderItemListOnly() {
   clear(list);
   const query = state.search.trim().toLowerCase();
   const filtered = state.items.filter((item) => {
+    if (state.folderFilter && item.folder_id !== state.folderFilter) return false;
     if (!query) return true;
     return (
       item.title.toLowerCase().includes(query) ||
       item.username.toLowerCase().includes(query) ||
       item.url.toLowerCase().includes(query) ||
-      item.kind.toLowerCase().includes(query)
+      item.kind.toLowerCase().includes(query) ||
+      folderNameById(item.folder_id).toLowerCase().includes(query)
     );
   });
   if (filtered.length === 0) {
@@ -758,6 +835,8 @@ function renderItemListOnly() {
     const metaParts = [];
     if (item.username) metaParts.push(item.username);
     if (item.url) metaParts.push(item.url);
+    const folderName = folderNameById(item.folder_id);
+    if (folderName) metaParts.push(folderName);
     metaParts.push(item.kind === "login" ? "Login" : item.kind === "note" ? "Notiz" : item.kind);
     list.appendChild(
       h(
@@ -805,6 +884,10 @@ function renderItemDetailOnly() {
   const rows = [];
   rows.push(h("dt", { text: "Titel" }), h("dd", { text: item.title }));
   rows.push(h("dt", { text: "Typ" }), h("dd", { text: kindLabel }));
+  rows.push(
+    h("dt", { text: "Ordner" }),
+    h("dd", { text: folderNameById(item.folder_id) || "-" }),
+  );
   if (item.kind === "login") {
     rows.push(h("dt", { text: "Benutzername" }), h("dd", { text: item.username || "-" }));
     const passwordText = state.revealPassword ? item.password : "•".repeat(Math.min(item.password.length, 24));
@@ -827,16 +910,55 @@ function renderItemDetailOnly() {
         h("button", {
           class: "link",
           text: "Kopieren",
-          onClick: () => copyText(item.password),
+          onClick: () => copyText(item.password, true),
         }),
       ),
     );
     rows.push(h("dt", { text: "URL" }), h("dd", { text: item.url || "-" }));
+    if (item.totp_uri) {
+      rows.push(
+        h("dt", { text: "TOTP" }),
+        h("dd", null, h("div", { id: "totp-box", class: "totp-box" })),
+      );
+    }
   }
   rows.push(h("dt", { text: "Notizen" }), h("dd", { text: item.notes || "-" }));
   rows.push(h("dt", { text: "Geändert" }), h("dd", { text: formatTime(item.updated_at) }));
+  if (item.kind === "login" && item.password_history.length > 0) {
+    rows.push(
+      h("dt", { text: "Passwort-Historie" }),
+      h(
+        "dd",
+        null,
+        h(
+          "details",
+          null,
+          h("summary", { text: `${item.password_history.length} frühere(s) Passwort/Passwörter` }),
+          h(
+            "ul",
+            { class: "history-list" },
+            item.password_history
+              .slice()
+              .reverse()
+              .map((entry) =>
+                h(
+                  "li",
+                  null,
+                  h("span", { class: "secret", text: entry.password }),
+                  " ",
+                  h("span", { class: "muted small", text: formatTime(entry.changed_at) }),
+                ),
+              ),
+          ),
+        ),
+      ),
+    );
+  }
   card.appendChild(h("h2", { text: item.title }));
   card.appendChild(h("dl", { class: "detail-grid" }, rows));
+  if (item.kind === "login" && item.totp_uri) {
+    loadTotp(item.id);
+  }
   card.appendChild(
     h(
       "div",
@@ -856,19 +978,120 @@ function renderItemDetailOnly() {
   );
 }
 
+async function loadTotp(itemId) {
+  const box = $("totp-box");
+  if (!box) return;
+  try {
+    const totp = await invoke("totp_now", { id: itemId });
+    if (!$("totp-box")) return;
+    clear(box);
+    box.appendChild(h("span", { class: "totp-code", text: totp.code }));
+    box.appendChild(
+      h("span", {
+        class: "muted small",
+        text: ` noch ${totp.seconds_remaining} s gültig `,
+      }),
+    );
+    box.appendChild(
+      h("button", {
+        class: "link",
+        text: "Kopieren",
+        onClick: () => copyText(totp.code, true),
+      }),
+    );
+    box.appendChild(
+      h("button", {
+        class: "link",
+        text: "Aktualisieren",
+        onClick: () => loadTotp(itemId),
+      }),
+    );
+  } catch (err) {
+    if ($("totp-box")) {
+      clear(box);
+      box.appendChild(h("span", { class: "error-text", text: errorMessage(err) }));
+    }
+  }
+}
+
+function openFolderModal() {
+  const error = h("div", { class: "error-text" });
+  const name = h("input", { type: "text", placeholder: "Ordnername" });
+  const submit = h("button", { class: "primary", type: "submit", text: "Ordner anlegen" });
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        submit.disabled = true;
+        try {
+          const folder = await invoke("add_folder", { name: name.value });
+          state.folders = await invoke("list_folders");
+          state.folderFilter = folder.id;
+          closeModal();
+          await refreshStatus();
+          toast(`Ordner „${folder.name}“ angelegt.`);
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+        }
+      },
+    },
+    h("div", { class: "field" }, h("label", { text: "Name" }), name),
+    error,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
+      submit,
+    ),
+  );
+  openModal("Neuer Ordner", form);
+}
+
 function openItemModal(kind, item) {
   const isEdit = Boolean(item);
   const error = h("div", { class: "error-text" });
   const title = h("input", { type: "text", value: item ? item.title : "" });
   const notes = h("textarea", { value: item ? item.notes : "" });
+  const folderSelect = h(
+    "select",
+    null,
+    h("option", { value: "", text: "Kein Ordner" }),
+    state.folders.map((folder) => h("option", { value: folder.id, text: folder.name })),
+  );
+  folderSelect.value = item && item.folder_id ? item.folder_id : state.folderFilter || "";
   let username = null;
   let password = null;
   let url = null;
+  let totp = null;
   if (kind === "login") {
     username = h("input", { type: "text", value: item ? item.username : "" });
     password = h("input", { type: "password", value: item ? item.password : "", autocomplete: "off" });
     url = h("input", { type: "url", value: item ? item.url : "", placeholder: "https://…" });
+    totp = h("input", {
+      type: "text",
+      value: item ? item.totp_uri : "",
+      placeholder: "otpauth://totp/... oder Base32-Secret (optional)",
+      autocomplete: "off",
+    });
   }
+  const genBtn =
+    kind === "login"
+      ? h("button", {
+          type: "button",
+          text: "Generieren",
+          title: "Zufälliges 20-stelliges Passwort mit Symbolen erzeugen",
+          onClick: async () => {
+            try {
+              password.value = await invoke("generate_password", { length: 20, symbols: true });
+              password.type = "text";
+            } catch (err) {
+              error.textContent = errorMessage(err);
+            }
+          },
+        })
+      : null;
   const submit = h("button", {
     class: "primary",
     type: "submit",
@@ -892,6 +1115,8 @@ function openItemModal(kind, item) {
                 password: password.value,
                 url: url.value,
                 notes: notes.value,
+                totpInput: totp.value,
+                folderId: folderSelect.value,
               });
             } else {
               result = await invoke("add_login", {
@@ -900,6 +1125,8 @@ function openItemModal(kind, item) {
                 password: password.value,
                 url: url.value,
                 notes: notes.value,
+                totpInput: totp.value,
+                folderId: folderSelect.value,
               });
             }
           } else if (isEdit) {
@@ -907,11 +1134,13 @@ function openItemModal(kind, item) {
               id: item.id,
               title: title.value,
               notes: notes.value,
+              folderId: folderSelect.value,
             });
           } else {
             result = await invoke("add_note", {
               title: title.value,
               notes: notes.value,
+              folderId: folderSelect.value,
             });
           }
           closeModal();
@@ -930,11 +1159,23 @@ function openItemModal(kind, item) {
       },
     },
     h("div", { class: "field" }, h("label", { text: "Titel" }), title),
+    h("div", { class: "field" }, h("label", { text: "Ordner" }), folderSelect),
     kind === "login"
       ? [
           h("div", { class: "field" }, h("label", { text: "Benutzername" }), username),
-          h("div", { class: "field" }, h("label", { text: "Passwort" }), password),
+          h(
+            "div",
+            { class: "field" },
+            h("label", { text: "Passwort" }),
+            h("div", { class: "row compact" }, password, genBtn),
+          ),
           h("div", { class: "field" }, h("label", { text: "URL" }), url),
+          h(
+            "div",
+            { class: "field" },
+            h("label", { text: "TOTP (otpauth-URI oder Base32-Secret)" }),
+            totp,
+          ),
         ]
       : null,
     h("div", { class: "field" }, h("label", { text: "Notizen" }), notes),
@@ -1323,6 +1564,514 @@ function openRevokeModal(device) {
 }
 
 // ---------------------------------------------------------------------------
+// Backup, import and export
+// ---------------------------------------------------------------------------
+
+async function chooseOpenPath(title, filterName, extensions) {
+  try {
+    return await invoke("pick_open_file", { title, filterName, extensions });
+  } catch (err) {
+    toast(errorMessage(err), true);
+    return null;
+  }
+}
+
+async function chooseSavePath(title, defaultName, filterName, extensions) {
+  try {
+    return await invoke("pick_save_file", { title, defaultName, filterName, extensions });
+  } catch (err) {
+    toast(errorMessage(err), true);
+    return null;
+  }
+}
+
+function timestampForFile() {
+  return new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+}
+
+function renderTransfersTab(screen) {
+  // --- Encrypted backup ---------------------------------------------------
+  const backupStatus = h("p", { class: "hint" });
+  const saveBackupBtn = h("button", {
+    class: "primary",
+    text: "Verschlüsseltes Backup speichern…",
+    onClick: async () => {
+      const path = await chooseSavePath(
+        "Safeky-Backup speichern",
+        `safeky-backup-${timestampForFile()}.safeky`,
+        "Safeky Backup",
+        ["safeky"],
+      );
+      if (!path) return;
+      saveBackupBtn.disabled = true;
+      try {
+        const info = await invoke("export_backup_to", { path });
+        backupStatus.textContent = `Backup gespeichert: ${info.path} (${info.bytes} Bytes, ${info.item_count} Einträge, ${info.folder_count} Ordner)`;
+        toast("Backup gespeichert.");
+      } catch (err) {
+        toast(errorMessage(err), true);
+      } finally {
+        saveBackupBtn.disabled = false;
+      }
+    },
+  });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Verschlüsseltes Backup (.safeky)" }),
+      h("p", {
+        class: "muted",
+        text: "Das Backup ist der vollständige verschlüsselte Vault-Container. Bewahre es getrennt von der Passphrase auf – ohne Passphrase, Recovery-Code oder Backup ist der Vault nicht wiederherstellbar.",
+      }),
+      h(
+        "div",
+        { class: "row compact" },
+        saveBackupBtn,
+        h("button", {
+          text: "Backup wiederherstellen…",
+          onClick: () => openRestoreBackupModal(),
+        }),
+        h("button", {
+          text: "Backup zusammenführen…",
+          onClick: () => openMergeBackupModal(),
+        }),
+      ),
+      backupStatus,
+    ),
+  );
+
+  // --- Import -------------------------------------------------------------
+  const importPath = h("input", { type: "text", placeholder: "Datei auswählen…", readOnly: true });
+  const importFormat = h(
+    "select",
+    null,
+    h("option", { value: "bitwarden-json", text: "Bitwarden JSON (unverschlüsselt)" }),
+    h("option", { value: "csv", text: "CSV (Chrome/Edge, LastPass, 1Password, generisch)" }),
+    h("option", { value: "1pux", text: "1Password 1PUX" }),
+    h("option", { value: "kdbx", text: "KeePass KDBX (Passwort/Keyfile)" }),
+  );
+  const keyfilePath = h("input", { type: "text", placeholder: "Optional: Keyfile für KDBX", readOnly: true });
+  const importPassword = h("input", { type: "password", placeholder: "Optional: KDBX-Passwort", autocomplete: "off" });
+  const importResult = h("div");
+  const importBtn = h("button", {
+    class: "primary",
+    text: "Vorschau anzeigen",
+    onClick: async () => {
+      importResult.textContent = "";
+      if (!importPath.value) {
+        toast("Bitte zuerst eine Importdatei wählen.", true);
+        return;
+      }
+      importBtn.disabled = true;
+      try {
+        const preview = await invoke("preview_import", {
+          path: importPath.value,
+          format: importFormat.value,
+          keyfilePath: keyfilePath.value,
+          password: importPassword.value,
+        });
+        clear(importResult);
+        importResult.appendChild(
+          h(
+            "div",
+            { class: "card flat" },
+            h("h3", { text: "Importvorschau" }),
+            h("p", {
+              text: `${preview.items_count} Einträge, ${preview.folders_count} Quellordner, ${preview.warnings.length} Warnung(en), ${preview.duplicate_hints} mögliche Dublette(n).`,
+            }),
+            preview.sample_titles.length
+              ? h("p", { class: "muted", text: `Beispiele: ${preview.sample_titles.join(", ")}` })
+              : null,
+            preview.warnings.length
+              ? h(
+                  "ul",
+                  { class: "warning-box" },
+                  preview.warnings.slice(0, 12).map((warning) => h("li", { text: warning })),
+                )
+              : null,
+            h("p", {
+              class: "hint",
+              text: "Der Import legt einen eigenen Ordner an und überschreibt keine bestehenden Einträge.",
+            }),
+            h(
+              "div",
+              { class: "modal-actions" },
+              h("button", {
+                class: "primary",
+                text: "Importieren",
+                onClick: async () => {
+                  try {
+                    const summary = await invoke("import_file", {
+                      path: importPath.value,
+                      format: importFormat.value,
+                      keyfilePath: keyfilePath.value,
+                      password: importPassword.value,
+                    });
+                    state.status = summary.status;
+                    await refreshData();
+                    renderHeader();
+                    clear(importResult);
+                    importResult.appendChild(
+                      h(
+                        "div",
+                        { class: "card flat" },
+                        h("h3", { text: "Import abgeschlossen" }),
+                        h("p", {
+                          text: `${summary.imported} Einträge in den Ordner „${summary.folder_name}“ importiert.`,
+                        }),
+                        summary.warnings.length
+                          ? h(
+                              "ul",
+                              { class: "warning-box" },
+                              summary.warnings.map((warning) => h("li", { text: warning })),
+                            )
+                          : null,
+                      ),
+                    );
+                    toast(`${summary.imported} Einträge importiert.`);
+                  } catch (err) {
+                    toast(errorMessage(err), true);
+                  }
+                },
+              }),
+              h("button", {
+                text: "Abbrechen",
+                onClick: () => clear(importResult),
+              }),
+            ),
+          ),
+        );
+      } catch (err) {
+        importResult.appendChild(h("div", { class: "error-text", text: errorMessage(err) }));
+      } finally {
+        importBtn.disabled = false;
+      }
+    },
+  });
+  const pickKeyfileBtn = h("button", {
+    type: "button",
+    text: "Keyfile wählen…",
+    onClick: async () => {
+      const path = await chooseOpenPath("KDBX-Keyfile wählen", "Alle Dateien", ["key", "keyx", "txt", "*"]);
+      if (path) keyfilePath.value = path;
+    },
+  });
+  const pickImportBtn = h("button", {
+    type: "button",
+    text: "Datei wählen…",
+    onClick: async () => {
+      const path = await chooseOpenPath("Importdatei wählen", "Importdateien", [
+        "json",
+        "csv",
+        "1pux",
+        "kdbx",
+        "*",
+      ]);
+      if (path) {
+        importPath.value = path;
+        const lower = path.toLowerCase();
+        if (lower.endsWith(".json")) importFormat.value = "bitwarden-json";
+        else if (lower.endsWith(".csv")) importFormat.value = "csv";
+        else if (lower.endsWith(".1pux")) importFormat.value = "1pux";
+        else if (lower.endsWith(".kdbx")) importFormat.value = "kdbx";
+      }
+    },
+  });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Import aus anderen Passwort-Managern" }),
+      h("p", {
+        class: "muted",
+        text: "Alle Importe laufen lokal und offline. Es wird eine Vorschau mit Warnungen und Dublettenhinweisen angezeigt, bevor importiert wird.",
+      }),
+      h("div", { class: "row" },
+        h("div", { class: "field" }, h("label", { text: "Datei" }), h("div", { class: "row compact" }, importPath, pickImportBtn)),
+        h("div", { class: "field" }, h("label", { text: "Format" }), importFormat),
+      ),
+      h("div", { class: "row" },
+        h("div", { class: "field" }, h("label", { text: "KDBX-Keyfile (optional)" }), h("div", { class: "row compact" }, keyfilePath, pickKeyfileBtn)),
+        h("div", { class: "field" }, h("label", { text: "KDBX-Passwort (optional)" }), importPassword),
+      ),
+      h("div", { class: "modal-actions" }, importBtn),
+      importResult,
+    ),
+  );
+
+  // --- Plaintext export ---------------------------------------------------
+  const exportPath = h("input", { type: "text", placeholder: "Zieldatei wählen…", readOnly: true });
+  const exportFormat = h(
+    "select",
+    null,
+    h("option", { value: "bitwarden-json", text: "Bitwarden JSON" }),
+    h("option", { value: "csv", text: "CSV" }),
+  );
+  const exportPassphrase = h("input", { type: "password", placeholder: "Master-Passphrase zur Bestätigung", autocomplete: "current-password" });
+  const exportResult = h("div");
+  const exportBtn = h("button", {
+    class: "danger",
+    text: "Klartext exportieren",
+    onClick: async () => {
+      exportResult.textContent = "";
+      if (!exportPath.value) {
+        toast("Bitte zuerst eine Zieldatei wählen.", true);
+        return;
+      }
+      if (!exportPassphrase.value) {
+        toast("Bitte die Master-Passphrase zur Bestätigung eingeben.", true);
+        return;
+      }
+      exportBtn.disabled = true;
+      try {
+        const result = await invoke("export_plaintext", {
+          path: exportPath.value,
+          format: exportFormat.value,
+          passphrase: exportPassphrase.value,
+        });
+        exportPassphrase.value = "";
+        clear(exportResult);
+        exportResult.appendChild(
+          h(
+            "div",
+            null,
+            h("p", { text: `Export geschrieben: ${result.path} (${result.bytes} Bytes).` }),
+            result.warnings.length
+              ? h("ul", { class: "warning-box" }, result.warnings.map((warning) => h("li", { text: warning })))
+              : null,
+          ),
+        );
+        toast("Klartext-Export geschrieben.");
+      } catch (err) {
+        exportResult.appendChild(h("div", { class: "error-text", text: errorMessage(err) }));
+      } finally {
+        exportBtn.disabled = false;
+      }
+    },
+  });
+  const pickExportBtn = h("button", {
+    type: "button",
+    text: "Ziel wählen…",
+    onClick: async () => {
+      const format = exportFormat.value;
+      const extension = format === "csv" ? "csv" : "json";
+      const path = await chooseSavePath(
+        "Klartext-Export speichern",
+        `safeky-export-${timestampForFile()}.${extension}`,
+        format === "csv" ? "CSV" : "JSON",
+        [extension],
+      );
+      if (path) exportPath.value = path;
+    },
+  });
+  screen.appendChild(
+    h(
+      "div",
+      { class: "card" },
+      h("h2", { text: "Klartext-Export" }),
+      h("div", {
+        class: "warning-box",
+        text: "Klartext-Exporte enthalten Passwörter, TOTP-Secrets und Passkeys unverschlüsselt. Nur nach erneuter Passphrase-Bestätigung, sicher löschen und nicht in Backups oder Cloud-Speichern liegen lassen.",
+      }),
+      h("div", { class: "row" },
+        h("div", { class: "field" }, h("label", { text: "Format" }), exportFormat),
+        h("div", { class: "field" }, h("label", { text: "Zieldatei" }), h("div", { class: "row compact" }, exportPath, pickExportBtn)),
+      ),
+      h("div", { class: "field" }, h("label", { text: "Master-Passphrase" }), exportPassphrase),
+      h("div", { class: "modal-actions" }, exportBtn),
+      exportResult,
+    ),
+  );
+}
+
+function openRestoreBackupModal() {
+  const error = h("div", { class: "error-text" });
+  const pathInput = h("input", { type: "text", placeholder: "Backup-Datei (.safeky)", readOnly: true });
+  const pickBtn = h("button", {
+    type: "button",
+    text: "Datei wählen…",
+    onClick: async () => {
+      const path = await chooseOpenPath("Backup-Datei wählen", "Safeky Backup", ["safeky"]);
+      if (path) pathInput.value = path;
+    },
+  });
+  const pass = h("input", { type: "password", placeholder: "Backup-Passphrase", autocomplete: "off" });
+  const recovery = h("input", { type: "text", placeholder: "oder Recovery-Code", autocomplete: "off" });
+  const submit = h("button", { class: "primary", type: "submit", text: "Backup wiederherstellen" });
+  const unlocked = state.status && state.status.unlocked;
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        if (!pathInput.value) {
+          error.textContent = "Bitte eine Backup-Datei wählen.";
+          return;
+        }
+        submit.disabled = true;
+        submit.textContent = "Prüfe und stelle wieder her…";
+        try {
+          const status = await invoke("restore_backup", {
+            path: pathInput.value,
+            passphrase: pass.value,
+            recoveryCode: recovery.value,
+          });
+          state.status = status;
+          state.tab = "items";
+          state.selectedId = null;
+          state.selected = null;
+          await refreshData();
+          closeModal();
+          renderAll();
+          toast("Backup wiederhergestellt und entsperrt.");
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Backup wiederherstellen";
+        }
+      },
+    },
+    unlocked
+      ? h("div", {
+          class: "warning-box",
+          text: "Der aktuelle lokale Vault wird durch das Backup ersetzt. Nicht synchronisierte lokale Änderungen gehen verloren. Der Sync-Store bleibt nur erhalten, wenn Schlüssel und Epoche des Backups dazu passen; sonst wird ein neuer Sync-Store angelegt.",
+        })
+      : null,
+    h("div", { class: "field" }, h("label", { text: "Backup-Datei" }), h("div", { class: "row compact" }, pathInput, pickBtn)),
+    h("div", { class: "field" }, h("label", { text: "Passphrase des Backups" }), pass),
+    h("div", { class: "field" },
+      h("label", { text: "Oder Recovery-Code des Backups" }),
+      recovery,
+      h("p", { class: "hint", text: "Wenn ein Recovery-Code angegeben ist, wird er zur Entsperrung verwendet. Für spätere Schlüsselrotationen sollte die Passphrase bekannt sein." }),
+    ),
+    error,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
+      submit,
+    ),
+  );
+  openModal("Backup wiederherstellen", form);
+}
+
+function openMergeBackupModal() {
+  const error = h("div", { class: "error-text" });
+  const pathInput = h("input", { type: "text", placeholder: "Backup-Datei (.safeky)", readOnly: true });
+  const pickBtn = h("button", {
+    type: "button",
+    text: "Datei wählen…",
+    onClick: async () => {
+      const path = await chooseOpenPath("Backup-Datei wählen", "Safeky Backup", ["safeky"]);
+      if (path) pathInput.value = path;
+    },
+  });
+  const pass = h("input", { type: "password", placeholder: "Backup-Passphrase", autocomplete: "off" });
+  const recovery = h("input", { type: "text", placeholder: "oder Recovery-Code", autocomplete: "off" });
+  const preferNewer = h("input", { type: "checkbox" });
+  const previewBox = h("div");
+  const mergeBtn = h("button", { class: "primary", type: "button", text: "Zusammenführen", disabled: true });
+  const previewBtn = h("button", {
+    type: "button",
+    text: "Vorschau",
+    onClick: async () => {
+      error.textContent = "";
+      previewBox.textContent = "";
+      if (!pathInput.value) {
+        error.textContent = "Bitte eine Backup-Datei wählen.";
+        return;
+      }
+      previewBtn.disabled = true;
+      try {
+        const preview = await invoke("preview_backup", {
+          path: pathInput.value,
+          passphrase: pass.value,
+          recoveryCode: recovery.value,
+        });
+        clear(previewBox);
+        previewBox.appendChild(
+          h(
+            "div",
+            { class: "card flat" },
+            h("h3", { text: `Backup: ${preview.vault_name}` }),
+            h("p", {
+              class: "mono small",
+              text: `Vault-ID ${preview.vault_id} · Epoche ${preview.vault_epoch} · ${preview.item_count} Einträge, ${preview.folder_count} Ordner`,
+            }),
+            preview.merge_possible
+              ? h("div", null,
+                  h("p", {
+                    text: `${preview.add_count} neue Einträge · ${preview.newer_count} im Backup neuer · ${preview.conflict_count} abweichende/ältere (werden ohne Option nicht überschrieben) · ${preview.identical_count} identisch`,
+                  }),
+                  preview.conflict_titles.length
+                    ? h("p", { class: "muted small", text: `Abweichend: ${preview.conflict_titles.join(", ")}` })
+                    : null,
+                )
+              : h("p", { class: "muted", text: "Kein Vault entsperrt; Zusammenführen erst nach dem Entsperren möglich." }),
+          ),
+        );
+        mergeBtn.disabled = !preview.merge_possible;
+      } catch (err) {
+        error.textContent = errorMessage(err);
+      } finally {
+        previewBtn.disabled = false;
+      }
+    },
+  });
+  mergeBtn.addEventListener("click", async () => {
+    error.textContent = "";
+    mergeBtn.disabled = true;
+    try {
+      const result = await invoke("merge_backup", {
+        path: pathInput.value,
+        passphrase: pass.value,
+        recoveryCode: recovery.value,
+        preferNewer: preferNewer.checked,
+      });
+      state.status = result.status;
+      await refreshData();
+      closeModal();
+      renderAll();
+      const conflictText = result.conflicts.length
+        ? `, ${result.conflicts.length} Konflikt(e): ${result.conflicts.slice(0, 5).join(", ")}`
+        : "";
+      toast(
+        `Zusammengeführt: ${result.added} neu, ${result.updated} aktualisiert, ${result.skipped} unverändert${conflictText}`,
+        result.conflicts.length > 0,
+      );
+    } catch (err) {
+      error.textContent = errorMessage(err);
+      mergeBtn.disabled = false;
+    }
+  });
+  const form = h(
+    "form",
+    {
+      onSubmit: (event) => {
+        event.preventDefault();
+        previewBtn.click();
+      },
+    },
+    h("p", {
+      class: "muted",
+      text: "Führt ein Backup mit dem aktuell entsperrten Vault zusammen. Neue Einträge werden ergänzt, identische übersprungen; abweichende Einträge werden nur mit der Option „neuere Version übernehmen“ aktualisiert, sonst als Konflikt gemeldet.",
+    }),
+    h("div", { class: "field" }, h("label", { text: "Backup-Datei" }), h("div", { class: "row compact" }, pathInput, pickBtn)),
+    h("div", { class: "field" }, h("label", { text: "Passphrase des Backups" }), pass),
+    h("div", { class: "field" }, h("label", { text: "Oder Recovery-Code des Backups" }), recovery),
+    h("label", { class: "row compact" }, preferNewer, h("span", { text: "Bei gleicher ID die neuere Backup-Version übernehmen" })),
+    h("div", { class: "modal-actions" }, previewBtn, mergeBtn),
+    error,
+    previewBox,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Schließen", onClick: closeModal }),
+    ),
+  );
+  openModal("Backup zusammenführen", form);
+}
+
+// ---------------------------------------------------------------------------
 // Conflicts
 // ---------------------------------------------------------------------------
 
@@ -1437,6 +2186,12 @@ function renderSettingsTab(screen) {
     max: "86400",
     value: String(status.sync_interval_secs),
   });
+  const autoLock = h("input", {
+    type: "number",
+    min: "0",
+    max: "1440",
+    value: String(status.auto_lock_minutes ?? 15),
+  });
   const theme = h(
     "select",
     { value: localStorage.getItem("safeky-theme") || "system" },
@@ -1466,6 +2221,7 @@ function renderSettingsTab(screen) {
                 deviceName: deviceName.value,
                 relays: relayList,
                 syncIntervalSecs: Number(interval.value) || 0,
+                autoLockMinutes: Number(autoLock.value) || 0,
               });
               renderAll();
               toast("Einstellungen gespeichert.");
@@ -1486,6 +2242,11 @@ function renderSettingsTab(screen) {
           h("label", { text: "Automatischer Hintergrund-Sync (Sekunden, 0 = aus)" }),
           interval,
           h("p", { class: "hint", text: "Der Tray-Agent synchronisiert bei entsperrtem Vault und konfigurierten Peers automatisch im Hintergrund." }),
+        ),
+        h("div", { class: "field" },
+          h("label", { text: "Auto-Lock nach Inaktivität (Minuten, 0 = aus)" }),
+          autoLock,
+          h("p", { class: "hint", text: "Der Vault wird nach der angegebenen Zeit ohne Eingabe automatisch gesperrt und aus dem Speicher entfernt." }),
         ),
         h("div", { class: "field" },
           h("label", { text: "Farbschema" }),
@@ -1548,7 +2309,7 @@ function openRecoveryModal(code) {
     h("p", { text: "Bewahre diesen Recovery-Code jetzt sicher und getrennt von der Passphrase auf. Er wird nur einmal angezeigt." }),
     h("div", { class: "recovery-code", text: code }),
     h("div", { class: "modal-actions" },
-      h("button", { text: "Code kopieren", onClick: () => copyText(code) }),
+      h("button", { text: "Code kopieren", onClick: () => copyText(code, true) }),
       h("button", { class: "primary", text: "Ich habe den Code gespeichert", onClick: closeModal }),
     ),
     h("div", { class: "warning-box", text: "Ohne Passphrase, Recovery-Code oder Backup ist der Vault nicht wiederherstellbar. Es gibt kein Konto und keinen Passwort-Reset." }),
@@ -1568,6 +2329,17 @@ async function pollPairing() {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeModal();
 });
+
+let lastActivitySent = 0;
+function reportActivity() {
+  if (!state.status || !state.status.unlocked) return;
+  const now = Date.now();
+  if (now - lastActivitySent < 15000) return;
+  lastActivitySent = now;
+  invoke("touch_activity").catch(() => {});
+}
+document.addEventListener("pointerdown", reportActivity, true);
+document.addEventListener("keydown", reportActivity, true);
 
 async function boot() {
   applyTheme(localStorage.getItem("safeky-theme") || "system");
