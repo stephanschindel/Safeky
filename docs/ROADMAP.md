@@ -303,7 +303,8 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 **Status:** begonnen – Sync-Kern im Speicher umgesetzt, Netzwerk-Transport und persistenter Store offen.
 
 - **Umgesetzt (M3-Kern):** [`safeky-p2p`](../crates/safeky-p2p/src/lib.rs) – Geräteidentität, signierte Pairing-Angebote + SAS, hybrider KEM-Transfer des VaultKeys, signierte/verschlüsselte Sync-Bundles, Zwei-Node-Sync mit Konfliktlösung im Speicher, verschlüsselte SQLite-Persistenz (`save_sqlite`/`load_sqlite` mit gebündeltem SQLite; Identität und ItemDocs nur als Ciphertext, VaultKey wird nie gespeichert); `safeky-sync` um Serialisierungs-Konstruktoren ergänzt. 6 Tests.
-- **Offen:** `iroh`-Transportadapter (Direktverbindung, Relay-Fallback), Anbindung an echte `safeky-model`-Items und Vault-Schlüssel, Geräteliste/Widerruf mit Epochenrotation, persistente Pairing-UI, Netzwerksimulation/Chaos-Tests.
+- **Umgesetzt (M3-Transport, lokal):** [`safeky-p2p-iroh`](../crates/safeky-p2p-iroh/src/lib.rs) – `IrohSyncNode::bind_local`, `sync_with`, Bundle-Austausch über ALPN `safeky-sync/1`; Zwei-Node-Test über iroh im lokalen Direktmodus grün.
+- **Offen:** Discovery/Relay-Konfiguration und Produktions-Preset, Pairing über den Transport, Anbindung an echte `safeky-model`-Items und Vault-Schlüssel, Geräteliste/Widerruf mit Epochenrotation, persistente Pairing-UI, Netzwerksimulation/Chaos-Tests.
 - P2P-Transport, Discovery, Relay-Fallback.
 - Paarung per QR/SAS und Einladungsdatei; signierte Geräteliste.
 - Kausale Merge-Schicht, Konflikt-UI, Tombstones, Snapshots/Rest-Sync.
