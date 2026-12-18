@@ -41,7 +41,8 @@ Im Mittelpunkt stehen:
   - [`crates/safeky-crypto`](crates/safeky-crypto/src/lib.rs) – Entwurf von AEAD, Argon2id/HKDF, Hybrid-KEM (X25519 + ML-KEM-768) und Hybrid-Signatur (Ed25519 + ML-DSA-65) mit 26 Tests; Benchmark in [`spikes/crypto-benchmark.md`](spikes/crypto-benchmark.md). **Kein Produktionscode; Audit ausstehend.**
   - [`crates/safeky-model`](crates/safeky-model/src/lib.rs) – kanonisches CBOR-Profil (RFC 8949) und Item-/Ordner-Payloads v1 mit Golden Vector; Spezifikation in [`docs/vault-format.md`](docs/vault-format.md).
   - [`crates/safeky-vault`](crates/safeky-vault/src/lib.rs) – lokaler verschlüsselter Single-File-Container: Passphrase-/Recovery-Wrap des RootKeys, VaultKey, ItemKeys, verschlüsselte Item-Records, Ordner-Metadaten; 7 Unit- + 6 Integrationstests. Formatbeschreibung in [`docs/vault-format.md`](docs/vault-format.md).
-  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `delete`, `import`, `export`, `reset-passphrase`.
+  - [`crates/safeky-otp`](crates/safeky-otp/src/lib.rs) – RFC-6238/4226-TOTP/HOTP-Berechnung (SHA1/SHA256/SHA512) mit offiziellen Testvektoren.
+  - [`crates/safeky-cli`](crates/safeky-cli/src/main.rs) – Entwicklungs-CLI (`safeky`) für `init`, `add-login`, `add-note`, `list`, `show`, `totp`, `delete`, `import`, `export`, `reset-passphrase`.
   - [`crates/safeky-import`](crates/safeky-import/src/lib.rs) und [`crates/safeky-export`](crates/safeky-export/src/lib.rs) – Import aus Bitwarden JSON (unverschlüsselt), flexibler CSV (Chrome/Edge, LastPass, 1Password CSV, generisch), KeePass KDBX (Passwort/Keyfile) und 1Password 1PUX; Export nach Bitwarden JSON/CSV; Details in [`docs/import-export.md`](docs/import-export.md).
 - **Offen:** weitere M0-Plattformspikes (Android/macOS/Chrome/Windows-Passkey, MSIX), inkrementeller SQLite-Record-Store, Sync-Metadaten/Signaturen, Desktop-/Mobile-UI und Plattform-Apps, unabhängiges Audit.
 
@@ -53,7 +54,10 @@ cargo run -p safeky-cli -- add-login demo.safeky --title "Example" --username al
 cargo run -p safeky-cli -- add-note demo.safeky --title "Notiz" --notes "Hallo"
 cargo run -p safeky-cli -- list demo.safeky
 cargo run -p safeky-cli -- show demo.safeky <item-id>
+cargo run -p safeky-cli -- totp demo.safeky <item-id>
 cargo run -p safeky-cli -- import demo.safeky bitwarden-export.json --format bitwarden-json
+cargo run -p safeky-cli -- import demo.safeky export.1pux --format 1pux
+cargo run -p safeky-cli -- import demo.safeky database.kdbx --format kdbx
 cargo run -p safeky-cli -- export demo.safeky export.json --format bitwarden-json
 cargo run -p safeky-cli -- reset-passphrase demo.safeky
 ```

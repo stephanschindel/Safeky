@@ -26,6 +26,7 @@ VERWENDUNG:
   safeky add-note <vault.safeky> --title <titel> [--notes <text>]
   safeky list <vault.safeky>
   safeky show <vault.safeky> <item-id>
+  safeky totp <vault.safeky> <item-id>
   safeky delete <vault.safeky> <item-id>
   safeky import <vault.safeky> <datei> --format bitwarden-json|csv|kdbx|1pux [--keyfile <datei>]
   safeky export <vault.safeky> <ziel> --format bitwarden-json|csv
@@ -63,6 +64,7 @@ fn run() -> CliResult<()> {
         "add-note" => cmd_add_note(args.collect()),
         "list" => cmd_list(args.collect()),
         "show" => cmd_show(args.collect()),
+        "totp" => cmd_totp(args.collect()),
         "delete" => cmd_delete(args.collect()),
         "import" => cmd_import(args.collect()),
         "export" => cmd_export(args.collect()),
@@ -350,6 +352,30 @@ fn cmd_show(args: Vec<String>) -> CliResult<()> {
         return Err("Eintrag nicht gefunden".into());
     };
     print_item(item);
+    Ok(())
+}
+
+fn cmd_totp(args: Vec<String>) -> CliResult<()> {
+    let parsed = parse_args(args, &[])?;
+    if parsed.positionals.len() != 2 {
+        return Err("Verwendung: safeky totp <vault.safeky> <item-id>".into());
+    }
+    let path = PathBuf::from(&parsed.positionals[0]);
+    let id = parse_item_id(&parsed.positionals[1])?;
+    let unlocked = unlock_vault(&path)?;
+    let Some(item) = unlocked.get_item(&id) else {
+        return Err("Eintrag nicht gefunden".into());
+    };
+    let ItemKind::Login(login) = &item.kind else {
+        return Err("Eintrag ist kein Login und enthält kein TOTP".into());
+    };
+    let Some(totp) = &login.totp else {
+        return Err("Eintrag enthält kein TOTP".into());
+    };
+    let now = now_secs();
+    let code = safeky_otp::totp_at(totp, now)?;
+    let remaining = safeky_otp::seconds_remaining(totp, now)?;
+    println!("TOTP: {code} (noch {remaining} s gültig)");
     Ok(())
 }
 

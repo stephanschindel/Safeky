@@ -16,5 +16,6 @@ safeky-crypto = { path = "../safeky-crypto" }
 safeky-export = { path = "../safeky-export" }
 safeky-import = { path = "../safeky-import" }
 safeky-model = { path = "../safeky-model" }
+safeky-otp = { path = "../safeky-otp" }
 safeky-vault = { path = "../safeky-vault" }
 rpassword = "7.5.5"
