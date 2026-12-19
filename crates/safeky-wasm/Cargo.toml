@@ -1,0 +1,26 @@
+[package]
+name = "safeky-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+safeky-crypto = { path = "../safeky-crypto" }
+safeky-model = { path = "../safeky-model" }
+safeky-otp = { path = "../safeky-otp" }
+safeky-vault = { path = "../safeky-vault" }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+url = "2"
+zeroize = "1.9"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2.130"

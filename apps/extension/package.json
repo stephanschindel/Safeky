@@ -1,0 +1,23 @@
+{
+  "name": "safeky-extension",
+  "private": true,
+  "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/build-wasm.mjs && tsc --noEmit",
+    "test": "node scripts/test.mjs",
+    "test:e2e": "node e2e/run-e2e.mjs",
+    "check:contrast": "node scripts/check-contrast.mjs",
+    "check:a11y": "node scripts/check-accessibility.mjs",
+    "install:native-host": "node scripts/install-native-host.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "0.25.10",
+    "playwright-core": "^1.66.1",
+    "typescript": "5.9.3"
+  }
+}

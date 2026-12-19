@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Safeky",
+  "version": "0.1.0",
+  "description": "Lokaler Safeky-Passwortmanager mit Autofill, TOTP und verschlüsselten Backups.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4RS9JTUdUqsAyA9bkOtJ52fWtI1qT2ESz7sN9y4gg202Lk3kgdL3Pjyb3685mzLazNGcFGKj1WZ8f4rrM49hBW4DEawzulSEdYek8IxCjiEqekp915tDDw+jtC+9weaaD4To46e5nPx4i9hGLaJQ8SVrm0r8zgD8PNdtUDfo7E7QRyM8eju27Xkg8lOE12X3JC2/LcpeqF8Ui8HAXNWsHTBTCmIEbboSvttiu0SJQmDVk54xWTOj2bVJWx06/gBDSKVbtIrbrPxkfy4M165M8j1wJpaB5xqIuMGfUDZfkA/9TMHtBEXj/Ewx4P2A6rSrAMnApUBaNWa8wY0hFrQPlQIDAQAB",
+  "minimum_chrome_version": "115",
+  "permissions": ["activeTab", "tabs", "storage", "scripting", "clipboardWrite", "webAuthenticationProxy", "nativeMessaging"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Safeky",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icons/icon-32.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "32": "icons/icon-32.png",
+    "128": "icons/icon-128.png"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}

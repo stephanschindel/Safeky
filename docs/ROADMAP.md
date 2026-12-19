@@ -309,6 +309,8 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 ### M4 – Browser-Extensions
 
+**Status:** umgesetzt (intern abgeschlossen am 19. Dezember 2026; Exit-Kriterien lokal erfüllt). Umgesetzt: `crates/safeky-wasm` (WASM-Bindings um `safeky-vault`, strikte Origin-Prüfung, Autofill-/TOTP-Logik, Backup-Export/-Import, Passkey-Verwaltung sowie WebAuthn-ES256-Erstellung/-Assertion mit RP-/Origin-Bindung), `apps/extension` (gemeinsame Manifest-V3-Basis für Chrome/Firefox, Popup/Options-UI, verschlüsselter lokaler Vault in `chrome.storage.local`, On-Demand-Autofill über `activeTab`/`scripting`, Login-Speichern inkl. Formular-Submit-Erfassung mit flüchtigem Kandidaten im Hintergrunddienst, TOTP, Passkey-Verwaltung, opt-in Chrome-Passkey-Provider-Beta über `webAuthenticationProxy`, verschlüsseltes Backup/Restore, vier Farbschemata, Node-/WASM-Smoke- und Browser-E2E-Tests inkl. Passkey-Create/Get) sowie `crates/safeky-bridge` + Desktop-Broker (authentifizierte Native-Messaging-Brücke für Status/Sync-Anstoß/Lock, Named Pipe/Unix-Socket, kein TCP-Port, Host↔Broker-Integrationstest). Store-Review-Checkliste und Datenschutzerklärung liegen in [`apps/extension/store/STORE_REVIEW.md`](../apps/extension/store/STORE_REVIEW.md) und [`apps/extension/PRIVACY.md`](../apps/extension/PRIVACY.md). Details/Grenzen in [`apps/extension/README.md`](../apps/extension/README.md). **Extern/ausstehend:** Store-Konten/Einreichung/Review, Installer-Integration des Native Hosts, Firefox-Real-Browser-Smoke-Test, Ausbau der Desktop-Brücke zur Vault-/Passkey-Delegation sowie UV-Flag/Attestierung der Passkey-Beta.
+
 - Chrome- und Firefox-Extension (Manifest V3), lokaler Vault über WASM-Core.
 - Autofill und Speichern mit strikter Origin-/RP-Prüfung; TOTP-Autofill.
 - Native-Messaging-Brücke zur Desktop-App für P2P-Sync und Passkey-Broker.
@@ -317,7 +319,7 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 - Farbschemata Hell, Dunkel, System und Hoher Kontrast für Popup, Optionen und Autofill-UI; Theme folgt dem Browser bzw. der manuellen Auswahl.
 - Verschlüsseltes Backup (`.safeky`-Export/-Import) und Restore auch ohne Desktop-App.
 
-**Exit:** Autofill-Sicherheitstests bestanden; Store-Review-Anforderungen erfüllt; Chrome-Passkey-E2E-Tests grün; Firefox-Lücke dokumentiert und in der UI sichtbar; Farbschemata und Backup-Export/-Import getestet.
+**Exit:** Autofill-Sicherheitstests bestanden; Store-Review-Anforderungen erfüllt; Chrome-Passkey-E2E-Tests grün; Firefox-Lücke dokumentiert und in der UI sichtbar; Farbschemata und Backup-Export/-Import getestet. **Lokal erfüllt am 19. Dezember 2026:** Origin-/Autofill-Tests, Chromium-/Edge-E2E inkl. `webAuthenticationProxy` Create/Get und Backup-Restore, Kontrast-/Barrierefreiheitsprüfungen, Store-Checkliste/Datenschutzerklärung; Store-Einreichung und Firefox-Smoke-Test bleiben externe Schritte.
 
 ### M5 – Android
 

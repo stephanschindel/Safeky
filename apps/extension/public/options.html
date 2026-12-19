@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="de" data-theme="system">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Safeky – Einstellungen</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body class="options">
+    <div id="app">
+      <header class="top">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <div class="brand-text">
+            <strong>Safeky</strong>
+            <span class="muted">Erweiterungseinstellungen</span>
+          </div>
+        </div>
+      </header>
+
+      <main class="stack">
+        <section class="card stack">
+          <h1>Darstellung</h1>
+          <label>
+            Farbschema (gerätelokal, nicht synchronisiert)
+            <select id="theme-select">
+              <option value="system">System</option>
+              <option value="light">Hell</option>
+              <option value="dark">Dunkel</option>
+              <option value="high-contrast">Hoher Kontrast</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="card stack">
+          <h1>Lokaler Vault &amp; Sync</h1>
+          <p class="muted">
+            Die Erweiterung speichert ausschließlich den verschlüsselten <code>.safeky</code>-Container
+            lokal im Browser-Profil. Die Master-Passphrase wird nicht gespeichert; nach einem
+            Neustart oder Auto-Lock (15 Minuten) muss erneut entsperrt werden.
+          </p>
+          <p class="notice">
+            Ohne Desktop-App bleibt der Vault lokal und synchronisiert nicht per P2P. Exportiere
+            regelmäßig ein verschlüsseltes Backup; der Recovery-Code wird nur beim Erstellen angezeigt.
+          </p>
+        </section>
+
+        <section class="card stack" id="passkey-provider-section">
+          <h1>Passkey-Provider (Chrome-Beta)</h1>
+          <p class="muted">
+            Aktiviert <code>chrome.webAuthenticationProxy</code>, damit WebAuthn-Anfragen von
+            Safeky als ES256-Passkeys beantwortet werden. Solange der Provider aktiv ist,
+            werden WebAuthn-Anfragen im Browser an Safeky umgeleitet; bei gesperrtem Vault oder
+            nicht passenden Credentials schlagen sie fehl. Die Beta setzt noch kein
+            User-Verification-Flag und ist nicht für den produktiven Alltag gedacht.
+          </p>
+          <label class="row">
+            <input id="passkey-provider-toggle" type="checkbox" />
+            Passkey-Provider-Beta aktivieren (nur Chrome/Chromium)
+          </label>
+          <p id="passkey-provider-status" class="muted" role="status"></p>
+        </section>
+
+        <section class="card stack">
+          <h1>Plattformgrenzen</h1>
+          <p id="platform-note" class="muted"></p>
+          <p class="muted">Version: <span id="extension-version">–</span></p>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

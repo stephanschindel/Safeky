@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="de" data-theme="system">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Safeky</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body class="popup">
+    <div id="app">
+      <header class="top">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <div class="brand-text">
+            <strong>Safeky</strong>
+            <span id="vault-label" class="muted">Lokaler Vault</span>
+          </div>
+        </div>
+        <div class="row">
+          <label class="visually-hidden" for="theme-select">Farbschema</label>
+          <select id="theme-select" aria-label="Farbschema" title="Farbschema">
+            <option value="system">System</option>
+            <option value="light">Hell</option>
+            <option value="dark">Dunkel</option>
+            <option value="high-contrast">Hoher Kontrast</option>
+          </select>
+        </div>
+      </header>
+
+      <main aria-live="polite" class="stack">
+        <section id="screen-loading" class="stack">
+          <p class="muted">Vault wird geladen …</p>
+        </section>
+
+        <section id="screen-setup" class="stack" hidden>
+          <h1>Vault einrichten</h1>
+          <p class="muted">
+            Der Vault bleibt lokal in der Erweiterung verschlüsselt. Ohne Desktop-App gibt es
+            keinen P2P-Sync; exportiere regelmäßig ein verschlüsseltes Backup.
+          </p>
+          <form id="create-form" class="card">
+            <label>
+              Vault-Name
+              <input id="create-name" type="text" autocomplete="off" value="Mein Vault" maxlength="128" />
+            </label>
+            <label>
+              Master-Passphrase (mindestens 12 Zeichen)
+              <input id="create-passphrase" type="password" autocomplete="new-password" minlength="12" required />
+            </label>
+            <label>
+              Passphrase wiederholen
+              <input id="create-passphrase-confirm" type="password" autocomplete="new-password" minlength="12" required />
+            </label>
+            <p id="create-error" class="error" role="alert" hidden></p>
+            <button type="submit" class="primary">Vault erstellen</button>
+          </form>
+
+          <div id="recovery-panel" class="card stack" hidden>
+            <h2>Recovery-Code</h2>
+            <p class="notice">
+              Einmalig anzeigen und getrennt von der Master-Passphrase sicher aufbewahren. Ohne
+              Passphrase, Recovery-Code oder Backup ist der Vault nicht wiederherstellbar.
+            </p>
+            <code id="recovery-code" class="recovery"></code>
+            <div class="row">
+              <button id="copy-recovery" type="button" class="small">Recovery-Code kopieren</button>
+            </div>
+            <button id="confirm-recovery" type="button" class="primary">
+              Ich habe den Recovery-Code gespeichert – Vault öffnen
+            </button>
+          </div>
+
+          <details id="setup-import">
+            <summary>Vorhandenes Backup importieren (.safeky)</summary>
+            <form id="import-setup-form" class="stack">
+              <label>
+                Backup-Datei
+                <input id="import-setup-file" type="file" accept=".safeky,application/octet-stream" required />
+              </label>
+              <label>
+                Backup-Passphrase
+                <input id="import-setup-passphrase" type="password" autocomplete="off" required />
+              </label>
+              <p id="import-setup-error" class="error" role="alert" hidden></p>
+              <button type="submit">Backup entsperren</button>
+            </form>
+          </details>
+        </section>
+
+        <section id="screen-locked" class="stack" hidden>
+          <h1>Vault entsperren</h1>
+          <form id="unlock-form" class="card">
+            <label>
+              Master-Passphrase
+              <input id="unlock-passphrase" type="password" autocomplete="current-password" required />
+            </label>
+            <p id="unlock-error" class="error" role="alert" hidden></p>
+            <button type="submit" class="primary">Entsperren</button>
+          </form>
+          <details id="locked-import">
+            <summary>Backup wiederherstellen (.safeky)</summary>
+            <form id="import-locked-form" class="stack">
+              <label>
+                Backup-Datei
+                <input id="import-locked-file" type="file" accept=".safeky,application/octet-stream" required />
+              </label>
+              <label>
+                Backup-Passphrase
+                <input id="import-locked-passphrase" type="password" autocomplete="off" required />
+              </label>
+              <p id="import-locked-error" class="error" role="alert" hidden></p>
+              <button type="submit">Backup wiederherstellen (ersetzt lokalen Vault)</button>
+            </form>
+          </details>
+        </section>
+
+        <section id="screen-vault" class="stack" hidden>
+          <div class="row between">
+            <h1 id="vault-name">Vault</h1>
+            <button id="lock-button" type="button" class="small danger">Sperren</button>
+          </div>
+
+          <div class="site-box" id="site-info">Aktuelle Seite wird geprüft …</div>
+
+          <div id="candidate-panel" class="card stack" hidden>
+            <h2>Login von dieser Seite speichern?</h2>
+            <p class="muted">
+              Beim Absenden eines Formulars auf dieser Seite wurde ein Login erkannt. Der
+              Kandidat bleibt nur kurz im Speicher des Hintergrunddienstes.
+            </p>
+            <div id="candidate-username" class="site-box"></div>
+            <label>
+              Titel (optional)
+              <input id="candidate-title" type="text" autocomplete="off" maxlength="256" />
+            </label>
+            <p id="candidate-error" class="error" role="alert" hidden></p>
+            <div class="row">
+              <button id="save-candidate" type="button" class="primary">Login speichern</button>
+              <button id="dismiss-candidate" type="button">Verwerfen</button>
+            </div>
+          </div>
+
+          <section class="stack" aria-labelledby="matches-heading">
+            <h2 id="matches-heading">Passend zu dieser Seite</h2>
+            <p id="no-matches" class="muted" hidden>Keine passenden Logins für diese Seite.</p>
+            <ul id="matches-list" class="list"></ul>
+          </section>
+
+          <form id="save-form" class="card">
+            <h2>Login für diese Seite speichern</h2>
+            <label>
+              Titel (optional)
+              <input id="save-title" type="text" autocomplete="off" maxlength="256" />
+            </label>
+            <label>
+              Benutzername
+              <input id="save-username" type="text" autocomplete="off" />
+            </label>
+            <label>
+              Passwort
+              <input id="save-password" type="password" autocomplete="new-password" />
+            </label>
+            <label>
+              TOTP-Secret (Base32, optional)
+              <input id="save-totp" type="password" autocomplete="off" spellcheck="false" />
+            </label>
+            <p id="save-error" class="error" role="alert" hidden></p>
+            <button type="submit" class="primary">Login speichern</button>
+          </form>
+
+          <section class="stack" aria-labelledby="items-heading">
+            <h2 id="items-heading">Alle Einträge</h2>
+            <div class="row">
+              <input id="search-input" type="search" placeholder="Suche (Titel, Benutzer, URL, Tag)" aria-label="Einträge durchsuchen" />
+            </div>
+            <ul id="items-list" class="list"></ul>
+          </section>
+
+          <details id="passkeys-panel">
+            <summary>Passkeys</summary>
+            <div class="stack">
+              <p class="muted">
+                Passkeys werden verschlüsselt im Login gespeichert. Private Keys werden nie
+                angezeigt; die Provider-Anmeldung ist in Chrome als Beta über die Optionsseite
+                zuschaltbar, in Firefox bleibt das Speichern/Verwalten.
+              </p>
+              <ul id="passkeys-list" class="list"></ul>
+              <form id="add-passkey-form" class="stack">
+                <label>
+                  Login
+                  <select id="passkey-item" required></select>
+                </label>
+                <label>
+                  Relying-Party-ID
+                  <input id="passkey-rp" type="text" placeholder="z. B. example.com" required />
+                </label>
+                <label>
+                  Benutzername (optional)
+                  <input id="passkey-username" type="text" autocomplete="off" />
+                </label>
+                <label>
+                  Credential-ID (Hex)
+                  <input id="passkey-credential-id" type="text" spellcheck="false" required />
+                </label>
+                <label>
+                  Private Key (Hex; 32-Byte-P-256-Skalar für ES256-Provider oder opak)
+                  <input id="passkey-private-key" type="password" autocomplete="off" required />
+                </label>
+                <label>
+                  User Handle (Hex, optional)
+                  <input id="passkey-user-handle" type="text" spellcheck="false" />
+                </label>
+                <div class="row">
+                  <label>
+                    Algorithmus (COSE)
+                    <input id="passkey-algorithm" type="number" value="-7" />
+                  </label>
+                  <label>
+                    Sign-Counter
+                    <input id="passkey-sign-count" type="number" value="0" min="0" />
+                  </label>
+                </div>
+                <label>
+                  Transports (kommagetrennt)
+                  <input id="passkey-transports" type="text" value="internal" />
+                </label>
+                <p id="add-passkey-error" class="error" role="alert" hidden></p>
+                <button type="submit">Passkey speichern</button>
+              </form>
+            </div>
+          </details>
+
+          <details id="backup-panel">
+            <summary>Backup &amp; Wiederherstellung</summary>
+            <div class="stack">
+              <button id="export-backup" type="button">Verschlüsseltes Backup exportieren (.safeky)</button>
+              <form id="import-vault-form" class="stack">
+                <label>
+                  Backup-Datei
+                  <input id="import-vault-file" type="file" accept=".safeky,application/octet-stream" required />
+                </label>
+                <label>
+                  Backup-Passphrase
+                  <input id="import-vault-passphrase" type="password" autocomplete="off" required />
+                </label>
+                <p id="import-vault-error" class="error" role="alert" hidden></p>
+                <button type="submit">Backup importieren (ersetzt lokalen Vault)</button>
+              </form>
+            </div>
+          </details>
+
+          <details id="bridge-panel">
+            <summary>Desktop-Brücke (P2P-Sync)</summary>
+            <div class="stack">
+              <p class="muted">
+                Verbindet die Erweiterung über den Native-Messaging-Host mit der laufenden
+                Safeky-Desktop-App (authentifizierter lokaler Broker, kein TCP-Port). Der lokale
+                Extension-Vault bleibt eigenständig; die Brücke meldet den Desktop-Status und
+                stößt den P2P-Sync der Desktop-App an. Installation:
+                <code>node scripts/install-native-host.mjs</code> in <code>apps/extension</code>.
+              </p>
+              <div id="bridge-status" class="site-box">Nicht geprüft.</div>
+              <p id="bridge-error" class="error" role="alert" hidden></p>
+              <div class="row">
+                <button id="bridge-check" type="button">Status prüfen</button>
+                <button id="bridge-sync" type="button">Jetzt mit Desktop synchronisieren</button>
+              </div>
+            </div>
+          </details>
+
+          <footer id="platform-note" class="footer-note"></footer>
+        </section>
+      </main>
+
+      <div id="toast" class="toast" role="status" hidden></div>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

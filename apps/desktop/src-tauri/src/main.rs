@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod broker;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -737,6 +738,9 @@ fn main() {
             let paths = AppPaths::new(data_dir)?;
             let state = AppState::new(paths)?;
             app.manage(state);
+            if let Err(err) = broker::start_broker(app.handle().clone()) {
+                eprintln!("Warnung: Desktop-Bridge konnte nicht gestartet werden ({err}).");
+            }
 
             // Tray support is best-effort: minimal Linux desktops may not
             // provide an AppIndicator host. The app still works without a tray

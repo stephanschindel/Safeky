@@ -87,6 +87,7 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
 
 #[derive(Clone, Debug)]
 pub struct AppPaths {
+    pub data_dir: PathBuf,
     pub vault_path: PathBuf,
     pub db_path: PathBuf,
     pub settings_path: PathBuf,
@@ -125,6 +126,7 @@ impl AppPaths {
             vault_path: data_dir.join("vault.safeky"),
             db_path: data_dir.join("sync.db"),
             settings_path: data_dir.join("settings.json"),
+            data_dir,
         })
     }
 }
