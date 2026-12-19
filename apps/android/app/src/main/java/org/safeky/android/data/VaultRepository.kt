@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package org.safeky.android.data
+
+import android.app.Application
+import android.net.Uri
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.safeky.android.crypto.BiometricUnlock
+import uniffi.safeky_ffi.ApplySyncSummary
+import uniffi.safeky_ffi.DeviceEntryRecord
+import uniffi.safeky_ffi.ExportOutputRecord
+import uniffi.safeky_ffi.FolderRecord
+import uniffi.safeky_ffi.ImportApplySummary
+import uniffi.safeky_ffi.ImportPreviewRecord
+import uniffi.safeky_ffi.ItemKindRecord
+import uniffi.safeky_ffi.ItemRecord
+import uniffi.safeky_ffi.ItemSummary
+import uniffi.safeky_ffi.SyncSession
+import uniffi.safeky_ffi.TotpCode
+import uniffi.safeky_ffi.VaultSession
+import uniffi.safeky_ffi.VaultSummary
+import uniffi.safeky_ffi.createVault as ffiCreateVault
+import uniffi.safeky_ffi.importBitwardenJson
+import uniffi.safeky_ffi.importCsvFile
+import uniffi.safeky_ffi.importKdbxFile
+import uniffi.safeky_ffi.importOnepuxFile
+import uniffi.safeky_ffi.openSyncSession
+import uniffi.safeky_ffi.unlockVault as ffiUnlockVault
+import uniffi.safeky_ffi.unlockVaultWithRecovery as ffiUnlockVaultWithRecovery
+
+enum class PlaintextFormat(val label: String) {
+    BITWARDEN_JSON("Bitwarden JSON (Klartext)"),
+    CSV("CSV (Klartext)"),
+}
+
+sealed interface VaultState {
+    data object NoVault : VaultState
+    data object Locked : VaultState
+    data class Unlocked(val summary: VaultSummary) : VaultState
+}
+
+data class AutofillLogin(
+    val id: String,
+    val title: String,
+    val username: String,
+    val password: String,
+)
+
+/**
+ * Owns the unlocked FFI sessions and the encrypted local container.
+ *
+ * Only the `.safeky` container and the encrypted sync database are written to
+ * app-private storage; keys, decrypted items and the unlocked sessions stay in
+ * memory and are dropped on lock.
+ */
+class VaultRepository(
+    private val app: Application,
+    private val settings: AppSettings,
+) {
+    private val vaultFile = File(app.filesDir, "vault.safeky")
+    private val syncDbFile = File(app.filesDir, "sync.db")
+    private val mutex = Mutex()
+
+    private var session: VaultSession? = null
+    private var syncSession: SyncSession? = null
+
+    private val _state = MutableStateFlow<VaultState>(
+        if (vaultFile.exists()) VaultState.Locked else VaultState.NoVault,
+    )
+    val state: StateFlow<VaultState> = _state.asStateFlow()
+
+    private val _recoveryCode = MutableStateFlow<String?>(null)
+    val recoveryCode: StateFlow<String?> = _recoveryCode.asStateFlow()
+
+    fun hasVaultFile(): Boolean = vaultFile.exists()
+
+    fun acknowledgeRecoveryCode() {
+        _recoveryCode.value = null
+    }
+
+    private fun closeSessionsLocked() {
+        runCatching { syncSession?.close() }
+        syncSession = null
+        runCatching { session?.close() }
+        session = null
+    }
+
+    private fun replaceSessionLocked(newSession: VaultSession) {
+        runCatching { syncSession?.close() }
+        syncSession = null
+        runCatching { session?.close() }
+        session = newSession
+    }
+
+    private fun requireSessionLocked(): VaultSession =
+        session ?: throw IllegalStateException("Der Vault ist gesperrt.")
+
+    private fun updateUnlockedStateLocked(active: VaultSession) {
+        _state.value = VaultState.Unlocked(active.summary())
+    }
+
+    private fun persistLocked(active: VaultSession) {
+        val bytes = active.exportBackup()
+        writeAtomic(vaultFile, bytes)
+        _state.value = VaultState.Unlocked(active.summary())
+    }
+
+    private fun writeAtomic(target: File, bytes: ByteArray) {
+        val temp = File(target.parentFile, "${target.name}.tmp")
+        try {
+            FileOutputStream(temp).use { output ->
+                output.write(bytes)
+                output.fd.sync()
+            }
+            try {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
+    private suspend fun <T> lockedIo(block: () -> T): T = mutex.withLock {
+        withContext(Dispatchers.IO) { block() }
+    }
+
+    suspend fun createVault(passphrase: String, name: String): String = lockedIo {
+        if (vaultFile.exists()) {
+            throw IllegalStateException("Es existiert bereits ein lokaler Vault.")
+        }
+        val creation = ffiCreateVault(passphrase, name.trim(), null)
+        val unlocked = ffiUnlockVault(creation.vaultBytes, passphrase)
+        writeAtomic(vaultFile, creation.vaultBytes)
+        replaceSessionLocked(unlocked)
+        _recoveryCode.value = creation.recoveryCode
+        _state.value = VaultState.Unlocked(unlocked.summary())
+        creation.recoveryCode
+    }
+
+    suspend fun unlock(passphrase: String) = lockedIo {
+        if (!vaultFile.exists()) throw IllegalStateException("Kein lokaler Vault vorhanden.")
+        val bytes = vaultFile.readBytes()
+        val unlocked = ffiUnlockVault(bytes, passphrase)
+        replaceSessionLocked(unlocked)
+        _state.value = VaultState.Unlocked(unlocked.summary())
+    }
+
+    suspend fun unlockWithRecovery(recoveryCode: String) = lockedIo {
+        if (!vaultFile.exists()) throw IllegalStateException("Kein lokaler Vault vorhanden.")
+        val bytes = vaultFile.readBytes()
+        val unlocked = ffiUnlockVaultWithRecovery(bytes, recoveryCode)
+        replaceSessionLocked(unlocked)
+        _state.value = VaultState.Unlocked(unlocked.summary())
+    }
+
+    suspend fun lock() = lockedIo {
+        closeSessionsLocked()
+        _recoveryCode.value = null
+        _state.value = if (vaultFile.exists()) VaultState.Locked else VaultState.NoVault
+    }
+
+    suspend fun listItems(query: String? = null): List<ItemSummary> = lockedIo {
+        requireSessionLocked().listItems(query?.trim()?.ifEmpty { null })
+    }
+
+    suspend fun listFolders(): List<FolderRecord> = lockedIo {
+        requireSessionLocked().listFolders()
+    }
+
+    suspend fun getItem(itemId: String): ItemRecord? = lockedIo {
+        requireSessionLocked().getItem(itemId)
+    }
+
+    suspend fun addItem(
+        title: String,
+        folderId: String?,
+        favorite: Boolean,
+        notes: String,
+        tags: List<String>,
+        kind: ItemKindRecord,
+    ): ItemRecord = lockedIo {
+        val active = requireSessionLocked()
+        val item = active.addItem(title, folderId, favorite, notes, tags, kind, null)
+        persistLocked(active)
+        item
+    }
+
+    suspend fun updateItem(item: ItemRecord): ItemRecord = lockedIo {
+        val active = requireSessionLocked()
+        val updated = active.updateItem(item)
+        persistLocked(active)
+        updated
+    }
+
+    suspend fun deleteItem(itemId: String): Boolean = lockedIo {
+        val active = requireSessionLocked()
+        val removed = active.deleteItem(itemId)
+        if (removed) persistLocked(active)
+        removed
+    }
+
+    suspend fun addFolder(name: String, parentId: String? = null): FolderRecord = lockedIo {
+        val active = requireSessionLocked()
+        val folder = active.addFolder(name, parentId)
+        persistLocked(active)
+        folder
+    }
+
+    suspend fun deleteFolder(folderId: String): Boolean = lockedIo {
+        val active = requireSessionLocked()
+        val removed = active.deleteFolder(folderId)
+        if (removed) persistLocked(active)
+        removed
+    }
+
+    suspend fun totpForItem(itemId: String): TotpCode = lockedIo {
+        requireSessionLocked().totpForItem(itemId, null)
+    }
+
+    suspend fun verifyPassphrase(passphrase: String): Boolean = lockedIo {
+        val active = session ?: return@lockedIo false
+        val bytes = active.exportBackup()
+        val probe = runCatching { ffiUnlockVault(bytes, passphrase) }.getOrNull()
+            ?: return@lockedIo false
+        runCatching { probe.close() }
+        true
+    }
+
+    suspend fun changePassphrase(newPassphrase: String) = lockedIo {
+        val active = requireSessionLocked()
+        active.changePassphrase(newPassphrase, null)
+        persistLocked(active)
+        BiometricUnlock.clear(app)
+        settings.setBiometricEnabled(false)
+    }
+
+    suspend fun exportEncryptedBackup(): ByteArray = lockedIo {
+        val active = requireSessionLocked()
+        val bytes = active.exportBackup()
+        writeAtomic(vaultFile, bytes)
+        bytes
+    }
+
+    suspend fun restoreBackup(
+        bytes: ByteArray,
+        secret: String,
+        useRecoveryCode: Boolean,
+    ) = lockedIo {
+        val unlocked = if (useRecoveryCode) {
+            ffiUnlockVaultWithRecovery(bytes, secret)
+        } else {
+            ffiUnlockVault(bytes, secret)
+        }
+        replaceSessionLocked(unlocked)
+        writeAtomic(vaultFile, bytes)
+        _recoveryCode.value = null
+        _state.value = VaultState.Unlocked(unlocked.summary())
+        BiometricUnlock.clear(app)
+        settings.setBiometricEnabled(false)
+    }
+
+    suspend fun importPreview(
+        format: ImportFormat,
+        bytes: ByteArray,
+        password: String?,
+    ): ImportPreviewRecord = lockedIo {
+        val now = System.currentTimeMillis() / 1000
+        val passwordOrNull = password?.takeIf { it.isNotEmpty() }
+        when (format) {
+            ImportFormat.BITWARDEN_JSON -> importBitwardenJson(bytes, passwordOrNull, now)
+            ImportFormat.CSV -> importCsvFile(bytes, now)
+            ImportFormat.KDBX -> importKdbxFile(bytes, passwordOrNull, null, now)
+            ImportFormat.ONEPUX -> importOnepuxFile(bytes, now)
+        }
+    }
+
+    suspend fun applyImport(
+        preview: ImportPreviewRecord,
+        importFolderName: String?,
+    ): ImportApplySummary = lockedIo {
+        val active = requireSessionLocked()
+        val result = active.applyImport(preview, importFolderName?.trim()?.ifEmpty { null })
+        persistLocked(active)
+        result
+    }
+
+    suspend fun exportPlaintext(
+        format: PlaintextFormat,
+        confirmed: Boolean,
+    ): ExportOutputRecord = lockedIo {
+        val active = requireSessionLocked()
+        when (format) {
+            PlaintextFormat.BITWARDEN_JSON -> active.exportPlaintextBitwardenJson(confirmed)
+            PlaintextFormat.CSV -> active.exportPlaintextCsv(confirmed)
+        }
+    }
+
+    suspend fun findLoginsForDomain(domain: String): List<AutofillLogin> = lockedIo {
+        val active = session ?: return@lockedIo emptyList()
+        val wanted = domain.trim().lowercase()
+        if (wanted.isEmpty()) return@lockedIo emptyList()
+        val matches = mutableListOf<AutofillLogin>()
+        for (summary in active.listItems(null)) {
+            if (summary.kind != "login") continue
+            val item = active.getItem(summary.id) ?: continue
+            val login = (item.kind as? ItemKindRecord.Login)?.v1 ?: continue
+            val hostMatches = login.urls.any { urlHost(it) == wanted }
+            if (hostMatches && (login.username.isNotEmpty() || login.password.isNotEmpty())) {
+                matches.add(
+                    AutofillLogin(
+                        id = item.id,
+                        title = item.title,
+                        username = login.username,
+                        password = login.password,
+                    ),
+                )
+            }
+            if (matches.size >= 10) break
+        }
+        matches
+    }
+
+    private fun urlHost(url: String): String? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return null
+        val candidate = if (trimmed.contains("://")) trimmed else "https://$trimmed"
+        return runCatching { Uri.parse(candidate).host?.lowercase() }.getOrNull()
+    }
+
+    // ---------------------------------------------------------------------
+    // Sync core (encrypted SQLite node + bundle exchange; transport is TBD)
+    // ---------------------------------------------------------------------
+
+    private fun ensureSyncSessionLocked(deviceName: String): SyncSession {
+        syncSession?.let { return it }
+        val active = requireSessionLocked()
+        val created = openSyncSession(
+            active,
+            syncDbFile.absolutePath,
+            deviceName.trim().ifEmpty { "Android-Gerät" },
+        )
+        syncSession = created
+        return created
+    }
+
+    suspend fun syncDeviceList(deviceName: String): List<DeviceEntryRecord> = lockedIo {
+        ensureSyncSessionLocked(deviceName).deviceList()
+    }
+
+    suspend fun syncExportBundle(deviceName: String): ByteArray = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureSyncSessionLocked(deviceName)
+        sync.publishVault(active)
+        sync.save()
+        sync.exportBundle()
+    }
+
+    suspend fun syncImportBundle(
+        deviceName: String,
+        bundleBytes: ByteArray,
+    ): ApplySyncSummary = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureSyncSessionLocked(deviceName)
+        sync.importBundle(bundleBytes)
+        val summary = sync.applyToVault(active)
+        sync.save()
+        persistLocked(active)
+        summary
+    }
+}

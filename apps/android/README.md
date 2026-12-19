@@ -1,0 +1,155 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Safeky Android (Alpha-Entwurf, M5)
+
+Native Android-App (Kotlin, Jetpack Compose, minSdk 26) auf Basis des
+gemeinsamen Rust-Cores und der UniFFI-Bindings aus
+[`crates/safeky-ffi`](../../crates/safeky-ffi/README.md). Der Vault bleibt
+vollständig lokal und offline; die App besitzt bewusst **keine
+INTERNET-Berechtigung**.
+
+## Voraussetzungen
+
+- JDK 17+ (AGP 9.5), Android SDK Platform 36 und Build-Tools 36.1.0
+- Rust 1.91+ mit Android-Targets:
+  `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`
+- Android NDK (r28+) und `cargo-ndk` (`cargo install cargo-ndk`) für die
+  nativen Bibliotheken
+- `ANDROID_HOME`/`ANDROID_SDK_ROOT` und `ANDROID_NDK_HOME` bzw. `NDK_HOME`
+  gesetzt (oder `local.properties` mit `sdk.dir`)
+
+## Bauen
+
+Die UniFFI-Kotlin-Bindings werden aus `crates/safeky-ffi` erzeugt (nicht
+eingecheckt, siehe `.gitignore`):
+
+```powershell
+cd apps/android
+powershell -ExecutionPolicy Bypass -File scripts/generate-bindings.ps1
+```
+
+Unter Linux/macOS: `./scripts/generate-bindings.sh`.
+
+Danach die nativen Bibliotheken für die Android-ABIs bauen:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1
+```
+
+Unter Linux/macOS: `./scripts/build-native.sh`. Die `.so`-Dateien landen unter
+`app/src/main/jniLibs/<abi>/libsafeky_ffi.so` und werden ebenfalls nicht
+eingecheckt.
+
+Debug-APK bauen:
+
+```powershell
+.\gradlew.bat assembleDebug
+```
+
+bzw. `./gradlew assembleDebug` (unter Linux/macOS ggf. vorher
+`chmod +x gradlew`). Für Geräte/Emulatoren: `adb install
+app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
+
+## Funktionen (Alpha-Stand)
+
+- **Onboarding & Entsperren:** Vault anlegen (Argon2id, Passphrase min. 12
+  Zeichen), einmalige Anzeige des Recovery-Codes mit Bestätigung, Entsperren
+  per Passphrase oder Recovery-Code, optionaler biometrischer Komfort-Unlock.
+- **Vault-UI (Compose, Deutsch):** Suche über Titel/Benutzername/URL/Tags,
+  Ordnerfilter und Ordner anlegen, Item-Liste, Detailansicht mit Anzeigen/
+  Kopieren von Benutzername/Passwort/URL/TOTP (Clipboard best effort nach 30 s
+  geleert), TOTP-Code mit Restzeit, Passwort-Historie; Login- und
+  Notiz-Editor (inkl. Ordnerzuordnung, Tags, TOTP als `otpauth://`-URI oder
+  Base32), Löschen mit Rückfrage.
+- **Lokaler Speicher:** Nur der verschlüsselte `.safeky`-Container
+  (`filesDir/vault.safeky`) wird atomar geschrieben; Sitzung, Schlüssel und
+  Klartext bleiben im Speicher. Android-Auto-Backup/Device-Transfer ist per
+  Manifest und Rules deaktiviert.
+- **Auto-Lock:** Hintergrund-Timeout (einstellbar 0/1/5/15/30/60 Minuten,
+  Standard 15; 0 = aus) über `ProcessLifecycleObserver`.
+- **Biometrie/Keystore:** AES-256-GCM-Schlüssel im Android Keystore mit
+  `setUserAuthenticationRequired(true)` und `BIOMETRIC_STRONG`; die
+  Master-Passphrase wird nach Biometrie-Bestätigung verschlüsselt abgelegt.
+  Passphrase-Fallback bleibt immer verfügbar. Deaktivieren, Passphrase-Wechsel
+  und Backup-Restore löschen Ciphertext und Keystore-Schlüssel.
+- **Backup/Restore (SAF):** Verschlüsselter `.safeky`-Export und -Restore über
+  den System-Dateiauswähler; Restore per Passphrase oder Recovery-Code,
+  ersetzt den lokalen Vault. Import aus Bitwarden JSON (optional
+  passwortgeschützt), CSV, KeePass KDBX (Passwort; Keyfile noch nicht
+  angebunden) und 1Password 1PUX mit Vorschau/Warnungen und optionalem
+  Import-Ordner. Klartext-Export (Bitwarden JSON/CSV) nur nach erneuter
+  Passphrase-Bestätigung.
+- **AutofillService:** Web-Formulare im Browser werden anhand exakter
+  Host-Übereinstimmung (`webDomain` == Host einer gespeicherten Login-URL,
+  Groß-/Kleinschreibung egal) mit Benutzername/Passwort gefüllt; Benutzername/
+  E-Mail- und Passwortfelder werden über `autofillHints` erkannt. Bei
+  gesperrtem Vault werden keine Datensätze angeboten; maximal 10 Vorschläge.
+  Speichern per Autofill ist noch nicht implementiert.
+- **Sync-Kern (Beta):** Geräteliste anzeigen, Vault in den verschlüsselten
+  SQLite-Store veröffentlichen und signierte/verschlüsselte Sync-Bundles per
+  SAF exportieren/importieren (übernimmt aufgelöste Items/Ordner/Anhänge in
+  den Vault).
+- **Darstellung:** Vier lokale Farbschemata (Hell, Dunkel, System, Hoher
+  Kontrast) über gemeinsame Compose-Farbrollen.
+
+## Sicherheits- und Entwurfsgrenzen (bewusst offen)
+
+- **Kein P2P-Transport über FFI:** `safeky-p2p-iroh` (QUIC/mDNS/Relays,
+  Pairing-Aushandlung, QR-/SAS-Flow, Cross-NAT) ist nicht angebunden. Sync ist
+  daher nur manueller Bundle-Austausch; Gerätewiderruf/Epochenrotation und
+  Konfliktlöse-UI sind noch nicht ausgebaut.
+- **Kein CredentialProviderService/Passkey-Provider:** Android-14-Credential-
+  Manager, Passkey-Erstellung/-Anmeldung (ES256) und Passkey-Verwaltungs-UI
+  fehlen; die FFI-Schicht hat derzeit keine WebAuthn-/Signier-Bindings.
+- **Anhänge:** FFI unterstützt verschlüsselte Anhänge; die Android-UI zeigt nur
+  die Anzahl, Hinzufügen/Herunterladen fehlt noch.
+- **Karten/Identitäten:** FFI unterstützt sie; die Android-UI unterstützt
+  derzeit Login und sichere Notiz (importierte Karten/Identitäten werden
+  angezeigt, aber nicht bearbeitet).
+- **Ordner:** Anlegen, Filtern und Zuordnen funktioniert; Umbenennen,
+  Verschieben und Löschen in der UI fehlen noch.
+- **KDBX-Keyfile und verschlüsselte Bitwarden-Exporte mit Kontoschlüssel**
+  werden nicht unterstützt (klare Fehlermeldung).
+- **Biometrie:** Komfortfunktion; ein kompromittiertes Gerät oder Root kann
+  den App-Prozess angreifen. Kein biometrisches Unlock ohne vorherige
+  Einrichtung; keine Hardware-Key-/PRF-Unterstützung.
+- **Autofill:** Nur Browser-Webformulare mit `webDomain`, keine nativen Apps,
+  keine Shadow-DOM-/Cross-Origin-Iframe-Formulare, keine Speichern-Vorschläge.
+  Android liefert keinen Scheme/Port, daher Host- statt vollständiger
+  Origin-Prüfung.
+- **Keine automatisierten Tests:** Unit-/Instrumentationstests (Compose-UI,
+  Autofill-Parsing, Keystore) und echte Geräte-/Emulator-Smoke-Tests stehen
+  noch aus; die FFI-Logik selbst ist in `crates/safeky-ffi` getestet.
+- **Kein externes Audit:** Alpha-Entwurf; Restrisiken siehe
+  [`docs/reviews/2026-12-19-internal-deep-review.md`](../../docs/reviews/2026-12-19-internal-deep-review.md).
+
+## Verifikation (Windows 11, 19. Dezember 2026)
+
+- `scripts/generate-bindings.ps1` → Kotlin-Bindings erzeugt (UniFFI 0.33,
+  `java_8_compatible` über [`crates/safeky-ffi/uniffi.toml`](../../crates/safeky-ffi/uniffi.toml)
+  für Android API 26+ ohne `java.lang.ref.Cleaner`-Abhängigkeit).
+- `scripts/build-native.ps1` mit NDK 28.2.13676358 und cargo-ndk 4.1.2 →
+  `libsafeky_ffi.so` für `arm64-v8a`, `armeabi-v7a` und `x86_64` gebaut.
+- `.\gradlew.bat assembleDebug lintDebug` (Gradle 9.6.0, AGP 9.5.3, JDK 25) →
+  `BUILD SUCCESSFUL`, Lint ohne Fehler (nur Versions-/Stilhinweise).
+- APK `app/build/outputs/apk/debug/app-debug.apk` (ca. 28 MB) enthält
+  `libsafeky_ffi.so` für alle drei ABIs sowie JNA; `aapt2 dump permissions`
+  bestätigt nur `USE_BIOMETRIC`/`USE_FINGERPRINT` (plus AndroidX-internes
+  Permission), **kein `INTERNET`**.
+- **Offen:** Installation/Start auf Emulator oder Gerät (kein Emulator/Gerät in
+  dieser Umgebung), UI-/Autofill-/Biometrie-Smoke-Tests, Release-Signierung.
+
+## Struktur
+
+- `app/src/main/java/org/safeky/android/MainActivity.kt` – Einstieg, Navigation,
+  Recovery-Code-Dialog.
+- `data/VaultRepository.kt` – FFI-Sitzungen, atomare Container-Speicherung,
+  Auto-Lock-nahe Vault-Operationen, Import/Export, Sync-Bundles.
+- `data/AppSettings.kt` – lokale Einstellungen (Theme, Auto-Lock, Gerätename,
+  Biometrie-Flag).
+- `crypto/BiometricUnlock.kt` – Keystore-Schlüssel und BiometricPrompt.
+- `autofill/SafekyAutofillService.kt` – AutofillService mit
+  `AssistStructure`-Parsing.
+- `ui/` – Compose-Screens (`LockScreen`, `VaultScreens`, `SettingsScreens`),
+  Theme, Clipboard-Helfer.
+- `scripts/` – Bindings-Generierung und cargo-ndk-Build.

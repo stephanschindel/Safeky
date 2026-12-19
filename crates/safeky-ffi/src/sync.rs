@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! UniFFI bindings for the P2P sync core (`safeky-p2p`) and its encrypted
+//! SQLite store.
+//!
+//! This layer exposes device identity creation/persistence, signed device
+//! lists, pairing offer/SAS helpers, causal item/folder documents and signed,
+//! encrypted sync bundles. The network transport (`safeky-p2p-iroh`) is not
+//! wired through FFI yet; callers can exchange bundle bytes through any
+//! out-of-band transport or a later transport binding.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use safeky_model::AttachmentId;
+use safeky_p2p::{
+    DeviceIdentity, DeviceStatus, PairingOffer, SyncNode, pairing_offer_commitment, pairing_sas,
+};
+use rusqlite::Connection;
+
+use crate::convert::{
+    folder_from_record, folder_to_record, hex_encode, i64_to_u64, item_from_record, item_to_record,
+    now_secs, parse_folder_id, parse_item_id, u64_to_i64, usize_to_u32,
+};
+use crate::error::FfiError;
+use crate::records::{
+    ApplySyncSummary, DeviceEntryRecord, FolderConflictRecord, FolderRecord, ItemConflictRecord,
+    ItemRecord, PairingOfferInfo,
+};
+use crate::vault::VaultSession;
+
+struct SyncState {
+    conn: Connection,
+    node: SyncNode,
+}
+
+/// Open (or create) an encrypted SQLite sync store for an unlocked vault.
+///
+/// The first call on an empty store generates the device identity inside the
+/// database (encrypted with keys derived from the vault keys). RootKey and
+/// VaultKey are never written to the store. The vault epoch must match the
+/// stored epoch; reopen the session after an epoch rotation.
+#[uniffi::export]
+pub fn open_sync_session(
+    vault: Arc<VaultSession>,
+    db_path: String,
+    device_name: String,
+) -> Result<Arc<SyncSession>, FfiError> {
+    let keys = vault.sync_keys_snapshot()?;
+    let mut conn =
+        Connection::open(&db_path).map_err(|_| FfiError::io("could not open sync store"))?;
+    let initialised = sync_store_has_format(&conn)?;
+    let node = if initialised {
+        SyncNode::load_sqlite(&mut conn, keys.root_key(), keys.vault_key())?
+    } else {
+        let identity = DeviceIdentity::generate()?;
+        let node = SyncNode::new_named(
+            identity,
+            &device_name,
+            keys.root_key().clone(),
+            keys.vault_key().clone(),
+            keys.vault_id().to_bytes(),
+            keys.epoch(),
+        )?;
+        node.save_sqlite(&mut conn)?;
+        node
+    };
+    if node.vault_id() != keys.vault_id().to_bytes() {
+        return Err(FfiError::sync(
+            "sync store belongs to a different vault than the unlocked vault",
+        ));
+    }
+    if node.epoch() != keys.epoch() {
+        return Err(FfiError::sync(
+            "sync store epoch does not match the unlocked vault; reopen after epoch rotation",
+        ));
+    }
+    Ok(Arc::new(SyncSession {
+        inner: Mutex::new(SyncState { conn, node }),
+    }))
+}
+
+fn sync_store_has_format(conn: &Connection) -> Result<bool, FfiError> {
+    let meta_exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if meta_exists == 0 {
+        return Ok(false);
+    }
+    let has_format: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'format')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(has_format != 0)
+}
+
+/// Pairing helpers that operate on serialized signed offers.
+#[uniffi::export]
+pub fn inspect_pairing_offer(offer_bytes: Vec<u8>) -> Result<PairingOfferInfo, FfiError> {
+    let offer = PairingOffer::from_bytes(&offer_bytes)?;
+    Ok(PairingOfferInfo {
+        device_id: hex_encode(&offer.identity.device_id()),
+        device_name: offer.device_name.clone(),
+        expires_at: u64_to_i64(offer.expires_at, "offer.expires_at")?,
+        relay_hints: offer.relay_hints.clone(),
+    })
+}
+
+/// Compute the 8-digit SAS for two serialized pairing offers. Both offers are
+/// verified before deriving the code.
+#[uniffi::export]
+pub fn pairing_sas_from_offers(
+    inviter_offer: Vec<u8>,
+    joiner_offer: Vec<u8>,
+) -> Result<String, FfiError> {
+    let inviter = PairingOffer::from_bytes(&inviter_offer)?;
+    let joiner = PairingOffer::from_bytes(&joiner_offer)?;
+    Ok(pairing_sas(&inviter, &joiner)?)
+}
+
+/// Compute the commitment hash of a serialized pairing offer.
+#[uniffi::export]
+pub fn pairing_offer_commitment_from_offer(offer: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+    let offer = PairingOffer::from_bytes(&offer)?;
+    Ok(pairing_offer_commitment(&offer)?.to_vec())
+}
+
+/// In-memory sync node bound to an encrypted SQLite store.
+#[derive(uniffi::Object)]
+pub struct SyncSession {
+    inner: Mutex<SyncState>,
+}
+
+impl SyncSession {
+    fn lock(&self) -> Result<MutexGuard<'_, SyncState>, FfiError> {
+        self.inner
+            .lock()
+            .map_err(|_| FfiError::internal("sync state is unavailable"))
+    }
+}
+
+#[uniffi::export]
+impl SyncSession {
+    pub fn device_id(&self) -> Result<String, FfiError> {
+        let state = self.lock()?;
+        Ok(hex_encode(&state.node.device_id()))
+    }
+
+    pub fn vault_id(&self) -> Result<String, FfiError> {
+        let state = self.lock()?;
+        Ok(hex_encode(&state.node.vault_id()))
+    }
+
+    pub fn epoch(&self) -> Result<i64, FfiError> {
+        let state = self.lock()?;
+        u64_to_i64(state.node.epoch(), "epoch")
+    }
+
+    pub fn device_list_revision(&self) -> Result<i64, FfiError> {
+        let state = self.lock()?;
+        u64_to_i64(state.node.device_list().revision(), "revision")
+    }
+
+    pub fn device_list(&self) -> Result<Vec<DeviceEntryRecord>, FfiError> {
+        let state = self.lock()?;
+        let local = state.node.device_id();
+        state
+            .node
+            .device_list()
+            .entries()
+            .map(|entry| {
+                Ok(DeviceEntryRecord {
+                    device_id: hex_encode(&entry.identity.device_id()),
+                    name: entry.name.clone(),
+                    active: entry.status == DeviceStatus::Active,
+                    is_local: entry.identity.device_id() == local,
+                    added_revision: u64_to_i64(entry.added_revision, "added_revision")?,
+                    revoked_revision: entry
+                        .revoked_revision
+                        .map(|value| u64_to_i64(value, "revoked_revision"))
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Persist the complete node state atomically to the encrypted SQLite
+    /// store.
+    pub fn save(&self) -> Result<(), FfiError> {
+        let mut state = self.lock()?;
+        let SyncState { conn, node } = &mut *state;
+        node.save_sqlite(conn)?;
+        Ok(())
+    }
+
+    /// Insert or update a real vault item as causal field documents.
+    pub fn set_item(&self, item: ItemRecord) -> Result<(), FfiError> {
+        let item = item_from_record(&item)?;
+        let mut state = self.lock()?;
+        state.node.set_item(&item)?;
+        Ok(())
+    }
+
+    /// Mark an item as deleted (tombstone).
+    pub fn delete_item(&self, item_id: String) -> Result<(), FfiError> {
+        let id = parse_item_id(&item_id)?.to_bytes();
+        let mut state = self.lock()?;
+        state.node.delete_item(&id)?;
+        Ok(())
+    }
+
+    /// Insert or update folder metadata as a causal document.
+    pub fn set_folder(&self, folder: FolderRecord) -> Result<(), FfiError> {
+        let folder = folder_from_record(&folder)?;
+        let mut state = self.lock()?;
+        state.node.set_folder(&folder)?;
+        Ok(())
+    }
+
+    /// Mark a folder as deleted (tombstone).
+    pub fn delete_folder(&self, folder_id: String) -> Result<(), FfiError> {
+        let id = parse_folder_id(&folder_id)?.to_bytes();
+        let mut state = self.lock()?;
+        state.node.delete_folder(&id)?;
+        Ok(())
+    }
+
+    /// Materialize all non-deleted items. Fails while conflicts are unresolved.
+    pub fn resolved_items(&self) -> Result<Vec<ItemRecord>, FfiError> {
+        let state = self.lock()?;
+        let items = state.node.resolved_items()?;
+        items.iter().map(item_to_record).collect()
+    }
+
+    /// Materialize all non-deleted folders. Fails while conflicts are unresolved.
+    pub fn resolved_folders(&self) -> Result<Vec<FolderRecord>, FfiError> {
+        let state = self.lock()?;
+        let folders = state.node.resolved_folders()?;
+        Ok(folders.iter().map(folder_to_record).collect())
+    }
+
+    /// Unresolved item field/lifecycle conflicts.
+    pub fn item_conflicts(&self) -> Result<Vec<ItemConflictRecord>, FfiError> {
+        let state = self.lock()?;
+        let ids: Vec<[u8; 16]> = state.node.item_ids().copied().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let fields = state.node.item_conflicts(&id)?;
+            if !fields.is_empty() {
+                out.push(ItemConflictRecord {
+                    item_id: hex_encode(&id),
+                    fields,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unresolved folder conflicts.
+    pub fn folder_conflicts(&self) -> Result<Vec<FolderConflictRecord>, FfiError> {
+        let state = self.lock()?;
+        let ids: Vec<[u8; 16]> = state.node.folder_ids().copied().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let fields = state.node.folder_conflicts(&id)?;
+            if !fields.is_empty() {
+                out.push(FolderConflictRecord {
+                    folder_id: hex_encode(&id),
+                    fields,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copy the unlocked vault's current items, folders and attachment blobs
+    /// into this sync node (including tombstones for removed entries). The
+    /// vault must be in the same vault and epoch as this node.
+    pub fn publish_vault(&self, vault: Arc<VaultSession>) -> Result<(), FfiError> {
+        let (vault_id, epoch, items, folders, attachments) = {
+            let unlocked = vault.lock()?;
+            (
+                hex_encode(unlocked.vault_id().as_bytes()),
+                unlocked.epoch(),
+                unlocked.items().cloned().collect::<Vec<_>>(),
+                unlocked.folders().cloned().collect::<Vec<_>>(),
+                unlocked
+                    .attachments()
+                    .map(|(id, blob)| (*id, blob.to_vec()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut state = self.lock()?;
+        if hex_encode(&state.node.vault_id()) != vault_id || state.node.epoch() != epoch {
+            return Err(FfiError::sync(
+                "vault id or epoch does not match the sync node",
+            ));
+        }
+
+        let live_items: BTreeSet<[u8; 16]> = items.iter().map(|item| item.id.to_bytes()).collect();
+        for item in &items {
+            state.node.set_item(item)?;
+        }
+        let existing_item_ids: Vec<[u8; 16]> = state.node.item_ids().copied().collect();
+        for id in existing_item_ids {
+            if !live_items.contains(&id) {
+                let active = state.node.item(&id).is_some_and(|doc| doc.is_active());
+                if active {
+                    state.node.delete_item(&id)?;
+                }
+            }
+        }
+
+        let live_folders: BTreeSet<[u8; 16]> =
+            folders.iter().map(|folder| folder.id.to_bytes()).collect();
+        for folder in &folders {
+            state.node.set_folder(folder)?;
+        }
+        let existing_folder_ids: Vec<[u8; 16]> = state.node.folder_ids().copied().collect();
+        for id in existing_folder_ids {
+            if !live_folders.contains(&id) {
+                let active = state.node.folder(&id).is_some_and(|doc| doc.is_active());
+                if active {
+                    state.node.delete_folder(&id)?;
+                }
+            }
+        }
+
+        let live_attachments: BTreeSet<[u8; 16]> =
+            attachments.iter().map(|(id, _)| id.to_bytes()).collect();
+        for (id, bytes) in &attachments {
+            state.node.set_attachment(id.to_bytes(), bytes.clone())?;
+        }
+        let existing_attachment_ids: Vec<[u8; 16]> = state.node.attachment_ids().copied().collect();
+        for id in existing_attachment_ids {
+            if !live_attachments.contains(&id) {
+                state.node.remove_attachment(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the unlocked vault's items, folders and attachment blobs with
+    /// the resolved sync state. Fails before changing the vault when conflicts
+    /// are unresolved or the epoch does not match.
+    pub fn apply_to_vault(&self, vault: Arc<VaultSession>) -> Result<ApplySyncSummary, FfiError> {
+        let (vault_id, epoch, items, folders, attachments) = {
+            let state = self.lock()?;
+            let items = state.node.resolved_items()?;
+            let folders = state.node.resolved_folders()?;
+            let attachments = state
+                .node
+                .attachment_ids()
+                .filter_map(|id| {
+                    state
+                        .node
+                        .attachment(id)
+                        .map(|bytes| (AttachmentId::from_bytes(*id), bytes.to_vec()))
+                })
+                .collect::<Vec<_>>();
+            (
+                hex_encode(&state.node.vault_id()),
+                state.node.epoch(),
+                items,
+                folders,
+                attachments,
+            )
+        };
+        let mut unlocked = vault.lock()?;
+        if hex_encode(unlocked.vault_id().as_bytes()) != vault_id || unlocked.epoch() != epoch {
+            return Err(FfiError::sync(
+                "vault id or epoch does not match the sync node",
+            ));
+        }
+        let old_folders: Vec<safeky_model::Folder> = unlocked.folders().cloned().collect();
+        let old_items: Vec<safeky_model::Item> = unlocked.items().cloned().collect();
+        unlocked.replace_folders(folders.clone())?;
+        if let Err(error) = unlocked.replace_items(items.clone()) {
+            let _ = unlocked.replace_folders(old_folders);
+            return Err(error.into());
+        }
+        if let Err(error) = unlocked.replace_attachments(attachments.clone()) {
+            let _ = unlocked.replace_folders(old_folders);
+            let _ = unlocked.replace_items(old_items);
+            return Err(error.into());
+        }
+        Ok(ApplySyncSummary {
+            item_count: usize_to_u32(items.len(), "item count")?,
+            folder_count: usize_to_u32(folders.len(), "folder count")?,
+            attachment_count: usize_to_u32(attachments.len(), "attachment count")?,
+        })
+    }
+
+    /// Export a signed, encrypted sync bundle for all local records.
+    pub fn export_bundle(&self) -> Result<Vec<u8>, FfiError> {
+        let state = self.lock()?;
+        Ok(state.node.export_bundle()?)
+    }
+
+    /// Verify and merge a signed sync bundle from an active peer. Returns the
+    /// number of imported records.
+    pub fn import_bundle(&self, bundle_bytes: Vec<u8>) -> Result<u32, FfiError> {
+        let mut state = self.lock()?;
+        let imported = state.node.import_bundle_from_peer(&bundle_bytes)?;
+        usize_to_u32(imported, "imported record count")
+    }
+
+    /// Create a signed pairing offer for this device.
+    pub fn create_pairing_offer(
+        &self,
+        expires_at: Option<i64>,
+        relay_hints: Vec<String>,
+    ) -> Result<Vec<u8>, FfiError> {
+        let expires_at = match expires_at {
+            Some(value) => i64_to_u64(value, "expires_at")?,
+            None => now_secs().saturating_add(600),
+        };
+        let state = self.lock()?;
+        let offer = state.node.create_pairing_offer(expires_at, relay_hints)?;
+        Ok(offer.to_bytes()?)
+    }
+
+    /// Accept a joiner's offer as the inviter: adds the joiner to the signed
+    /// device list and returns the serialized pairing bundle addressed to the
+    /// joiner. Save the session afterwards.
+    pub fn accept_joiner(
+        &self,
+        inviter_offer: Vec<u8>,
+        joiner_offer: Vec<u8>,
+    ) -> Result<Vec<u8>, FfiError> {
+        let inviter = PairingOffer::from_bytes(&inviter_offer)?;
+        let joiner = PairingOffer::from_bytes(&joiner_offer)?;
+        let mut state = self.lock()?;
+        let bundle = state.node.accept_joiner(&inviter, &joiner)?;
+        Ok(bundle.to_bytes()?)
+    }
+}

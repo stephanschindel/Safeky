@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <color name="ic_launcher_background">#0B3D3A</color>
+    <color name="autofill_background">#FFFFFFFF</color>
+    <color name="autofill_title">#FF111111</color>
+    <color name="autofill_subtitle">#FF555555</color>
+</resources>

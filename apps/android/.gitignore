@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+
+# Generated from crates/safeky-ffi (see scripts/generate-bindings.*)
+app/src/main/java/uniffi/
+
+# Cross-compiled native libraries (see scripts/build-native.*)
+app/src/main/jniLibs/

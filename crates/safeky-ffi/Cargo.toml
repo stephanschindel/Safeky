@@ -1,0 +1,31 @@
+[package]
+name = "safeky-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "safeky_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["uniffi/cli"]
+
+[dependencies]
+safeky-crypto = { path = "../safeky-crypto" }
+safeky-export = { path = "../safeky-export" }
+safeky-import = { path = "../safeky-import" }
+safeky-model = { path = "../safeky-model" }
+safeky-otp = { path = "../safeky-otp" }
+safeky-p2p = { path = "../safeky-p2p" }
+safeky-vault = { path = "../safeky-vault" }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+uniffi = { version = "0.33.0" }

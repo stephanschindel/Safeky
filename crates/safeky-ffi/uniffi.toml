@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Kotlin bindings use the JNA cleaner and Java-8-compatible reachability
+# workaround so they run on Android API 26+ (java.lang.ref.Cleaner is API 33+).
+[bindings.kotlin]
+java_8_compatible = true
