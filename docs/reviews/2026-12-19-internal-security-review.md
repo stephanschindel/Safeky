@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Safeky – Internes Sicherheits- und Protokollreview (Vorprüfung zum externen Audit)
+# Safeky – Internes Sicherheits- und Protokollreview
 
-- **Status:** Interner Vorab-Review; **kein unabhängiges Audit**; Findings F-01–F-16 behoben bzw. als Trust-Boundary-Präzisierung umgesetzt, F-17 als Info bewusst akzeptiert
+- **Status:** Interner Review; **kein unabhängiges Audit** (externes Audit bewusst nicht beauftragt, Entscheidung vom 19. Dezember 2026); Findings F-01–F-16 behoben bzw. als Trust-Boundary-Präzisierung umgesetzt, F-17 als Info bewusst akzeptiert; vertiefte Folgeprüfung in [`2026-12-19-internal-deep-review.md`](2026-12-19-internal-deep-review.md)
 - **Datum:** 19. Dezember 2026
 - **Gegenstand:** Arbeitsstand auf Basis Commit `1619ca3` inklusive der uncommitteten M2-/M1-Arbeiten (Import, Vault-Attachments, Sync-Ordner/Anhänge, Golden Vectors, Backup-Drill)
 - **Bezug:** [`crypto-spec.md`](../crypto-spec.md), [`sync-protocol.md`](../sync-protocol.md), [`vault-format.md`](../vault-format.md), [`threat-model.md`](../threat-model.md), [`ROADMAP.md`](../ROADMAP.md)
 
-> **Einordnung:** Dieses Review ist eine interne, KI-gestützte Code- und Spezifikationsprüfung. Es ersetzt weder ein unabhängiges Krypto-/Protokoll-Audit noch eine formale Verifikation, Side-Channel-Messungen oder eine Prüfung der enthaltenen Krypto-Bibliotheken (`ml-kem`, `ml-dsa`, `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `argon2`). Der Format-Freeze darf erst nach Behebung der High-/Medium-Findings und externem Review erfolgen.
+> **Einordnung:** Dieses Review ist eine interne, KI-gestützte Code- und Spezifikationsprüfung. Es ersetzt kein unabhängiges Krypto-/Protokoll-Audit und keine formale Verifikation, Side-Channel-Messungen oder eine Prüfung der enthaltenen Krypto-Bibliotheken (`ml-kem`, `ml-dsa`, `ed25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `argon2`). Ein externes Audit wird bewusst nicht beauftragt; die verbleibenden Risiken werden akzeptiert und in der [Tiefenprüfung](2026-12-19-internal-deep-review.md) dokumentiert. Der Format-Freeze erfolgt auf Basis der internen Prüfung nach Behebung der High-/Medium-Findings.
 
 ## 1. Umfang und Methode
 
@@ -26,7 +26,7 @@ Methode: manuelles Threat-/Datenfluss-Review, Abgleich Spezifikation gegen Imple
 
 ## 2. Gesamtergebnis
 
-**Urteil: Noch nicht bereit für Format-Freeze oder externes Audit als „sauber“.** Die Grundarchitektur ist konservativ (kanonisches CBOR, AEAD mit frischen Nonces, getrennte Zwecke, hybride Signaturen ohne Fallback, signierte monotone Geräteliste). Es wurden jedoch **2 High-, 8 Medium- und 6 Low-Findings** identifiziert, überwiegend im Pairing-/Sync-Protokoll und in Integritäts-/Ressourcengrenzen.
+**Urteil: Zum Zeitpunkt dieses Reviews noch nicht bereit für Format-Freeze oder ein externes Audit als „sauber“.** Die Grundarchitektur ist konservativ (kanonisches CBOR, AEAD mit frischen Nonces, getrennte Zwecke, hybride Signaturen ohne Fallback, signierte monotone Geräteliste). Es wurden **2 High-, 8 Medium- und 6 Low-Findings** identifiziert, überwiegend im Pairing-/Sync-Protokoll und in Integritäts-/Ressourcengrenzen. Die Findings F-01–F-16 wurden behoben (siehe § 6); die vertiefte Folgeprüfung und die bewusste Entscheidung gegen ein externes Audit stehen in [`2026-12-19-internal-deep-review.md`](2026-12-19-internal-deep-review.md).
 
 | ID | Schwere | Kurztitel |
 |---|---|---|
@@ -237,13 +237,13 @@ Methode: manuelles Threat-/Datenfluss-Review, Abgleich Spezifikation gegen Imple
 - **Import:** Bitwarden-EncString prüft HMAC-SHA256 vor AES-CBC-Entschlüsselung (kein Padding-Oracle); KDF-Parameter begrenzt; 1PUX-Größenlimits und kein Pfad-Extrahieren; Importer behandeln Eingaben als untrusted; Parser-Robustheitstests.
 - **Desktop:** strikte CSP, keine externen Ressourcen, nur `core:default`-Capability, native Dateidialoge im Rust-Host; keine Vault-Schlüssel in `settings.json`/`sync.db`; Tray-Fehlerlogging ohne Vault-Inhalte; Debug-Ausgaben von Modell-/Detailtypen redigieren Klartext/Geheimnisse.
 
-## 5. Empfohlene Reihenfolge bis zum externen Audit
+## 5. Empfohlene Reihenfolge (Stand der Behebung)
 
-1. **F-01 und F-02 beheben** (Pairing-Bindung + Commitment-Reveal) und Negativtests ergänzen; danach Pairing-Format versionieren.
-2. **F-03/F-04/F-05 beheben** (atomarer Epoch-Rollback, authentisierte Sync-Antwort/Peer-Lernen, Rollback-Schutz Sync-Store).
-3. **F-06/F-07/F-08/F-09/F-10 beheben** (Container-Manifest, Blob-Größen/Streaming, Importbudgets, atomare Dateischreibweise/Rechte, Zeroize-Hygiene).
-4. **F-11 bis F-16** im Zuge der Format-/Spec-Bereinigung schließen; `crypto-spec.md`, `sync-protocol.md`, `vault-format.md` und Golden Vectors aktualisieren.
-5. Danach **unabhängiges externes Krypto-/Protokoll-Review** beauftragen; erst nach dessen Abschluss Format-Freeze und M4/WASM-Vorbereitung.
+1. **F-01 und F-02 beheben** (Pairing-Bindung + Commitment-Reveal) und Negativtests ergänzen; danach Pairing-Format versionieren. – **Erledigt.**
+2. **F-03/F-04/F-05 beheben** (atomarer Epoch-Rollback, authentisierte Sync-Antwort/Peer-Lernen, Rollback-Schutz Sync-Store). – **Erledigt.**
+3. **F-06/F-07/F-08/F-09/F-10 beheben** (Container-Manifest, Blob-Größen/Streaming, Importbudgets, atomare Dateischreibweise/Rechte, Zeroize-Hygiene). – **Erledigt.**
+4. **F-11 bis F-16** im Zuge der Format-/Spec-Bereinigung schließen; `crypto-spec.md`, `sync-protocol.md`, `vault-format.md` und Golden Vectors aktualisieren. – **Erledigt.**
+5. ~~Unabhängiges externes Krypto-/Protokoll-Review beauftragen~~ – **Entscheidung vom 19. Dezember 2026: kein externes Audit; stattdessen interne/KI-gestützte Tiefenprüfung ([`2026-12-19-internal-deep-review.md`](2026-12-19-internal-deep-review.md)) und dokumentiertes Restrisiko; danach interner Format-Freeze und M4/WASM-Vorbereitung.**
 
 ## 6. Behebungsstand (19. Dezember 2026)
 
@@ -267,12 +267,12 @@ Methode: manuelles Threat-/Datenfluss-Review, Abgleich Spezifikation gegen Imple
 | F-16 | Behoben (Trust-Boundary geklärt) | `prune_tombstones` ist als ausdrücklich vertrauensabhängige, nicht automatisch aufgerufene Funktion dokumentiert; Threat Model präzisiert: aktive gepaarte Geräte werden für Peer-Kontexte als ehrlich angenommen, Produktionspfade bereinigen nicht automatisch. |
 | F-17 | Info / akzeptiert | Transport-Schlüssel in `settings.json` bleibt dokumentiertes Restrisiko (keine Vault-Entschlüsselung; Endpoint-Impersonation/DoS denkbar). |
 
-> **Hinweis:** Der externe, unabhängige Krypto-/Protokoll-Audit bleibt ausstehend; die Behebung ersetzt keine externe Prüfung und keinen Format-Freeze.
+> **Hinweis:** Ein externes, unabhängiges Krypto-/Protokoll-Audit wurde bewusst nicht beauftragt (Entscheidung vom 19. Dezember 2026). Die Behebung der Findings, die vertiefte interne Tiefenprüfung und das akzeptierte Restrisiko sind in [`2026-12-19-internal-deep-review.md`](2026-12-19-internal-deep-review.md) dokumentiert; sie ersetzen keine unabhängige Prüfung.
 
 ## 7. Grenzen dieses Reviews
 
-- Keine unabhängige kryptografische Analyse der Hybrid-Kombiner gegen X-Wing/HPKE-Standards; nur Konsistenzprüfung gegen die eigene Spezifikation.
-- Keine Prüfung der Implementierungen in `ml-kem`/`ml-dsa`/`ed25519-dalek`/`x25519-dalek` auf Side Channels oder FIPS-203/204-Konformität; `ml-kem` ist laut eigenem Hinweis nicht unabhängig auditiert.
+- Keine unabhängige kryptografische Analyse der Hybrid-Kombiner gegen X-Wing/HPKE-Standards; nur Konsistenzprüfung gegen die eigene Spezifikation. Die vertiefte Einordnung (inkl. ACVP-KATs und Referenzvektoren) steht in [`2026-12-19-internal-deep-review.md`](2026-12-19-internal-deep-review.md).
+- Keine Prüfung der Implementierungen in `ml-kem`/`ml-dsa`/`ed25519-dalek`/`x25519-dalek` auf Side Channels oder FIPS-203/204-Konformität; `ml-kem` ist laut eigenem Hinweis nicht unabhängig auditiert (die Tiefenprüfung ergänzt ACVP-KATs, keine Zertifizierung).
 - Keine dynamische Netzwerk-/Cross-NAT-/Relay-/WebView-Penetrationsprüfung; keine Browser-/Android-/Passkey-Provider-Prüfung (noch nicht implementiert).
 - Keine vollständige STRIDE-Analyse aller künftigen Plattformen (M4–M7) und keine Lieferketten-/Build-Reproduzierbarkeitsprüfung.
-- Die Bewertung basiert auf dem Code- und Doku-Stand vom 19. Dezember 2026; nach Änderungen ist ein erneutes Review erforderlich.
+- Die Bewertung basiert auf dem Code- und Doku-Stand vom 19. Dezember 2026; nach Änderungen ist ein erneutes Review erforderlich. Die Entscheidung gegen ein externes Audit und die daraus folgenden Restrisiken sind bewusst akzeptiert.

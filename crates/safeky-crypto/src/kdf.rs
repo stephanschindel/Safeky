@@ -231,4 +231,40 @@ mod tests {
         assert!(salt_from_slice(&[0u8; SALT_LEN - 1]).is_err());
         assert!(salt_from_slice(&[0u8; SALT_LEN + 1]).is_err());
     }
+
+    #[test]
+    fn argon2id_reference_known_answer() {
+        use crate::test_support::hex_decode;
+
+        // Generated with argon2-cffi 25.1.0 (reference Argon2 C implementation):
+        // Argon2id v1.3, m=8192 KiB, t=2, p=1, salt=00..0f.
+        let params = Argon2Params::new(8192, 2, 1).unwrap();
+        let salt: [u8; SALT_LEN] = (0u8..16).collect::<Vec<_>>().try_into().unwrap();
+        let key =
+            derive_key_from_passphrase(b"correct horse battery staple", &salt, &params).unwrap();
+        assert_eq!(
+            key.as_bytes().as_slice(),
+            hex_decode("a891dd91a3d123add6ea78ceedcc94a7f1dc1e4ca480e57e6f240a113662ea2f")
+        );
+    }
+
+    #[test]
+    fn hkdf_sha512_known_answer() {
+        use crate::test_support::hex_decode;
+
+        // Independent reference computation (HMAC-SHA-512 HKDF per RFC 5869).
+        let ikm = [0x0bu8; 22];
+        let salt: Vec<u8> = (0u8..0x0d).collect();
+        let info: Vec<u8> = (0xf0u8..0xfa).collect();
+        let expected = hex_decode(
+            "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb",
+        );
+
+        let key = derive_key_hkdf(&ikm, Some(&salt), &info).unwrap();
+        assert_eq!(key.as_bytes().as_slice(), &expected[..32]);
+
+        let mut out = [0u8; 42];
+        hkdf_expand(&ikm, Some(&salt), &info, &mut out).unwrap();
+        assert_eq!(out.as_slice(), expected.as_slice());
+    }
 }

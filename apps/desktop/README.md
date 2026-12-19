@@ -2,7 +2,7 @@
 
 # Safeky Desktop (Tauri 2, Alpha-Entwurf)
 
-Native Desktop-Shell für Windows, macOS und Linux mit gemeinsamem Rust-Core, Pairing-UI, Sync-Verwaltung und Tray-Agent. Die App ist ein früher Alpha-Entwurf (M2/M3): Krypto und Protokoll sind nicht extern auditiert, Passkey-Provider/MSIX und die plattformabhängigen Smoke-Tests stehen noch aus.
+Native Desktop-Shell für Windows, macOS und Linux mit gemeinsamem Rust-Core, Pairing-UI, Sync-Verwaltung und Tray-Agent. Die App ist ein früher Alpha-Entwurf (M2/M3): Ein externes Audit wurde bewusst nicht beauftragt (interne/KI-gestützte Prüfung, Restrisiko dokumentiert in [`docs/reviews/2026-12-19-internal-deep-review.md`](../../docs/reviews/2026-12-19-internal-deep-review.md)); Passkey-Provider/MSIX und die plattformabhängigen Smoke-Tests stehen noch aus.
 
 ## Starten und bauen
 
@@ -54,7 +54,7 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 
 ## Sicherheits- und Entwurfsgrenzen
 
-- Keine Produktionsreife: Krypto/Protokoll sind Entwurf und nicht extern auditiert; Argon2id wird auf 64 MiB Basis mit kalibrierten Zeitkosten (3..16) verwendet. Die Findings des internen Vorab-Reviews sind adressiert; das externe Audit steht aus.
+- Keine Produktionsreife: Krypto/Protokoll sind Entwurf; ein externes Audit wurde bewusst nicht beauftragt. Argon2id wird auf 64 MiB Basis mit kalibrierten Zeitkosten (3..16) verwendet. Die Findings des internen Reviews sind adressiert; die vertiefte interne Tiefenprüfung ist in [`docs/reviews/2026-12-19-internal-deep-review.md`](../../docs/reviews/2026-12-19-internal-deep-review.md) dokumentiert (Restrisiko akzeptiert).
 - Die Master-Passphrase bleibt während der entsperrten Sitzung im Speicher, damit eine Epochenrotation (Widerruf durch ein anderes Gerät) lokal neu wrappen kann; beim Sperren/Beenden wird sie zeroized. Auto-Lock entfernt die Sitzung nach Inaktivität (Standard 15 Minuten).
 - Clipboard-Auto-Clear ist best effort (30 s, nur bei fokussiertem Fenster) und kein OS-weiter Clipboard-Schutz; keine Benachrichtigungen bei Hintergrund-Sync-Fehlern außer Tooltip/Event.
 - Ordner-Metadaten werden über den Sync-Kern als kausale Dokumente synchronisiert; die UI zeigt Ordnerkonflikte noch nicht als eigenen Dialog, und gelöschte Anhangs-Blobs werden lokal entfernt, aber nicht per Tombstone im Sync-Bundle bereinigt (verwaiste Blobs können auf Peers verbleiben).

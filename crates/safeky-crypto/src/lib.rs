@@ -22,6 +22,9 @@ pub mod hybrid_kem;
 pub mod hybrid_sig;
 pub mod kdf;
 
+#[cfg(test)]
+mod test_support;
+
 use std::fmt;
 
 pub use aead::{SealedBytes, SymmetricKey};

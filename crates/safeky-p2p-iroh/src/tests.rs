@@ -99,6 +99,85 @@ fn pairing_invite_roundtrips_with_address_hints() {
     assert!(PairingInvite::decode(&tampered).is_err());
 }
 
+#[test]
+fn frame_parser_enforces_limits_and_never_panics() {
+    assert!(parse_frame(&[]).is_err());
+
+    // Round-trip and canonical re-encoding.
+    let encoded = encode_frame(7, &[b"alpha", b"", b"beta"]);
+    let (kind, fields) = parse_frame(&encoded).unwrap();
+    assert_eq!(kind, 7);
+    assert_eq!(fields, vec![&b"alpha"[..], &b""[..], &b"beta"[..]]);
+    assert_eq!(encode_frame(kind, &fields), encoded);
+
+    // More than the field limit is rejected before allocating unbounded state.
+    let mut too_many = vec![0u8];
+    for _ in 0..(MAX_FRAME_FIELDS + 4) {
+        too_many.extend_from_slice(&0u32.to_be_bytes());
+    }
+    assert!(parse_frame(&too_many).is_err());
+
+    // Truncated lengths, truncated fields and oversized lengths fail closed.
+    assert!(parse_frame(&[0, 0, 0, 0, 1]).is_err());
+    assert!(parse_frame(&[0, 0, 0, 0, 0, 5, 1, 2, 3, 4]).is_err());
+    assert!(parse_frame(&[0, 0xff, 0xff, 0xff, 0xff]).is_err());
+
+    // Deterministic mutation sweep: no panics, accepted bytes stay canonical.
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for _ in 0..2000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut mutated = encoded.clone();
+        let index = (state as usize) % mutated.len();
+        mutated[index] ^= ((state >> 24) as u8).max(1);
+        if let Ok((kind, fields)) = parse_frame(&mutated) {
+            assert_eq!(encode_frame(kind, &fields), mutated);
+        }
+    }
+}
+
+#[test]
+fn pairing_invite_decode_rejects_malformed_and_oversized_inputs() {
+    let identity = DeviceIdentity::generate().unwrap();
+    let offer = PairingOffer::create_named(&identity, "Laptop").unwrap();
+    let addr = EndpointAddr::new(EndpointId::from(iroh::SecretKey::generate().public()));
+    let invite = PairingInvite {
+        offer: offer.clone(),
+        addr,
+    };
+    let encoded = invite.encode().unwrap();
+
+    assert!(PairingInvite::decode("").is_err());
+    assert!(PairingInvite::decode(&"x".repeat(MAX_INVITE_BYTES + 1)).is_err());
+
+    let mut too_many_addrs = encoded.clone();
+    for i in 0..=MAX_INVITE_ADDRS {
+        too_many_addrs.push_str(&format!("\naddr:ip:127.0.0.1:{}", 4000 + i));
+    }
+    assert!(PairingInvite::decode(&too_many_addrs).is_err());
+
+    let duplicate_offer = format!("{encoded}\n{}", encoded.lines().nth(1).unwrap());
+    assert!(PairingInvite::decode(&duplicate_offer).is_err());
+    let duplicate_endpoint = format!("{encoded}\n{}", encoded.lines().nth(2).unwrap());
+    assert!(PairingInvite::decode(&duplicate_endpoint).is_err());
+    assert!(PairingInvite::decode(&format!("{encoded}\nunknown:x")).is_err());
+    assert!(PairingInvite::decode(&format!("{encoded}\naddr:unix:/tmp/x")).is_err());
+
+    // Deterministic mutation sweep over the invite text and offer hex.
+    let mut state = 0x5555_aaaa_1234_9876u64;
+    for _ in 0..1000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut bytes = encoded.as_bytes().to_vec();
+        let index = (state as usize) % bytes.len();
+        bytes[index] ^= ((state >> 24) as u8).max(1);
+        let text = String::from_utf8_lossy(&bytes);
+        let _ = PairingInvite::decode(&text);
+    }
+}
+
 #[tokio::test]
 async fn pairing_over_iroh_requires_sas_and_delivers_initial_snapshot() -> Result<()> {
     let vault_id = [0x31u8; 16];

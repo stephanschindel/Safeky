@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Safeky – Kryptografie-Spezifikation (Entwurf)
+# Safeky – Kryptografie-Spezifikation (Suite SAFEKY-V1, intern eingefroren)
 
-- **Status:** Entwurf v0.2 – an Implementierung angeglichen, unabhängiges Review ausstehend
+- **Status:** v0.2 / Suite `SAFEKY-V1` – **intern eingefroren** am 19. Dezember 2026 ([ADR-0008](adr/0008-internal-format-freeze.md)); an Implementierung angeglichen; interne Tiefenprüfung vom 19. Dezember 2026 dokumentiert ([`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md)); externes Audit bewusst nicht beauftragt, Restrisiko akzeptiert
 - **Stand:** 19. Dezember 2026
 - **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md)
 
-Dieses Dokument beschreibt den geplanten kryptografischen Aufbau von Safeky. Es ist ausdrücklich ein **Entwurf**. Die Kombiner für Hybrid-KEM und Hybrid-Signaturen, die exakte CBOR-Kodierung und die Argon2id-Parameter müssen vor der Implementierung durch einen Krypto-Review bestätigt und mit Testvektoren eingefroren werden. Es wird keine eigene Primitive erfunden; eigene Kombiner sind konservativ zu spezifizieren und zu prüfen.
+Dieses Dokument beschreibt den kryptografischen Aufbau von Safeky. Die Suite `SAFEKY-V1` – Kombiner für Hybrid-KEM und Hybrid-Signaturen, Domain-Labels/Transkripte, AEAD, Argon2id-Parameterregeln, HKDF-Kontexte und die damit verbundenen CBOR-/Wire-Formate – ist implementiert und mit Known-Answer-Tests (u. a. NIST-ACVP-Vektoren für FIPS 203/204) hinterlegt. Auf Wunsch des Projekteigentümers wurde kein unabhängiges externes Audit beauftragt; die Prüfung erfolgt intern/KI-gestützt, die verbleibenden Risiken sind in der Tiefenprüfung dokumentiert und bewusst akzeptiert. Mit [ADR-0008](adr/0008-internal-format-freeze.md) sind die v1-Konstruktionen und -Formate intern eingefroren; Änderungen an Bytes, Labels, AADs, Transkripten oder Parametergrenzen erfordern eine neue Suite-/Formatversion. Es wird keine eigene Primitive erfunden; die eigenen Kombiner sind konservativ spezifiziert und getestet.
 
 ## 1. Konventionen
 
@@ -90,7 +90,7 @@ HKDF-SHA-512(ikm, salt, info, length=32)
 
 Beispiele für Zwecke: `wrap-root`, `wrap-vault`, `wrap-item`, `wrap-attachment`, `sync-digest`, `pairing-sas`, `device-auth`. Kein Schlüssel wird für zwei Zwecke verwendet.
 
-### 4.3 Record-Envelope (Entwurf)
+### 4.3 Record-Envelope (v1, intern eingefroren; verbindliche Feldmengen siehe `vault-format.md`)
 
 Ein verschlüsselter Item-Record besteht aus:
 
@@ -109,7 +109,7 @@ Ein verschlüsselter Item-Record besteht aus:
 
 Der Payload ist ein CBOR-Map mit dem fachlichen Item-Inhalt (Name, Felder, Notizen, TOTP, Passkeys, Anhänge-Metadaten, Historie, Konfliktwerte). Die exakte Schemadefinition folgt in `vault-format.md` (M1).
 
-## 5. Hybrid-KEM (Entwurf, Review erforderlich)
+## 5. Hybrid-KEM (SAFEKY-V1, intern eingefroren)
 
 Ziel: Schlüsselaustausch, der sowohl gegen klassische als auch gegen quantencomputergestützte Angreifer schützt. Beide Komponenten müssen erfolgreich sein.
 
@@ -127,11 +127,12 @@ Ziel: Schlüsselaustausch, der sowohl gegen klassische als auch gegen quantencom
 
 **Wichtig:**
 
-- Die genaue Konstruktion ist gegen etablierte Hybrid-KEM-Verfahren (z. B. X-Wing/HPKE-Hybrid, sofern standardisiert und geprüft) zu validieren. Dieser Entwurf ist **keine Implementierungsfreigabe**.
+- Die Konstruktion ist nicht bytegleich zu X-Wing (SHA3-256-basierter Kombiner), folgt aber denselben konservativen Prinzipien: beide Shared Secrets im IKM, beide Public Keys/Ephemeral-Key/Chiffrat/Kontext längenpräfixiert im Transkript, kein Fallback, Low-Order-X25519 wird abgelehnt, ML-KEM-implizite Rejection schlägt spätestens bei der AEAD-Prüfung fehl. Einordnung und Restrisiken: [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md) § 2. Auf ein unabhängiges externes Audit wurde bewusst verzichtet.
 - Der Kontext muss Zweck, Vault-ID, Geräte-IDs und Transkript-Nonce enthalten, damit Chiffrate nicht zwischen Rollen oder Sitzungen wiederverwendet werden können.
 - Die längsten public Keys und Ciphertexte sind in den Limits der Parser zu berücksichtigen.
+- Nachweise: NIST-ACVP-KATs (ML-KEM-keyGen/encapDecap FIPS 203, ML-KEM-768), RFC-7748-X25519-KAT, unabhängig berechneter HKDF-Kombiner-Referenzwert, Negative Tests für Low-Order-X25519 und ungültige ML-KEM-Public-Keys.
 
-## 6. Hybrid-Signatur (Entwurf, Review erforderlich)
+## 6. Hybrid-Signatur (SAFEKY-V1, intern eingefroren)
 
 **Schlüsselerzeugung:** unabhängig Ed25519- und ML-DSA-65-Schlüsselpaar erzeugen. Öffentlicher Schlüssel: `pk = (pk_Ed, pk_MLDSA)`. Die beiden Schlüssel werden nicht aus demselben Seed abgeleitet.
 
@@ -147,6 +148,8 @@ sig = Ed25519.Sign(sk_Ed, M) || ML-DSA-65.Sign(sk_MLDSA, M)
 - `context` bindet Zweck und Kontext, z. B. `device-list`, `sync-record`, `snapshot`, `pairing-confirm`.
 - Bei der Verifikation müssen die zum `device_id` gehörenden öffentlichen Schlüssel verwendet werden; die Bindung von `device_id` an `(pk_sig, pk_kem)` wird in der Geräteliste signiert und bei der Paarung geprüft.
 - Die exakte Kodierung von `message` (kanonisches CBOR) und die Reihenfolge der Schlüssel werden in M1 festgelegt.
+- **Design-Hinweis (Tiefenprüfung):** Die signierte Nachricht enthält nicht die Public Keys selbst (anders als manche Composite-Signature-Entwürfe). Im Safeky-Protokoll ist `HybridVerifyingKey` jedoch stets Teil der `DevicePublicIdentity`, deren `device_id` beide Schlüssel bindet (`SHA-512("safeky/v1/device-id" || pk_sig || pk_kem)`) und die über die signierte Geräteliste bzw. Pairing-Angebote verifiziert wird; gesplicete Komponenten werden abgelehnt (Test). Für künftige Suiten, die Hybrid-Verifying-Keys aus ungebundenen Quellen akzeptieren, sollten die Public Keys in die signierte Nachricht aufgenommen werden.
+- Nachweise: RFC-8032-Ed25519-KAT, NIST-ACVP-KATs (ML-DSA-keyGen/sigGen FIPS 204, ML-DSA-65, deterministisch external/pure mit Kontext), Domain-Separation-/Ambiguitäts- und Komponenten-Mischungstests.
 
 ## 7. Geräteidentität und Paarung
 
@@ -211,11 +214,11 @@ Bereits auf dem widerrufenen Gerät vorhandene Daten und alte Schlüssel können
 ## 10. Implementierungsanforderungen
 
 - **Bibliotheken:** Kandidaten sind libcrux (ML-KEM, ML-DSA, X25519, Ed25519) und RustCrypto (`argon2`, `chacha20poly1305`, `hkdf`, `sha2`, `x25519-dalek`, `ed25519-dalek`, `ml-kem`, `ml-dsa`). Auswahl nach Reifegrad, Auditlage, WASM-/Android-Unterstützung und Performance. Keine selbst implementierten Primitive.
-- **Umsetzungsstand (Entwurf):** [`../crates/safeky-crypto`](../crates/safeky-crypto/src/lib.rs) implementiert AEAD, KDF, Hybrid-KEM und Hybrid-Signatur nach diesem Entwurf (26 Unit-Tests). [`../crates/safeky-vault`](../crates/safeky-vault/src/lib.rs) nutzt diese Bausteine für den lokalen Container (RootKey/VaultKey/ItemKeys, Recovery-Code, verschlüsselte Records). Erste Desktop-Messwerte: [`../spikes/crypto-benchmark.md`](../spikes/crypto-benchmark.md). Das `ml-kem`-README (0.3.8) warnt ausdrücklich, dass die Implementierung nie unabhängig auditiert wurde; das gleiche Prüfniveau ist für `ml-dsa` und die Hybrid-Kombiner sicherzustellen. Vor Produktion: unabhängiges Audit oder Wechsel auf eine auditierte/verifizierte Implementierung. Die Record- und Container-Formate sind in [`vault-format.md`](vault-format.md) dokumentiert.
-- **Konstantzeit:** Vergleich von Tags und Schlüsseln über konstante Zeitprimitiven; keine Geheimnisse in Fehlermeldungen oder Debug-Ausgaben.
+- **Umsetzungsstand (Entwurf):** [`../crates/safeky-crypto`](../crates/safeky-crypto/src/lib.rs) implementiert AEAD, KDF, Hybrid-KEM und Hybrid-Signatur nach diesem Entwurf (40 Unit-Tests inkl. KATs für FIPS 203/204, RFC 7748/8032, XChaCha20-Poly1305, Argon2id, HKDF-SHA-512 und Hybrid-Kombiner). [`../crates/safeky-vault`](../crates/safeky-vault/src/lib.rs) nutzt diese Bausteine für den lokalen Container (RootKey/VaultKey/ItemKeys, Recovery-Code, verschlüsselte Records). Erste Desktop-Messwerte: [`../spikes/crypto-benchmark.md`](../spikes/crypto-benchmark.md). Das `ml-kem`-README (0.3.8) warnt ausdrücklich, dass die Implementierung nie unabhängig auditiert wurde; `ml-dsa` und die Hybrid-Kombiner sind ebenfalls nicht extern auditiert. Die Aufruf- und Wire-Formate werden durch ACVP-KATs und unabhängige Referenzvektoren geprüft; auf ein unabhängiges externes Audit wurde bewusst verzichtet (Restrisiko dokumentiert in [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md)). Ein Wechsel auf eine auditierte Implementierung (z. B. libcrux) bleibt eine Option. Die Record- und Container-Formate sind in [`vault-format.md`](vault-format.md) dokumentiert.
+- **Konstantzeit:** Vergleich von Tags und Schlüsseln über konstante Zeitprimitiven (`subtle::ConstantTimeEq` für `SymmetricKey`); keine Geheimnisse in Fehlermeldungen oder Debug-Ausgaben.
 - **Fehlerbehandlung:** Krypto-Fehler werden nicht in der UI detailliert unterschieden, wenn sie Orakel bilden könnten. Parser lehnen nicht-kanonisches CBOR und unbekannte Suite-IDs ab.
-- **Testvektoren:** Known-Answer-Tests für ML-KEM-768, ML-DSA-65, X25519, Ed25519, Argon2id, XChaCha20-Poly1305 und die Hybrid-Kombiner; Property-Tests für Encode/Decode und Wrap/Unwrap; negative Tests für Downgrade, falsche AAD, manipulierte Signaturen.
-- **Fuzzing:** Parser für Vault-Records, CBOR, Backup-Container und Importformate.
+- **Testvektoren:** Known-Answer-Tests für ML-KEM-768 (ACVP KeyGen/Encaps/Decaps), ML-DSA-65 (ACVP KeyGen/SigGen), X25519 (RFC 7748), Ed25519 (RFC 8032), Argon2id (Referenzvektor), XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha A.3.1), HKDF-SHA-512 und die Hybrid-Kombiner (unabhängige Referenzberechnung); Property-Tests für Encode/Decode und Wrap/Unwrap; negative Tests für Downgrade, falsche AAD, manipulierte Signaturen, Low-Order-X25519, ungültige ML-KEM-Keys und Komponenten-Mischung.
+- **Fuzzing:** Deterministische Mutations-/Truncation-Tests für Parser (CBOR/Modell, Vault-Container, Sync-Dokumente/Bundles, Transport-Frames, Pairing-Invites, Bitwarden JSON/CSV, KDBX, 1PUX). Coverage-guided Fuzzing mit `cargo-fuzz`/libFuzzer ist noch offen.
 - **Speicher:** Zeroize für Schlüssel und Klartext; in Sprachen mit Garbage Collector (Kotlin/JS) werden Geheimnisse möglichst im Rust-/WASM-Core gehalten und nur als kurzlebige Kopien herausgegeben. WASM-Linearmemory lässt sich nicht garantiert sicher löschen; das wird im Threat Model als Restrisiko geführt.
 
 ## 11. Offene Review-Fragen
@@ -231,3 +234,13 @@ Bereits auf dem widerrufenen Gerät vorhandene Daten und alte Schlüssel können
 9. Sollen zukünftige Suiten (z. B. ML-KEM-1024, SLH-DSA) vorbereitet werden, und wie wird die Suite-Aushandlung versioniert?
 10. **Signatur-Overhead:** Eine hybride Signatur ist 3.373 Bytes groß und Signieren dauert auf dem Desktop ca. 0,5–2,1 ms (zwei Läufe, hohe Varianz). Soll jede Item-Änderung einzeln signiert werden, oder wird pro Sync-Runde ein Batch-/Merkle-Root signiert? Das Sync-Protokoll muss die gewählte Variante abbilden.
 11. **Key-Commitment und Hybrid-KEM-Standardisierung:** Vor Implementierungsfreigabe prüfen, ob ein standardisierter Hybrid-KEM (z. B. X-Wing) den Entwurf ersetzen sollte.
+
+### Stand der internen Tiefenprüfung (19. Dezember 2026)
+
+Die offenen Review-Fragen wurden intern/KI-gestützt bewertet; Einzelheiten und Restrisiken stehen in [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md):
+
+- **Frage 1/11 (Hybrid-KEM):** Eigener HKDF-SHA-512-Kombiner statt X-Wing; konservativ (beide Shared Secrets im IKM, vollständiges Transkript als Salt, Kontext in Info, kein Fallback, Low-Order-Ablehnung), durch ACVP-KATs und unabhängige Referenzberechnung geprüft. Kein unabhängiges Audit; Wechsel auf X-Wing/libcrux bleibt optionale Härtung.
+- **Frage 2 (Hybrid-Signatur):** Beide Komponenten über dieselbe längenpräfixierte domain-getrennte Nachricht, kein Fallback; Public Keys nicht in der Nachricht, aber über `device_id`/Geräteliste gebunden; Komponenten-Mischungstest grün.
+- **Frage 8 (ML-KEM/X25519-Fehler):** Low-Order-X25519 wird in Encapsulation und Decapsulation abgelehnt; ML-KEM nutzt implizite Rejection, Fehler schlagen bei AEAD fehl; FIPS-203-KATs belegen Encaps/Decaps.
+- **Frage 3/4/5/6/7/9/10:** Kanonisches CBOR, AAD, KDF-Kalibrierung, Pairing-Transkript, Recovery-Code und Signatur-Overhead bleiben wie in den übrigen Entwürfen beschrieben; Key-Commitment über AEAD/Manifest und Transkriptbindung bewertet; WASM-/Android-Kalibrierung und Signatur-Overhead-Optimierung bleiben offene M1-Restpunkte.
+- **Entscheidung:** Kein externes Audit; Restrisiko dokumentiert und akzeptiert. Der interne Format-Freeze für Suite `SAFEKY-V1` und die zugehörigen Formate wurde am 19. Dezember 2026 mit [ADR-0008](adr/0008-internal-format-freeze.md) erklärt; Änderungen an Bytes/Labels/AADs/Transkripten/Parametergrenzen erfordern eine neue Version.

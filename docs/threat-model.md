@@ -2,7 +2,7 @@
 
 # Safeky – Bedrohungsmodell (Entwurf)
 
-- **Status:** Entwurf v0.1 – M0-Arbeitsergebnis, Review ausstehend
+- **Status:** Entwurf v0.1 – M0-Arbeitsergebnis; interne Sicherheits-/Tiefenprüfung erfolgt, externes Audit bewusst nicht beauftragt (Restrisiko dokumentiert und akzeptiert)
 - **Stand:** 18. Dezember 2026
 - **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`sync-protocol.md`](sync-protocol.md), [`ROADMAP.md`](ROADMAP.md)
 
@@ -46,7 +46,7 @@ Dieses Dokument beschreibt, wovor Safeky schützen soll, welche Angreifer angeno
 | Betriebssystem und Gerät | Das OS stellt CSPRNG, Speicherschutz, Dateirechte, Code-Signaturprüfung und WebView-Sicherheitsupdates bereit. Ein vollständig kompromittiertes OS beim Entsperren ist außerhalb des Schutzumfangs. |
 | Browser / WebView | Der Browser bzw. die System-WebView schützt die Extension-/WebView-Isolation. XSS oder eine WebView-0day kann Geheimnisse im laufenden UI-Kontext gefährden. |
 | Rust-Core | Speichersicherheit durch Rust, aber keine formale Verifikation; `unsafe`-Code wird minimiert und geprüft. |
-| Krypto-Bibliotheken | Werden als vertrauenswürdig angenommen, sind aber Teil der Supply Chain und benötigen Audits, Testvektoren und Versionspinning. |
+| Krypto-Bibliotheken | Werden als vertrauenswürdig angenommen, sind aber Teil der Supply Chain und benötigen Testvektoren und Versionspinning. Sie sind nicht extern auditiert; Known-Answer-Tests (u. a. NIST ACVP FIPS 203/204, RFC 7748/8032, XChaCha20-Poly1305, Argon2id, HKDF-SHA-512) prüfen die verwendeten Pfade, ersetzen aber kein Audit. Das Restrisiko ohne unabhängiges Audit ist bewusst akzeptiert und in [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md) dokumentiert. |
 | Relay | Wird als ehrlich-neugierig und potenziell verfügbarkeitsfeindlich behandelt. Keine Vertraulichkeit hängt vom Relay. |
 | Gepaarte Geräte | Sind nach erfolgreicher Paarung mit SAS vertrauenswürdig. Ein kompromittiertes Paar-Gerät kann Änderungen einbringen; es kann keine verschlüsselten Inhalte anderer Geräte ohne Schlüssel lesen, besitzt aber den RootKey. Peer-Kontexte für Tombstone-Bereinigung gelten nur als ehrliche Aussage eines aktiven gepaarten Geräts; die automatische Bereinigung ist deshalb in Produktionspfaden nicht aktiv und erfordert diese Trust-Boundary-Annahme. |
 | Nutzer:innen | Wählen eine ausreichend starke Master-Passphrase, bewahren Recovery-Code und Backups sicher auf und prüfen SAS-Codes bei der Paarung. |

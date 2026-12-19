@@ -18,10 +18,20 @@ pub const NONCE_LEN: usize = 24;
 pub const TAG_LEN: usize = 16;
 
 /// 256-bit symmetric key. Zeroized on drop; `Debug` never prints key material.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+/// Equality is constant-time to avoid leaking key material through timing.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SymmetricKey {
     bytes: [u8; KEY_LEN],
 }
+
+impl PartialEq for SymmetricKey {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq as _;
+        bool::from(self.bytes.ct_eq(&other.bytes))
+    }
+}
+
+impl Eq for SymmetricKey {}
 
 impl SymmetricKey {
     pub fn generate() -> Result<Self, Error> {
@@ -232,5 +242,40 @@ mod tests {
     fn key_debug_is_redacted() {
         let key = SymmetricKey::from_bytes([7u8; 32]);
         assert_eq!(format!("{key:?}"), "SymmetricKey([REDACTED])");
+        assert_eq!(key, SymmetricKey::from_bytes([7u8; 32]));
+        assert_ne!(key, SymmetricKey::from_bytes([8u8; 32]));
+    }
+
+    #[test]
+    fn xchacha20_poly1305_draft_known_answer() {
+        use crate::test_support::hex_decode;
+
+        // draft-irtf-cfrg-xchacha-03, Appendix A.3.1.
+        let key = SymmetricKey::from_slice(&hex_decode(
+            "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        ))
+        .unwrap();
+        let nonce: [u8; NONCE_LEN] = hex_decode("404142434445464748494a4b4c4d4e4f5051525354555657")
+            .try_into()
+            .unwrap();
+        let aad = hex_decode("50515253c0c1c2c3c4c5c6c7");
+        let plaintext =
+            b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let mut ciphertext_and_tag = hex_decode(concat!(
+            "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb",
+            "731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452",
+            "2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9",
+            "21f9664c97637da9768812f615c68b13b52e",
+            "c0875924c1c7987947deafd8780acf49",
+        ));
+        let sealed = SealedBytes::from_parts(nonce, ciphertext_and_tag.clone()).unwrap();
+        let opened = open(&key, &sealed, &aad).unwrap();
+        assert_eq!(opened.as_slice(), plaintext);
+
+        // Flipping any tag bit must fail authentication.
+        let last = ciphertext_and_tag.len() - 1;
+        ciphertext_and_tag[last] ^= 0x01;
+        let bad = SealedBytes::from_parts(nonce, ciphertext_and_tag).unwrap();
+        assert_eq!(open(&key, &bad, &aad), Err(Error::Aead));
     }
 }

@@ -148,9 +148,9 @@ impl HybridSigningKey {
     /// Encode as `Ed25519 seed (32 B) || ML-DSA seed (32 B)`.
     /// The returned buffer is zeroized on drop.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let ed_seed = self.ed25519.to_bytes();
+        let ed_seed = Zeroizing::new(self.ed25519.to_bytes());
         let mut out = Zeroizing::new(Vec::with_capacity(SIG_SECRET_KEY_LEN));
-        out.extend_from_slice(&ed_seed);
+        out.extend_from_slice(&ed_seed[..]);
         out.extend_from_slice(self.ml_dsa.as_seed().as_slice());
         out
     }
@@ -164,8 +164,9 @@ impl HybridSigningKey {
 
         let mut ml_array = Zeroizing::new([0u8; MLDSA_SEED_LEN]);
         ml_array.copy_from_slice(&bytes[ED25519_SEED_LEN..]);
-        let ml_seed = ml_dsa::Seed::from(*ml_array);
+        let mut ml_seed = ml_dsa::Seed::from(*ml_array);
         let ml_dsa = MlDsaSigningKey::<MlDsa65>::from_seed(&ml_seed);
+        ml_seed.zeroize();
 
         Ok(Self { ed25519, ml_dsa })
     }
@@ -310,6 +311,110 @@ mod tests {
         let sig = key.sign(b"sync-record", b"payload");
         assert_eq!(
             vk.verify(b"device-list", b"payload", &sig),
+            Err(Error::Signature)
+        );
+    }
+
+    #[test]
+    fn signing_message_is_domain_separated_and_unambiguous() {
+        use crate::test_support::hex_decode;
+
+        assert_eq!(
+            signing_message(b"device-list", b"payload"),
+            hex_decode(
+                "706173736b792f76312f7369670000000b6465766963652d6c697374000000077061796c6f6164"
+            )
+        );
+
+        // Length prefixes prevent moving bytes across the context/message boundary.
+        let key = signing_key();
+        let vk = key.verifying_key();
+        let sig = key.sign(b"ab", b"c");
+        assert_eq!(vk.verify(b"a", b"bc", &sig), Err(Error::Signature));
+    }
+
+    #[test]
+    fn ed25519_rfc8032_known_answer() {
+        use crate::test_support::hex_decode;
+        use ed25519_dalek::Signer as _;
+
+        // RFC 8032 § 7.1, TEST 1 (empty message).
+        let seed: [u8; ED25519_SEED_LEN] =
+            hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .try_into()
+                .unwrap();
+        let signing = Ed25519SigningKey::from_bytes(&seed);
+        assert_eq!(
+            signing.verifying_key().to_bytes().as_slice(),
+            hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        );
+        let signature: Ed25519Signature = signing.sign(b"");
+        assert_eq!(
+            signature.to_bytes().as_slice(),
+            hex_decode(concat!(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ))
+        );
+    }
+
+    #[test]
+    fn mldsa65_fips204_keygen_known_answer() {
+        use crate::test_support::{MLDSA65_KEYGEN, field, fixture_fields};
+
+        // NIST ACVP ML-DSA-keyGen-FIPS204, ML-DSA-65 AFT tcId 26.
+        let fields = fixture_fields(MLDSA65_KEYGEN);
+        let seed: ml_dsa::Seed = field(&fields, "seed").try_into().unwrap();
+        let signing = MlDsaSigningKey::<MlDsa65>::from_seed(&seed);
+        assert_eq!(
+            signing.verifying_key().to_bytes().as_slice(),
+            field(&fields, "pk")
+        );
+    }
+
+    #[test]
+    fn mldsa65_fips204_siggen_known_answer() {
+        use crate::test_support::{MLDSA65_SIGGEN, field, fixture_fields};
+        use ml_dsa::{ExpandedSigningKey, ExpandedSigningKeyBytes};
+
+        // NIST ACVP ML-DSA-sigGen-FIPS204, ML-DSA-65 external/pure,
+        // deterministic AFT tcId 31.
+        let fields = fixture_fields(MLDSA65_SIGGEN);
+        let sk: ExpandedSigningKeyBytes<MlDsa65> = field(&fields, "sk").try_into().unwrap();
+        #[allow(deprecated)]
+        let signing = ExpandedSigningKey::<MlDsa65>::from_expanded(&sk);
+        let message = field(&fields, "message");
+        let context = field(&fields, "context");
+        let signature = signing.sign_deterministic(message, context).unwrap();
+        assert_eq!(signature.encode().as_slice(), field(&fields, "signature"));
+
+        let pk: MlDsaEncodedVerifyingKey<MlDsa65> = field(&fields, "pk").try_into().unwrap();
+        let verifying = MlDsaVerifyingKey::<MlDsa65>::decode(&pk);
+        assert!(verifying.verify_with_context(message, context, &signature));
+        assert!(!verifying.verify_with_context(message, b"other-context", &signature));
+    }
+
+    #[test]
+    fn mixing_components_from_different_keys_fails() {
+        let key_a = signing_key();
+        let key_b = signing_key();
+        let vk_a = key_a.verifying_key().to_bytes();
+        let vk_b = key_b.verifying_key().to_bytes();
+
+        // Splice the Ed25519 key of A with the ML-DSA key of B.
+        let mut mixed_bytes = Vec::with_capacity(SIG_PUBLIC_KEY_LEN);
+        mixed_bytes.extend_from_slice(&vk_a[..ED25519_PUBLIC_KEY_LEN]);
+        mixed_bytes.extend_from_slice(&vk_b[ED25519_PUBLIC_KEY_LEN..]);
+        let mixed = HybridVerifyingKey::from_bytes(&mixed_bytes).unwrap();
+
+        let sig_a = key_a.sign(b"ctx", b"payload");
+        let sig_b = key_b.sign(b"ctx", b"payload");
+        assert_eq!(
+            mixed.verify(b"ctx", b"payload", &sig_a),
+            Err(Error::Signature)
+        );
+        assert_eq!(
+            mixed.verify(b"ctx", b"payload", &sig_b),
             Err(Error::Signature)
         );
     }

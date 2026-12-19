@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Safeky – Vault- und Item-Format v1 (Entwurf)
+# Safeky – Vault- und Item-Format v1 (intern eingefroren)
 
-- **Status:** Entwurf v0.1 (M1) – Format noch nicht eingefroren
-- **Stand:** 18. Dezember 2026
+- **Status:** v1 – **intern eingefroren** am 19. Dezember 2026 ([ADR-0008](adr/0008-internal-format-freeze.md)); kein externes Audit (Restrisiko dokumentiert in [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md))
+- **Stand:** 19. Dezember 2026
 - **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`../crates/safeky-model`](../crates/safeky-model/src/lib.rs)
 
-Dieses Dokument beschreibt das kanonische CBOR-Profil und die Item-Payload-Struktur aus `safeky-model` sowie den lokalen verschlüsselten Container aus `safeky-vault`. Die kryptografischen Bausteine stehen in [`crypto-spec.md`](crypto-spec.md). Device-Signaturen und Sync-Metadaten folgen in späteren Milestones.
+Dieses Dokument beschreibt das kanonische CBOR-Profil und die Item-Payload-Struktur aus `safeky-model` sowie den lokalen verschlüsselten Container aus `safeky-vault`. Die kryptografischen Bausteine stehen in [`crypto-spec.md`](crypto-spec.md). Die hier definierten v1-Formate (CBOR-Profil, Schemata `schema: 1`, Container-/Record-/Manifest-Formate, AADs, KDF-Kontexte, Recovery-Code) sind mit [ADR-0008](adr/0008-internal-format-freeze.md) intern eingefroren: Änderungen an Bytes, Feldern, Typen, AADs oder Labels erfordern eine neue Schema-/Format-/Suite-Version und neue Golden Vectors. Device-Signaturen und Sync-Metadaten im Container sind nicht Teil von v1 und würden ein neues Container-Format erfordern.
 
 ## 1. Kanonisches CBOR-Profil
 
@@ -252,4 +252,4 @@ Passphrasen und das Login-Passwort werden verdeckt über `rpassword` abgefragt. 
 5. **Redigierte Debug-Ausgaben:** Modelltypen redigieren Geheimnisse in `Debug`; Review aller neuen Typen bei Erweiterungen erforderlich.
 6. **Größere Ganzzahlen:** Falls `u64`-Werte über `i64::MAX` nötig werden, muss das CBOR-Profil erweitert und versioniert werden.
 7. **Persistenz:** Der Single-File-Container wird beim Speichern komplett neu verschlüsselt. Für große Vaults und Sync folgt ein inkrementeller Record-Store (SQLite) mit Item-Historie und Auto-Lock.
-8. **Format-Freeze:** Golden Vectors für Container-, Attachment- und Sync-Records sowie deterministische Mutations-/Property-Tests sind vorhanden; der Freeze selbst erfolgt nach unabhängigem Krypto-Review und M1-Exit.
+8. **Format-Freeze:** Golden Vectors für Container-, Attachment- und Sync-Records sowie deterministische Mutations-/Property-Tests und KATs (NIST ACVP FIPS 203/204 u. a.) sind vorhanden; die interne Tiefenprüfung ist erfolgt, ein externes Audit wurde bewusst nicht beauftragt (Restrisiko dokumentiert in [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md)). Der interne Format-Freeze für v1 wurde am 19. Dezember 2026 mit [ADR-0008](adr/0008-internal-format-freeze.md) erklärt: Änderungen an den oben beschriebenen Bytes/Feldern/AADs/Labels sind nur über eine neue Version zulässig; die übrigen offenen Punkte 1–7 sind Erweiterungen außerhalb des eingefrorenen v1-Formats.

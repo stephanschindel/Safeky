@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Safeky – P2P-Sync-Protokoll (Entwurf)
+# Safeky – P2P-Sync-Protokoll v1 (intern eingefroren)
 
-- **Status:** Entwurf v0.3 – Kern und Transport in M3 implementiert, interne Review-Findings adressiert, externe Protokoll-/Krypto-Prüfung ausstehend
+- **Status:** Protokoll v1 – **intern eingefroren** am 19. Dezember 2026 ([ADR-0008](adr/0008-internal-format-freeze.md)); Kern und Transport in M3 implementiert, interne Review-Findings adressiert, interne Tiefenprüfung erfolgt; externes Audit bewusst nicht beauftragt (Restrisiko dokumentiert in [`reviews/2026-12-19-internal-deep-review.md`](reviews/2026-12-19-internal-deep-review.md))
 - **Stand:** 19. Dezember 2026
-- **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`ROADMAP.md`](ROADMAP.md), [`ADR-0006`](adr/0006-pairing-device-list-revocation.md), [`ADR-0007`](adr/0007-relay-discovery-strategy.md)
+- **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`ROADMAP.md`](ROADMAP.md), [`ADR-0006`](adr/0006-pairing-device-list-revocation.md), [`ADR-0007`](adr/0007-relay-discovery-strategy.md), [`ADR-0008`](adr/0008-internal-format-freeze.md)
 
-Dieses Dokument beschreibt das geplante Sync- und Pairing-Protokoll für die direkte P2P-Synchronisation zwischen gepaarten Geräten. Es ist ein logischer Entwurf; Wire-Format, CBOR-Schemata und Testvektoren werden in M1/M3 eingefroren.
+Dieses Dokument beschreibt das Sync- und Pairing-Protokoll für die direkte P2P-Synchronisation zwischen gepaarten Geräten. Die Wire-Formate und CBOR-Schemata v1 (`safeky-pairing-offer-v1`, `safeky-invite-v1`, `safeky-device-list-v1`, `PairingBundle`, `EpochKeyGrant`, Sync-Bundle/Item-/Folder-/Attachment-Records, Frame-Kodierung, ALPNs `safeky-sync/1`/`safeky-pair/1`, SQLite-Sync-Store v3) sind mit [ADR-0008](adr/0008-internal-format-freeze.md) intern eingefroren; Änderungen an Bytes, Feldern, AADs oder Labels erfordern eine neue Protokoll-/Formatversion. Konfiguration, UI-Texte und noch offene Performance-/Feldthemen (§ 10) sind nicht Teil des Freeze.
 
 ## 1. Ziele und Nicht-Ziele
 
@@ -263,12 +263,12 @@ Der M3-Kern ist in [`../crates/safeky-p2p`](../crates/safeky-p2p/src/lib.rs) und
 - **CLI-Referenzfluss (Entwurf):** `safeky sync-init`, `sync-invite`, `sync-join`, `sync-now`, `devices`, `revoke` verbinden Vault, SQLite-Store, Pairing und iroh-Transport.
 - **Desktop-App & Tray (Alpha):** [`../apps/desktop`](../apps/desktop/README.md) – Tauri-2-GUI mit QR-/SAS-Pairing, Geräteliste/Widerruf, Peer-Verwaltung, Konfliktlöse-UI, manuellem/automatischem Hintergrund-Sync und Tray-Agent. Die App hält während der entsperrten Sitzung einen langlebigen iroh-Endpunkt mit stabilem Transport-Schlüssel; Sync-Anfragen und -Antworten tragen Adresshinweise, die als gelernte Peer-Hinweise gespeichert werden. Epochenwechsel werden lokal mit Passphrase und Recovery-Code nachgezogen (`complete_epoch_rotation`).
 
-## 10. Offene Fragen (M0/M3)
+## 10. Offene Fragen (M0/M3; nicht Teil des eingefrorenen v1-Wire-Formats)
 
 1. **State-Digest vs. kausale Zusammenfassung:** Aktuell werden vollständige Bundles ausgetauscht (kein Delta-Summary mit State-Digest). Delta-Erkennung, Chunking und Merkle-Bäume bleiben für große Vaults offen.
 2. **Geräteliste als CRDT:** In v1.0 bewusst nicht umgesetzt; gleichzeitige Änderungen erzeugen einen Fork, der manuell aufgelöst werden muss (ADR-0006).
 3. **Epochen-Kollision:** Wird erkannt, aber nicht automatisch verhandelt; manuelle Wiederherstellung nötig (ADR-0006).
-4. **Pairing-Format:** Konkretisiert in ADR-0006/v0.3 inklusive Commitment-Reveal, Offer-Pinning im Joiner und Ablaufprüfung; offen sind formale QR-Code-Struktur und finale UI-Texte.
+4. **Pairing-Format:** Konkretisiert in ADR-0006/v0.3 inklusive Commitment-Reveal, Offer-Pinning im Joiner und Ablaufprüfung; die v1-Wire-Formate sind mit ADR-0008 intern eingefroren; offen sind lediglich formale QR-Darstellungsdetails und finale UI-Texte.
 5. **Transport:** `iroh` 1.7 gewählt (ADR-0005); Verhalten hinter CGNAT, IPv6, restriktiven Firmennetzen und auf Android ist noch nicht real gemessen.
 6. **Relay-Betrieb:** Kein Standard-Relay; Nutzer konfigurieren eigene Relays (ADR-0007). Selfhosting-Dokumentation, TLS/Zugriffskontrolle und Metadatenminimierung stehen aus.
 7. **Große Vaults:** Vollständige Bundles pro Sync inklusive aller Anhangs-Blobs; Chunking, Merkle-Bäume und Delta-Übertragung für viele/large Anhänge sind offen. Gelöschte Anhangs-Blobs werden lokal entfernt, aber nicht per Tombstone im Bundle bereinigt.

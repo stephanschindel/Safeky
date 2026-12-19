@@ -15,6 +15,7 @@ ADRs halten wichtige technische und organisatorische Entscheidungen nachvollzieh
 | [0005](0005-p2p-transport-iroh.md) | P2P-Transport mit iroh | Accepted | 2026-12-18 |
 | [0006](0006-pairing-device-list-revocation.md) | Pairing, Geräteliste, Widerruf und Epochenregeln | Accepted | 2026-12-18 |
 | [0007](0007-relay-discovery-strategy.md) | Relay- und Discovery-Strategie ohne n0-Abhängigkeit | Accepted | 2026-12-18 |
+| [0008](0008-internal-format-freeze.md) | Interner Format-Freeze für Safeky v1 | Accepted | 2026-12-19 |
 
 ## Vorgeschlagene nächste ADRs
 
@@ -22,11 +23,11 @@ Diese Entscheidungen sind noch offen und werden in M0 getroffen:
 
 | Thema | Bezug |
 |---|---|
-| Konkretes Merge-Modell und Konflikt-UI | [`sync-protocol.md`](../sync-protocol.md), [`safeky-sync`](../../crates/safeky-sync/src/lib.rs) |
-| Kanonische Serialisierung (deterministisches CBOR) | [`ARCHITECTURE.md`](../ARCHITECTURE.md), [`crypto-spec.md`](../crypto-spec.md) |
+| Merge-Modell und Konflikt-UI | Merge-Logik implementiert/getestet ([`sync-protocol.md`](../sync-protocol.md), [`safeky-sync`](../../crates/safeky-sync/src/lib.rs)); Ordner-Konflikt-UI noch offen |
+| Kanonische Serialisierung (deterministisches CBOR) | implementiert und mit ADR-0008 eingefroren ([`vault-format.md`](../vault-format.md)) |
 | Tauri-MSIX-Paketierung und macOS-App-Extension | M0-Spike, M6 |
 | Umgang mit asynchronem Sync („Briefkasten“) | Post-1.0 |
-| Audit-Partner und Budget | M7 |
+| Audit-Partner und Budget | Entfällt: kein externes Audit (Entscheidung 19.12.2026), interne/KI-gestützte Prüfung; siehe [`reviews/2026-12-19-internal-deep-review.md`](../reviews/2026-12-19-internal-deep-review.md) |
 
 ## Format
 

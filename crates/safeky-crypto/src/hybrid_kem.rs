@@ -347,4 +347,140 @@ mod tests {
         let secret = HybridKemSecretKey::generate().unwrap();
         assert_eq!(format!("{secret:?}"), "HybridKemSecretKey([REDACTED])");
     }
+
+    #[test]
+    fn rfc7748_x25519_known_answer() {
+        use crate::test_support::hex_decode;
+
+        // RFC 7748 § 5.2, first test vector.
+        let scalar: [u8; 32] =
+            hex_decode("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+                .try_into()
+                .unwrap();
+        let u: [u8; 32] =
+            hex_decode("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+                .try_into()
+                .unwrap();
+        let secret = X25519StaticSecret::from(scalar);
+        let shared = secret.diffie_hellman(&X25519PublicKey::from(u));
+        assert_eq!(
+            shared.as_bytes().as_slice(),
+            hex_decode("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        );
+    }
+
+    #[test]
+    fn mlkem768_fips203_keygen_known_answer() {
+        use crate::test_support::{MLKEM768_KEYGEN, field, fixture_fields};
+
+        // NIST ACVP ML-KEM-keyGen-FIPS203, ML-KEM-768 AFT tcId 26.
+        let fields = fixture_fields(MLKEM768_KEYGEN);
+        let mut seed_bytes = Vec::with_capacity(MLKEM_SEED_LEN);
+        seed_bytes.extend_from_slice(field(&fields, "d"));
+        seed_bytes.extend_from_slice(field(&fields, "z"));
+        let seed: ml_kem::Seed = seed_bytes.as_slice().try_into().unwrap();
+        let decapsulation_key = MlKemDecapsulationKey::from_seed(seed);
+        assert_eq!(
+            decapsulation_key.encapsulation_key().to_bytes().as_slice(),
+            field(&fields, "ek")
+        );
+    }
+
+    #[test]
+    fn mlkem768_fips203_encaps_decaps_known_answer() {
+        use crate::test_support::{MLKEM768_DECAP, MLKEM768_ENCAP, field, fixture_fields};
+
+        // NIST ACVP ML-KEM-encapDecap-FIPS203, ML-KEM-768 AFT encapsulation tcId 26.
+        let encap = fixture_fields(MLKEM768_ENCAP);
+        let ek_key: KemKey<MlKemEncapsulationKey> = field(&encap, "ek").try_into().unwrap();
+        let ek = MlKemEncapsulationKey::new(&ek_key).unwrap();
+        let m: ml_kem::B32 = field(&encap, "m").try_into().unwrap();
+        let (ciphertext, shared) = ek.encapsulate_deterministic(&m);
+        assert_eq!(ciphertext.as_slice(), field(&encap, "c"));
+        assert_eq!(shared.as_slice(), field(&encap, "k"));
+
+        // NIST ACVP ML-KEM-encapDecap-FIPS203, ML-KEM-768 VAL decapsulation tcId 86.
+        let decap = fixture_fields(MLKEM768_DECAP);
+        let expanded: ml_kem::ExpandedDecapsulationKey<MlKem768> =
+            field(&decap, "dk").try_into().unwrap();
+        #[allow(deprecated)]
+        let dk = MlKemDecapsulationKey::from_expanded(&expanded).unwrap();
+        let ct: MlKemCiphertext = field(&decap, "c").try_into().unwrap();
+        assert_eq!(dk.decapsulate(&ct).as_slice(), field(&decap, "k"));
+    }
+
+    #[test]
+    fn hybrid_combiner_matches_independent_hkdf_reference() {
+        use crate::test_support::hex_decode;
+
+        // Reference value computed independently with Python hashlib/HMAC
+        // from the §5 transcript and HKDF-SHA-512 formulas.
+        let shared = derive_hybrid_secret(
+            &[0x11u8; SHARED_KEY_LEN],
+            &[0x22u8; SHARED_KEY_LEN],
+            b"pkx",
+            b"pkm",
+            b"epk",
+            b"ctm",
+            b"ctx",
+        )
+        .unwrap();
+        assert_eq!(
+            shared.as_bytes().as_slice(),
+            hex_decode("f2621fc2a0f15344d4bcae7a0b0ce41e57be808d13e5acf2c4d24059fd38c3b5")
+        );
+
+        // Every transcript / context / secret input must affect the result.
+        let ss_x = [0x11u8; SHARED_KEY_LEN];
+        let ss_m = [0x22u8; SHARED_KEY_LEN];
+        let variants = [
+            derive_hybrid_secret(&[0x12u8; 32], &ss_m, b"pkx", b"pkm", b"epk", b"ctm", b"ctx"),
+            derive_hybrid_secret(&ss_x, &[0x23u8; 32], b"pkx", b"pkm", b"epk", b"ctm", b"ctx"),
+            derive_hybrid_secret(&ss_x, &ss_m, b"pky", b"pkm", b"epk", b"ctm", b"ctx"),
+            derive_hybrid_secret(&ss_x, &ss_m, b"pkx", b"pkn", b"epk", b"ctm", b"ctx"),
+            derive_hybrid_secret(&ss_x, &ss_m, b"pkx", b"pkm", b"epy", b"ctm", b"ctx"),
+            derive_hybrid_secret(&ss_x, &ss_m, b"pkx", b"pkm", b"epk", b"ctn", b"ctx"),
+            derive_hybrid_secret(&ss_x, &ss_m, b"pkx", b"pkm", b"epk", b"ctm", b"cty"),
+        ];
+        for other in variants {
+            assert_ne!(shared.as_bytes(), other.unwrap().as_bytes());
+        }
+    }
+
+    #[test]
+    fn low_order_x25519_components_are_rejected() {
+        let secret_bytes = [0x42u8; KEM_SECRET_KEY_LEN];
+        let recipient = HybridKemSecretKey::from_bytes(&secret_bytes).unwrap();
+        let public = recipient.public_key();
+        let (valid_ciphertext, _) = public.encapsulate(b"ctx").unwrap();
+
+        // A low-order ephemeral public key in the ciphertext must be rejected.
+        let mut low_order_ct = valid_ciphertext.to_bytes();
+        low_order_ct[..X25519_KEY_LEN].fill(0);
+        let low_order_ct = HybridKemCiphertext::from_bytes(&low_order_ct).unwrap();
+        assert!(matches!(
+            recipient.decapsulate(&low_order_ct, b"ctx"),
+            Err(Error::NonContributoryX25519)
+        ));
+
+        // A low-order X25519 key in the recipient public key must be rejected.
+        let mut pk_bytes = public.to_bytes();
+        pk_bytes[..X25519_KEY_LEN].fill(0);
+        let low_order_pk = HybridKemPublicKey::from_bytes(&pk_bytes).unwrap();
+        assert!(matches!(
+            low_order_pk.encapsulate(b"ctx"),
+            Err(Error::NonContributoryX25519)
+        ));
+    }
+
+    #[test]
+    fn malformed_mlkem_public_key_is_rejected() {
+        // FIPS 203 EncapsulationKeyCheck rejects out-of-range coefficients.
+        let mut bytes = vec![0u8; KEM_PUBLIC_KEY_LEN];
+        bytes[X25519_KEY_LEN..].fill(0xff);
+        assert!(matches!(
+            HybridKemPublicKey::from_bytes(&bytes),
+            Err(Error::InvalidMlKemKey)
+        ));
+    }
 }
