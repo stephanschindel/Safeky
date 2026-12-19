@@ -125,11 +125,11 @@ Enthalten sind `vault.safeky`, `sync.db` und `settings.json` (Transport-Schlüss
 
 [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) baut und testet die Desktop-App auf:
 
-- **ubuntu-22.04:** Linux-Abhängigkeiten, Backend-Tests, Clippy, Kontrast-Check, `deb` + `AppImage`, Upload als `safeky-linux`.
-- **macos-14:** Universal-Build (`arm64` + `x86_64`), Backend-Tests, Clippy, `.app` + `.dmg`, Upload als `safeky-macos-universal`.
-- **windows-latest:** Backend-Tests, NSIS-Installer, Upload als `safeky-windows`.
+- **ubuntu-22.04:** Linux-Abhängigkeiten, Backend-Tests, Clippy, Kontrast-Check, `deb` + `AppImage`, Upload als `safeky-desktop-linux`.
+- **macos-15:** Universal-Build (`arm64` + `x86_64`), Backend-Tests, Clippy, `.app.zip` + `.dmg`, Upload als `safeky-desktop-macos`.
+- **windows-latest:** Backend-Tests, NSIS-Installer, Upload als `safeky-desktop-windows`.
 
-Der Workflow läuft bei Änderungen an `apps/desktop/**`, `crates/**` oder am Workflow selbst sowie manuell (`workflow_dispatch`).
+Der Workflow läuft bei Pushes auf `main`, Pull Requests, manuell (`workflow_dispatch`) und bei Tags `v*` (Tag-Builds veröffentlichen alle Artefakte als GitHub Release).
 
 ## Verifikationsstatus
 

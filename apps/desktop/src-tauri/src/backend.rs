@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -94,26 +94,26 @@ pub struct AppPaths {
 }
 
 #[cfg(unix)]
-fn restrict_dir_permissions(path: &PathBuf) -> Result<(), String> {
+fn restrict_dir_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_dir_permissions(_path: &PathBuf) -> Result<(), String> {
+fn restrict_dir_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn restrict_file_permissions(path: &PathBuf) -> Result<(), String> {
+fn restrict_file_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn restrict_file_permissions(_path: &PathBuf) -> Result<(), String> {
+fn restrict_file_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -210,7 +210,7 @@ pub fn save_settings(paths: &AppPaths, settings: &Settings) -> Result<(), String
     atomic_write(&paths.settings_path, &bytes)
 }
 
-fn atomic_write(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -248,24 +248,24 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn save_vault_file(path: &PathBuf, file: &VaultFile) -> Result<(), String> {
+pub fn save_vault_file(path: &Path, file: &VaultFile) -> Result<(), String> {
     let bytes = file.to_bytes().map_err(|err| err.to_string())?;
     atomic_write(path, &bytes)
 }
 
-fn persist_unlocked_file(path: &PathBuf, unlocked: &UnlockedVault) -> Result<(), String> {
+fn persist_unlocked_file(path: &Path, unlocked: &UnlockedVault) -> Result<(), String> {
     let sealed = unlocked
         .seal()
         .map_err(|err| format!("Vault versiegeln: {err}"))?;
     save_vault_file(path, &sealed)
 }
 
-fn load_vault_file(path: &PathBuf) -> Result<VaultFile, String> {
+fn load_vault_file(path: &Path) -> Result<VaultFile, String> {
     let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
     VaultFile::from_bytes(&bytes).map_err(|err| format!("Vault-Datei ist ungültig: {err}"))
 }
 
-fn open_db(path: &PathBuf) -> Result<Connection, String> {
+fn open_db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
     let _ = restrict_file_permissions(path);
     Ok(conn)

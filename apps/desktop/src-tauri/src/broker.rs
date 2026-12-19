@@ -4,7 +4,7 @@
 //! macOS/Linux; never opens a TCP port.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
 use safeky_bridge::{BridgeRequest, BridgeResponse, constant_time_eq, token_path};
 #[cfg(windows)]
@@ -34,7 +34,7 @@ pub fn start_broker(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn restrict_broker_file(data_dir: &PathBuf, path: &PathBuf) -> Result<(), String> {
+fn restrict_broker_file(data_dir: &Path, path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
