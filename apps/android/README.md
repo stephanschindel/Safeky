@@ -137,21 +137,29 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   `java_8_compatible` über [`crates/safeky-ffi/uniffi.toml`](../../crates/safeky-ffi/uniffi.toml)
   für Android API 26+ ohne `java.lang.ref.Cleaner`-Abhängigkeit).
 - `scripts/build-native.ps1` mit NDK 28.2.13676358 und cargo-ndk 4.1.2 →
-  `libsafeky_ffi.so` für `arm64-v8a`, `armeabi-v7a` und `x86_64` gebaut.
-- `.\gradlew.bat assembleDebug lintDebug` (Gradle 9.6.0, AGP 9.5.3, JDK 25) →
-  `BUILD SUCCESSFUL`, Lint ohne Fehler (nur Versions-/Stilhinweise).
-- APK `app/build/outputs/apk/debug/app-debug.apk` (ca. 28 MB) enthielt
-  `libsafeky_ffi.so` für alle drei ABIs sowie JNA; `aapt2 dump permissions`
-  bestätigte für den Alpha-Stand vor der Transport-Anbindung nur
-  `USE_BIOMETRIC`/`USE_FINGERPRINT` (plus AndroidX-internes Permission).
-- **Transport-Stand (FFI):** `cargo test -p safeky-ffi` (4 Kern-Flows +
-  `transport_flow`: QR-Matrix, SAS-Pairing mit falschem/korrektem Code,
-  Erstsnapshot, Peer-Lernen, bidirektionaler iroh-Sync, stabile Endpoint-ID)
-  grün; Kotlin-Bindings für die neuen APIs mit `uniffi-bindgen` erzeugt.
-- **Offen:** Gradle-Neubau/Lint und Geräte-/Emulator-Smoke-Tests nach der
-  Transport-Anbindung (in der aktuellen Arbeitsumgebung war kein Android SDK
-  gesetzt), Installation/Start, UI-/Autofill-/Biometrie-Smoke-Tests,
-  Release-Signierung.
+  `libsafeky_ffi.so`, `libiroh.so` und `libiroh_relay.so` für `arm64-v8a`,
+  `armeabi-v7a` und `x86_64` gebaut.
+- `.\gradlew.bat clean assembleDebug lintDebug` (Gradle 9.6.0, AGP 9.5.3,
+  JDK 25, Android SDK Platform 36, Build-Tools 36.1.0) → `BUILD SUCCESSFUL`,
+  Lint ohne Fehler (nur Versions-/Stilhinweise, u. a. JNA-16-KB-Alignment).
+- APK `app/build/outputs/apk/debug/app-debug.apk` (ca. 71 MB) enthält
+  `libsafeky_ffi.so`, `libiroh.so`, `libiroh_relay.so` und JNA für alle drei
+  ABIs; `aapt2 dump permissions` bestätigt `USE_BIOMETRIC`,
+  `USE_FINGERPRINT`, `INTERNET`, `ACCESS_NETWORK_STATE` sowie die
+  AndroidX-interne Permission.
+- **Emulator-Smoke-Test (Android 36, `google_apis` x86_64, Headless):**
+  `adb install -r` erfolgreich, `MainActivity` startet ohne Crash,
+  Onboarding zeigt auch „Per Einladung paaren“, Vault-Erstellung mit
+  Passphrase und einmaligem Recovery-Code funktioniert, Einstellungen öffnen,
+  Sync-Screen bindet den iroh-Endpunkt und zeigt die Geräteliste (Revision 1),
+  „Neues Gerät paaren“ erzeugt einen `safeky-invite-v1`-Einladungstext; keine
+  `AndroidRuntime`-Fehler.
+- **Transport-Stand (FFI):** `cargo test --workspace` (inkl. `transport_flow`:
+  QR-Matrix, SAS-Pairing mit falschem/korrektem Code, Erstsnapshot,
+  Peer-Lernen, bidirektionaler iroh-Sync, stabile Endpoint-ID) grün.
+- **Offen:** Zwei-Geräte-/Mehrgeräte-Paarung und Sync zwischen echtem
+  Android-Gerät und Desktop (Cross-NAT/CGNAT), UI-/Autofill-/Biometrie-Smoke-
+  Tests, Instrumentationstests, Release-Signierung.
 
 ## Struktur
 
@@ -160,7 +168,7 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
 - `data/VaultRepository.kt` – FFI-Sitzungen, atomare Container-Speicherung,
   Auto-Lock-nahe Vault-Operationen, Import/Export, Sync-Bundles.
 - `data/AppSettings.kt` – lokale Einstellungen (Theme, Auto-Lock, Gerätename,
-  Biometrie-Flag).
+  Biometrie-Flag, Relay-URLs, Peers, Transportschlüssel).
 - `crypto/BiometricUnlock.kt` – Keystore-Schlüssel und BiometricPrompt.
 - `autofill/SafekyAutofillService.kt` – AutofillService mit
   `AssistStructure`-Parsing.
