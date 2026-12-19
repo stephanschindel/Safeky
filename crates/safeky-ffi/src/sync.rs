@@ -33,6 +33,145 @@ struct SyncState {
     node: SyncNode,
 }
 
+/// Snapshot of the sync-relevant data from an unlocked vault.
+pub(crate) struct VaultSyncData {
+    vault_id: [u8; 16],
+    epoch: u64,
+    items: Vec<safeky_model::Item>,
+    folders: Vec<safeky_model::Folder>,
+    attachments: Vec<(AttachmentId, Vec<u8>)>,
+}
+
+/// Resolved sync state read from a node before applying it to a vault.
+pub(crate) struct NodeVaultData {
+    pub(crate) vault_id: [u8; 16],
+    pub(crate) epoch: u64,
+    pub(crate) items: Vec<safeky_model::Item>,
+    pub(crate) folders: Vec<safeky_model::Folder>,
+    pub(crate) attachments: Vec<(AttachmentId, Vec<u8>)>,
+}
+
+pub(crate) fn vault_sync_data(vault: &Arc<VaultSession>) -> Result<VaultSyncData, FfiError> {
+    let unlocked = vault.lock()?;
+    Ok(VaultSyncData {
+        vault_id: *unlocked.vault_id().as_bytes(),
+        epoch: unlocked.epoch(),
+        items: unlocked.items().cloned().collect(),
+        folders: unlocked.folders().cloned().collect(),
+        attachments: unlocked
+            .attachments()
+            .map(|(id, blob)| (*id, blob.to_vec()))
+            .collect(),
+    })
+}
+
+pub(crate) fn publish_data_to_node(
+    node: &mut SyncNode,
+    data: &VaultSyncData,
+) -> Result<(), safeky_p2p::P2pError> {
+    if node.vault_id() != data.vault_id || node.epoch() != data.epoch {
+        return Err(safeky_p2p::P2pError::Format(
+            "vault id or epoch does not match the sync node".into(),
+        ));
+    }
+
+    let live_items: BTreeSet<[u8; 16]> = data.items.iter().map(|item| item.id.to_bytes()).collect();
+    for item in &data.items {
+        node.set_item(item)?;
+    }
+    let existing_item_ids: Vec<[u8; 16]> = node.item_ids().copied().collect();
+    for id in existing_item_ids {
+        if !live_items.contains(&id) {
+            let active = node.item(&id).is_some_and(|doc| doc.is_active());
+            if active {
+                node.delete_item(&id)?;
+            }
+        }
+    }
+
+    let live_folders: BTreeSet<[u8; 16]> = data
+        .folders
+        .iter()
+        .map(|folder| folder.id.to_bytes())
+        .collect();
+    for folder in &data.folders {
+        node.set_folder(folder)?;
+    }
+    let existing_folder_ids: Vec<[u8; 16]> = node.folder_ids().copied().collect();
+    for id in existing_folder_ids {
+        if !live_folders.contains(&id) {
+            let active = node.folder(&id).is_some_and(|doc| doc.is_active());
+            if active {
+                node.delete_folder(&id)?;
+            }
+        }
+    }
+
+    let live_attachments: BTreeSet<[u8; 16]> = data
+        .attachments
+        .iter()
+        .map(|(id, _)| id.to_bytes())
+        .collect();
+    for (id, bytes) in &data.attachments {
+        node.set_attachment(id.to_bytes(), bytes.clone())?;
+    }
+    let existing_attachment_ids: Vec<[u8; 16]> = node.attachment_ids().copied().collect();
+    for id in existing_attachment_ids {
+        if !live_attachments.contains(&id) {
+            node.remove_attachment(&id);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_node_data(node: &SyncNode) -> Result<NodeVaultData, safeky_p2p::P2pError> {
+    let items = node.resolved_items()?;
+    let folders = node.resolved_folders()?;
+    let attachments = node
+        .attachment_ids()
+        .filter_map(|id| {
+            node.attachment(id)
+                .map(|bytes| (AttachmentId::from_bytes(*id), bytes.to_vec()))
+        })
+        .collect::<Vec<_>>();
+    Ok(NodeVaultData {
+        vault_id: node.vault_id(),
+        epoch: node.epoch(),
+        items,
+        folders,
+        attachments,
+    })
+}
+
+pub(crate) fn apply_data_to_vault(
+    data: &NodeVaultData,
+    vault: &Arc<VaultSession>,
+) -> Result<ApplySyncSummary, FfiError> {
+    let mut unlocked = vault.lock()?;
+    if unlocked.vault_id().as_bytes() != &data.vault_id || unlocked.epoch() != data.epoch {
+        return Err(FfiError::sync(
+            "vault id or epoch does not match the sync node",
+        ));
+    }
+    let old_folders: Vec<safeky_model::Folder> = unlocked.folders().cloned().collect();
+    let old_items: Vec<safeky_model::Item> = unlocked.items().cloned().collect();
+    unlocked.replace_folders(data.folders.clone())?;
+    if let Err(error) = unlocked.replace_items(data.items.clone()) {
+        let _ = unlocked.replace_folders(old_folders);
+        return Err(error.into());
+    }
+    if let Err(error) = unlocked.replace_attachments(data.attachments.clone()) {
+        let _ = unlocked.replace_folders(old_folders);
+        let _ = unlocked.replace_items(old_items);
+        return Err(error.into());
+    }
+    Ok(ApplySyncSummary {
+        item_count: usize_to_u32(data.items.len(), "item count")?,
+        folder_count: usize_to_u32(data.folders.len(), "folder count")?,
+        attachment_count: usize_to_u32(data.attachments.len(), "attachment count")?,
+    })
+}
+
 /// Open (or create) an encrypted SQLite sync store for an unlocked vault.
 ///
 /// The first call on an empty store generates the device identity inside the
@@ -45,9 +184,23 @@ pub fn open_sync_session(
     db_path: String,
     device_name: String,
 ) -> Result<Arc<SyncSession>, FfiError> {
+    let (conn, node) = open_node_store(&vault, &db_path, &device_name)?;
+    Ok(Arc::new(SyncSession {
+        inner: Mutex::new(SyncState { conn, node }),
+    }))
+}
+
+/// Open or create the encrypted SQLite sync store and load (or create) the
+/// sync node for the unlocked vault. Shared by the bundle-only session and the
+/// iroh transport session.
+pub(crate) fn open_node_store(
+    vault: &Arc<VaultSession>,
+    db_path: &str,
+    device_name: &str,
+) -> Result<(Connection, SyncNode), FfiError> {
     let keys = vault.sync_keys_snapshot()?;
     let mut conn =
-        Connection::open(&db_path).map_err(|_| FfiError::io("could not open sync store"))?;
+        Connection::open(db_path).map_err(|_| FfiError::io("could not open sync store"))?;
     let initialised = sync_store_has_format(&conn)?;
     let node = if initialised {
         SyncNode::load_sqlite(&mut conn, keys.root_key(), keys.vault_key())?
@@ -55,7 +208,7 @@ pub fn open_sync_session(
         let identity = DeviceIdentity::generate()?;
         let node = SyncNode::new_named(
             identity,
-            &device_name,
+            device_name,
             keys.root_key().clone(),
             keys.vault_key().clone(),
             keys.vault_id().to_bytes(),
@@ -74,9 +227,7 @@ pub fn open_sync_session(
             "sync store epoch does not match the unlocked vault; reopen after epoch rotation",
         ));
     }
-    Ok(Arc::new(SyncSession {
-        inner: Mutex::new(SyncState { conn, node }),
-    }))
+    Ok((conn, node))
 }
 
 fn sync_store_has_format(conn: &Connection) -> Result<bool, FfiError> {
@@ -279,66 +430,9 @@ impl SyncSession {
     /// into this sync node (including tombstones for removed entries). The
     /// vault must be in the same vault and epoch as this node.
     pub fn publish_vault(&self, vault: Arc<VaultSession>) -> Result<(), FfiError> {
-        let (vault_id, epoch, items, folders, attachments) = {
-            let unlocked = vault.lock()?;
-            (
-                hex_encode(unlocked.vault_id().as_bytes()),
-                unlocked.epoch(),
-                unlocked.items().cloned().collect::<Vec<_>>(),
-                unlocked.folders().cloned().collect::<Vec<_>>(),
-                unlocked
-                    .attachments()
-                    .map(|(id, blob)| (*id, blob.to_vec()))
-                    .collect::<Vec<_>>(),
-            )
-        };
+        let data = vault_sync_data(&vault)?;
         let mut state = self.lock()?;
-        if hex_encode(&state.node.vault_id()) != vault_id || state.node.epoch() != epoch {
-            return Err(FfiError::sync(
-                "vault id or epoch does not match the sync node",
-            ));
-        }
-
-        let live_items: BTreeSet<[u8; 16]> = items.iter().map(|item| item.id.to_bytes()).collect();
-        for item in &items {
-            state.node.set_item(item)?;
-        }
-        let existing_item_ids: Vec<[u8; 16]> = state.node.item_ids().copied().collect();
-        for id in existing_item_ids {
-            if !live_items.contains(&id) {
-                let active = state.node.item(&id).is_some_and(|doc| doc.is_active());
-                if active {
-                    state.node.delete_item(&id)?;
-                }
-            }
-        }
-
-        let live_folders: BTreeSet<[u8; 16]> =
-            folders.iter().map(|folder| folder.id.to_bytes()).collect();
-        for folder in &folders {
-            state.node.set_folder(folder)?;
-        }
-        let existing_folder_ids: Vec<[u8; 16]> = state.node.folder_ids().copied().collect();
-        for id in existing_folder_ids {
-            if !live_folders.contains(&id) {
-                let active = state.node.folder(&id).is_some_and(|doc| doc.is_active());
-                if active {
-                    state.node.delete_folder(&id)?;
-                }
-            }
-        }
-
-        let live_attachments: BTreeSet<[u8; 16]> =
-            attachments.iter().map(|(id, _)| id.to_bytes()).collect();
-        for (id, bytes) in &attachments {
-            state.node.set_attachment(id.to_bytes(), bytes.clone())?;
-        }
-        let existing_attachment_ids: Vec<[u8; 16]> = state.node.attachment_ids().copied().collect();
-        for id in existing_attachment_ids {
-            if !live_attachments.contains(&id) {
-                state.node.remove_attachment(&id);
-            }
-        }
+        publish_data_to_node(&mut state.node, &data)?;
         Ok(())
     }
 
@@ -346,51 +440,11 @@ impl SyncSession {
     /// the resolved sync state. Fails before changing the vault when conflicts
     /// are unresolved or the epoch does not match.
     pub fn apply_to_vault(&self, vault: Arc<VaultSession>) -> Result<ApplySyncSummary, FfiError> {
-        let (vault_id, epoch, items, folders, attachments) = {
+        let data = {
             let state = self.lock()?;
-            let items = state.node.resolved_items()?;
-            let folders = state.node.resolved_folders()?;
-            let attachments = state
-                .node
-                .attachment_ids()
-                .filter_map(|id| {
-                    state
-                        .node
-                        .attachment(id)
-                        .map(|bytes| (AttachmentId::from_bytes(*id), bytes.to_vec()))
-                })
-                .collect::<Vec<_>>();
-            (
-                hex_encode(&state.node.vault_id()),
-                state.node.epoch(),
-                items,
-                folders,
-                attachments,
-            )
+            collect_node_data(&state.node)?
         };
-        let mut unlocked = vault.lock()?;
-        if hex_encode(unlocked.vault_id().as_bytes()) != vault_id || unlocked.epoch() != epoch {
-            return Err(FfiError::sync(
-                "vault id or epoch does not match the sync node",
-            ));
-        }
-        let old_folders: Vec<safeky_model::Folder> = unlocked.folders().cloned().collect();
-        let old_items: Vec<safeky_model::Item> = unlocked.items().cloned().collect();
-        unlocked.replace_folders(folders.clone())?;
-        if let Err(error) = unlocked.replace_items(items.clone()) {
-            let _ = unlocked.replace_folders(old_folders);
-            return Err(error.into());
-        }
-        if let Err(error) = unlocked.replace_attachments(attachments.clone()) {
-            let _ = unlocked.replace_folders(old_folders);
-            let _ = unlocked.replace_items(old_items);
-            return Err(error.into());
-        }
-        Ok(ApplySyncSummary {
-            item_count: usize_to_u32(items.len(), "item count")?,
-            folder_count: usize_to_u32(folders.len(), "folder count")?,
-            attachment_count: usize_to_u32(attachments.len(), "attachment count")?,
-        })
+        apply_data_to_vault(&data, &vault)
     }
 
     /// Export a signed, encrypted sync bundle for all local records.

@@ -107,6 +107,12 @@ pub struct VaultSession {
 }
 
 impl VaultSession {
+    pub(crate) fn from_unlocked(unlocked: UnlockedVault) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(unlocked),
+        })
+    }
+
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, UnlockedVault>, FfiError> {
         self.inner
             .lock()

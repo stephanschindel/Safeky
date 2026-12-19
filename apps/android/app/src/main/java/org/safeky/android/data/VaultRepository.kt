@@ -22,11 +22,16 @@ import uniffi.safeky_ffi.ExportOutputRecord
 import uniffi.safeky_ffi.FolderRecord
 import uniffi.safeky_ffi.ImportApplySummary
 import uniffi.safeky_ffi.ImportPreviewRecord
+import uniffi.safeky_ffi.InviteRecord
+import uniffi.safeky_ffi.IrohSession
 import uniffi.safeky_ffi.ItemKindRecord
 import uniffi.safeky_ffi.ItemRecord
 import uniffi.safeky_ffi.ItemSummary
-import uniffi.safeky_ffi.SyncSession
+import uniffi.safeky_ffi.JoinStartRecord
+import uniffi.safeky_ffi.PairingJoin
+import uniffi.safeky_ffi.PendingPairingRecord
 import uniffi.safeky_ffi.TotpCode
+import uniffi.safeky_ffi.TransportDiscovery
 import uniffi.safeky_ffi.VaultSession
 import uniffi.safeky_ffi.VaultSummary
 import uniffi.safeky_ffi.createVault as ffiCreateVault
@@ -34,7 +39,8 @@ import uniffi.safeky_ffi.importBitwardenJson
 import uniffi.safeky_ffi.importCsvFile
 import uniffi.safeky_ffi.importKdbxFile
 import uniffi.safeky_ffi.importOnepuxFile
-import uniffi.safeky_ffi.openSyncSession
+import uniffi.safeky_ffi.openIrohSession
+import uniffi.safeky_ffi.startPairingJoin
 import uniffi.safeky_ffi.unlockVault as ffiUnlockVault
 import uniffi.safeky_ffi.unlockVaultWithRecovery as ffiUnlockVaultWithRecovery
 
@@ -72,7 +78,8 @@ class VaultRepository(
     private val mutex = Mutex()
 
     private var session: VaultSession? = null
-    private var syncSession: SyncSession? = null
+    private var irohSession: IrohSession? = null
+    private var pairingJoin: PairingJoin? = null
 
     private val _state = MutableStateFlow<VaultState>(
         if (vaultFile.exists()) VaultState.Locked else VaultState.NoVault,
@@ -89,15 +96,40 @@ class VaultRepository(
     }
 
     private fun closeSessionsLocked() {
-        runCatching { syncSession?.close() }
-        syncSession = null
+        pairingJoin?.let { join ->
+            runCatching { join.cancel() }
+            runCatching { join.close() }
+        }
+        pairingJoin = null
+        irohSession?.let { sync ->
+            runCatching { sync.shutdown() }
+            runCatching { sync.close() }
+        }
+        irohSession = null
         runCatching { session?.close() }
         session = null
     }
 
+    private fun closeIrohLocked() {
+        pairingJoin?.let { join ->
+            runCatching { join.cancel() }
+            runCatching { join.close() }
+        }
+        pairingJoin = null
+        irohSession?.let { sync ->
+            runCatching { sync.shutdown() }
+            runCatching { sync.close() }
+        }
+        irohSession = null
+    }
+
+    private fun resetSyncStoreLocked() {
+        closeIrohLocked()
+        if (syncDbFile.exists()) syncDbFile.delete()
+    }
+
     private fun replaceSessionLocked(newSession: VaultSession) {
-        runCatching { syncSession?.close() }
-        syncSession = null
+        closeIrohLocked()
         runCatching { session?.close() }
         session = newSession
     }
@@ -151,6 +183,7 @@ class VaultRepository(
         }
         val creation = ffiCreateVault(passphrase, name.trim(), null)
         val unlocked = ffiUnlockVault(creation.vaultBytes, passphrase)
+        resetSyncStoreLocked()
         writeAtomic(vaultFile, creation.vaultBytes)
         replaceSessionLocked(unlocked)
         _recoveryCode.value = creation.recoveryCode
@@ -272,6 +305,7 @@ class VaultRepository(
         } else {
             ffiUnlockVault(bytes, secret)
         }
+        resetSyncStoreLocked()
         replaceSessionLocked(unlocked)
         writeAtomic(vaultFile, bytes)
         _recoveryCode.value = null
@@ -349,28 +383,32 @@ class VaultRepository(
     }
 
     // ---------------------------------------------------------------------
-    // Sync core (encrypted SQLite node + bundle exchange; transport is TBD)
+    // P2P sync and pairing over iroh (QUIC/mDNS/optional custom relays)
     // ---------------------------------------------------------------------
 
-    private fun ensureSyncSessionLocked(deviceName: String): SyncSession {
-        syncSession?.let { return it }
+    private fun ensureIrohSessionLocked(deviceName: String): IrohSession {
+        irohSession?.let { return it }
         val active = requireSessionLocked()
-        val created = openSyncSession(
+        val prefs = settings.preferences.value
+        val created = openIrohSession(
             active,
             syncDbFile.absolutePath,
             deviceName.trim().ifEmpty { "Android-Gerät" },
+            settings.transportKey(),
+            prefs.relayUrls,
+            TransportDiscovery.MDNS,
         )
-        syncSession = created
+        irohSession = created
         return created
     }
 
     suspend fun syncDeviceList(deviceName: String): List<DeviceEntryRecord> = lockedIo {
-        ensureSyncSessionLocked(deviceName).deviceList()
+        ensureIrohSessionLocked(deviceName).deviceList()
     }
 
     suspend fun syncExportBundle(deviceName: String): ByteArray = lockedIo {
         val active = requireSessionLocked()
-        val sync = ensureSyncSessionLocked(deviceName)
+        val sync = ensureIrohSessionLocked(deviceName)
         sync.publishVault(active)
         sync.save()
         sync.exportBundle()
@@ -381,11 +419,131 @@ class VaultRepository(
         bundleBytes: ByteArray,
     ): ApplySyncSummary = lockedIo {
         val active = requireSessionLocked()
-        val sync = ensureSyncSessionLocked(deviceName)
+        val sync = ensureIrohSessionLocked(deviceName)
         sync.importBundle(bundleBytes)
         val summary = sync.applyToVault(active)
         sync.save()
         persistLocked(active)
         summary
+    }
+
+    suspend fun syncCurrentEndpointId(deviceName: String): String = lockedIo {
+        ensureIrohSessionLocked(deviceName).endpointId()
+    }
+
+    suspend fun syncCreateInvite(deviceName: String): InviteRecord = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.publishVault(active)
+        sync.save()
+        sync.createInvite(null)
+    }
+
+    suspend fun syncPendingPairing(deviceName: String): PendingPairingRecord? = lockedIo {
+        ensureIrohSessionLocked(deviceName).pendingPairing()
+    }
+
+    suspend fun syncConfirmPairing(
+        deviceName: String,
+        sas: String,
+        joinerDeviceId: String,
+        joinerName: String,
+    ): Boolean = lockedIo {
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.confirmPairing(sas.trim())
+        val learned = sync.waitForPeer(joinerDeviceId, 60_000)
+        sync.save()
+        if (learned != null) {
+            settings.addOrUpdatePeer(
+                SyncPeer(
+                    deviceId = learned.deviceId,
+                    label = joinerName,
+                    endpointId = learned.endpointId,
+                    addresses = learned.addresses,
+                ),
+            )
+            true
+        } else {
+            false
+        }
+    }
+
+    suspend fun syncCancelPairing(deviceName: String) = lockedIo {
+        irohSession?.let { runCatching { it.cancelPairing() } }
+    }
+
+    suspend fun syncWithPeer(deviceName: String, peer: SyncPeer): ApplySyncSummary = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        val summary = sync.syncWithPeer(active, peer.endpointId, peer.addresses)
+        persistLocked(active)
+        summary
+    }
+
+    suspend fun pairingJoinStart(inviteText: String, deviceName: String): JoinStartRecord = lockedIo {
+        if (vaultFile.exists()) {
+            throw IllegalStateException("Es existiert bereits ein lokaler Vault.")
+        }
+        if (inviteText.isBlank()) {
+            throw IllegalArgumentException("Bitte Einladungstext einfügen.")
+        }
+        pairingJoin?.let { join ->
+            runCatching { join.cancel() }
+            runCatching { join.close() }
+        }
+        pairingJoin = null
+        val prefs = settings.preferences.value
+        val join = startPairingJoin(
+            inviteText.trim(),
+            deviceName.trim().ifEmpty { "Android-Gerät" },
+            settings.transportKey(),
+            prefs.relayUrls,
+            TransportDiscovery.MDNS,
+        )
+        pairingJoin = join
+        join.startInfo()
+    }
+
+    suspend fun pairingJoinCancel() = lockedIo {
+        pairingJoin?.let { join ->
+            runCatching { join.cancel() }
+            runCatching { join.close() }
+        }
+        pairingJoin = null
+    }
+
+    suspend fun pairingJoinConfirm(
+        sas: String,
+        vaultName: String,
+        passphrase: String,
+    ): String = lockedIo {
+        if (vaultFile.exists()) {
+            throw IllegalStateException("Es existiert bereits ein lokaler Vault.")
+        }
+        val join = pairingJoin ?: throw IllegalStateException("Kein Pairing aktiv.")
+        val result = join.confirm(
+            sas.trim(),
+            vaultName.trim(),
+            passphrase,
+            syncDbFile.absolutePath,
+            null,
+        )
+        pairingJoin = null
+        runCatching { join.close() }
+        writeAtomic(vaultFile, result.vaultBytes)
+        runCatching { session?.close() }
+        session = result.vault
+        irohSession = result.sync
+        settings.addOrUpdatePeer(
+            SyncPeer(
+                deviceId = result.inviterDeviceId,
+                label = result.inviterName,
+                endpointId = result.inviterEndpointId,
+                addresses = result.inviterAddresses,
+            ),
+        )
+        _recoveryCode.value = result.recoveryCode
+        _state.value = VaultState.Unlocked(result.vault.summary())
+        result.recoveryCode
     }
 }

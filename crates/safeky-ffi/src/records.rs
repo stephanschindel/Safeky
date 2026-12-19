@@ -273,3 +273,74 @@ pub struct ApplySyncSummary {
     pub folder_count: u32,
     pub attachment_count: u32,
 }
+
+/// Address discovery mode for the iroh transport endpoint. Never uses the
+/// public n0 preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum TransportDiscovery {
+    /// LAN discovery via mDNS on the dedicated `safeky-sync` service name.
+    Mdns,
+    /// No discovery; peers are addressed by explicit endpoint hints only.
+    Disabled,
+}
+
+/// Square QR code matrix (row-major, 1 = dark module, 0 = light module) for
+/// rendering a pairing invite without extra client dependencies.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct QrCodeRecord {
+    pub size: u32,
+    pub modules: Vec<u8>,
+}
+
+/// One-time pairing invitation created by an already paired device. `qr` is
+/// present only when the invite fits in a QR code; the hybrid post-quantum
+/// signed invite currently exceeds QR capacity, so clients should offer the
+/// invite text for copy/share as well.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct InviteRecord {
+    pub invite_text: String,
+    pub endpoint_id: String,
+    pub expires_at: i64,
+    pub qr: Option<QrCodeRecord>,
+}
+
+/// Pending pairing on the inviter side after the new device offered its keys.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PendingPairingRecord {
+    pub inviter_device: String,
+    pub joiner_device: String,
+    pub joiner_name: String,
+    pub sas: String,
+}
+
+/// Endpoint id and address hints most recently learned for a peer device.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LearnedPeerRecord {
+    pub device_id: String,
+    pub endpoint_id: String,
+    pub addresses: Vec<String>,
+}
+
+/// Joiner-side pairing state before the user confirms the SAS.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct JoinStartRecord {
+    pub sas: String,
+    pub inviter_name: String,
+    pub inviter_device_id: String,
+    pub inviter_endpoint_id: String,
+    pub inviter_addresses: Vec<String>,
+}
+
+/// Result of a completed pairing join: a fresh local vault plus the bound
+/// iroh sync session that already contains the paired snapshot.
+#[derive(uniffi::Record)]
+pub struct JoinResultRecord {
+    pub vault_bytes: Vec<u8>,
+    pub recovery_code: String,
+    pub vault: std::sync::Arc<crate::vault::VaultSession>,
+    pub sync: std::sync::Arc<crate::transport::IrohSession>,
+    pub inviter_name: String,
+    pub inviter_device_id: String,
+    pub inviter_endpoint_id: String,
+    pub inviter_addresses: Vec<String>,
+}

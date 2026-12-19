@@ -5,8 +5,9 @@
 Native Android-App (Kotlin, Jetpack Compose, minSdk 26) auf Basis des
 gemeinsamen Rust-Cores und der UniFFI-Bindings aus
 [`crates/safeky-ffi`](../../crates/safeky-ffi/README.md). Der Vault bleibt
-vollständig lokal und offline; die App besitzt bewusst **keine
-INTERNET-Berechtigung**.
+vollständig lokal und offline; die `INTERNET`-Berechtigung wird ausschließlich
+für den optionalen P2P-Sync über iroh (QUIC, mDNS, konfigurierbare Custom-Relays)
+genutzt – es gibt keinen Safeky-Server und kein Konto.
 
 ## Voraussetzungen
 
@@ -85,19 +86,26 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   E-Mail- und Passwortfelder werden über `autofillHints` erkannt. Bei
   gesperrtem Vault werden keine Datensätze angeboten; maximal 10 Vorschläge.
   Speichern per Autofill ist noch nicht implementiert.
-- **Sync-Kern (Beta):** Geräteliste anzeigen, Vault in den verschlüsselten
-  SQLite-Store veröffentlichen und signierte/verschlüsselte Sync-Bundles per
-  SAF exportieren/importieren (übernimmt aufgelöste Items/Ordner/Anhänge in
-  den Vault).
+- **P2P-Sync über iroh (Alpha):** Geräteliste anzeigen, Invite erstellen und
+  SAS-basiert bestätigen (`IrohSession`), Pairing als neues Gerät per
+  Einladungstext im Onboarding (`PairingJoin`, inkl. neuem Vault und
+  Recovery-Code), Peers mit gelerntem Endpoint/Adresshinweisen speichern und
+  bidirektional synchronisieren (`sync_with_peer`), optional eigene Relay-URLs
+  konfigurieren; manueller Sync-Bundle-Export/-Import bleibt als Fallback.
+  `INTERNET`/`ACCESS_NETWORK_STATE` sind dafür im Manifest gesetzt.
 - **Darstellung:** Vier lokale Farbschemata (Hell, Dunkel, System, Hoher
   Kontrast) über gemeinsame Compose-Farbrollen.
 
 ## Sicherheits- und Entwurfsgrenzen (bewusst offen)
 
-- **Kein P2P-Transport über FFI:** `safeky-p2p-iroh` (QUIC/mDNS/Relays,
-  Pairing-Aushandlung, QR-/SAS-Flow, Cross-NAT) ist nicht angebunden. Sync ist
-  daher nur manueller Bundle-Austausch; Gerätewiderruf/Epochenrotation und
-  Konfliktlöse-UI sind noch nicht ausgebaut.
+- **Kein QR-Scanner / kein QR für volle Einladungen:** Der hybride
+  post-quanten-signierte Einladungstext ist zu groß für einen QR-Code; die
+  Android-UI überträgt ihn daher als kopierbaren Text. `qr_matrix` in der
+  FFI-Schicht kann kurze Texte als Matrix liefern, Kamera-Scanning ist nicht
+  angebunden.
+- **Gerätewiderruf/Epochenrotation und Konfliktlöse-UI** sind auf Android noch
+  nicht ausgebaut (FFI-seitig existiert bislang keine High-Level-Revokation;
+  Konflikte melden den Fehler, ohne Auflösungsdialog).
 - **Kein CredentialProviderService/Passkey-Provider:** Android-14-Credential-
   Manager, Passkey-Erstellung/-Anmeldung (ES256) und Passkey-Verwaltungs-UI
   fehlen; die FFI-Schicht hat derzeit keine WebAuthn-/Signier-Bindings.
@@ -132,12 +140,18 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   `libsafeky_ffi.so` für `arm64-v8a`, `armeabi-v7a` und `x86_64` gebaut.
 - `.\gradlew.bat assembleDebug lintDebug` (Gradle 9.6.0, AGP 9.5.3, JDK 25) →
   `BUILD SUCCESSFUL`, Lint ohne Fehler (nur Versions-/Stilhinweise).
-- APK `app/build/outputs/apk/debug/app-debug.apk` (ca. 28 MB) enthält
+- APK `app/build/outputs/apk/debug/app-debug.apk` (ca. 28 MB) enthielt
   `libsafeky_ffi.so` für alle drei ABIs sowie JNA; `aapt2 dump permissions`
-  bestätigt nur `USE_BIOMETRIC`/`USE_FINGERPRINT` (plus AndroidX-internes
-  Permission), **kein `INTERNET`**.
-- **Offen:** Installation/Start auf Emulator oder Gerät (kein Emulator/Gerät in
-  dieser Umgebung), UI-/Autofill-/Biometrie-Smoke-Tests, Release-Signierung.
+  bestätigte für den Alpha-Stand vor der Transport-Anbindung nur
+  `USE_BIOMETRIC`/`USE_FINGERPRINT` (plus AndroidX-internes Permission).
+- **Transport-Stand (FFI):** `cargo test -p safeky-ffi` (4 Kern-Flows +
+  `transport_flow`: QR-Matrix, SAS-Pairing mit falschem/korrektem Code,
+  Erstsnapshot, Peer-Lernen, bidirektionaler iroh-Sync, stabile Endpoint-ID)
+  grün; Kotlin-Bindings für die neuen APIs mit `uniffi-bindgen` erzeugt.
+- **Offen:** Gradle-Neubau/Lint und Geräte-/Emulator-Smoke-Tests nach der
+  Transport-Anbindung (in der aktuellen Arbeitsumgebung war kein Android SDK
+  gesetzt), Installation/Start, UI-/Autofill-/Biometrie-Smoke-Tests,
+  Release-Signierung.
 
 ## Struktur
 
@@ -150,6 +164,7 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
 - `crypto/BiometricUnlock.kt` – Keystore-Schlüssel und BiometricPrompt.
 - `autofill/SafekyAutofillService.kt` – AutofillService mit
   `AssistStructure`-Parsing.
-- `ui/` – Compose-Screens (`LockScreen`, `VaultScreens`, `SettingsScreens`),
+- `ui/` – Compose-Screens (`LockScreen` inkl. Pairing-Join,
+  `VaultScreens`, `SettingsScreens`, `SyncScreen` mit Invite/SAS/Peers/Relays),
   Theme, Clipboard-Helfer.
 - `scripts/` – Bindings-Generierung und cargo-ndk-Build.

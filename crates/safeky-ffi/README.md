@@ -2,10 +2,10 @@
 
 # Safeky FFI (Android-Vorbereitung, M5)
 
-UniFFI-0.33-Bindings des gemeinsamen Rust-Cores für native Clients, primär die
-geplante Android-App (Kotlin). Der lokale Vault, Pairing-/Sync-Kern,
-Import/Export und TOTP laufen vollständig über die bestehenden Crates; die
-Formate bleiben die intern eingefrorenen v1-Formate aus
+UniFFI-0.33-Bindings des gemeinsamen Rust-Cores für native Clients, primär
+die Android-App (Kotlin) in `apps/android`. Der lokale Vault, Pairing-/Sync-Kern,
+iroh-Transport, Import/Export und TOTP laufen vollständig über die bestehenden
+Crates; die Formate bleiben die intern eingefrorenen v1-Formate aus
 [ADR-0008](../../docs/adr/0008-internal-format-freeze.md).
 
 ## Bauen und testen
@@ -26,9 +26,9 @@ cargo run -p safeky-ffi --features cli --bin uniffi-bindgen -- `
 
 Die erzeugte Datei `uniffi/safeky_ffi/safeky_ffi.kt` nutzt JNA und muss zusammen
 mit der nativen Bibliothek (`safeky_ffi.dll`/`.so`) in die Android-App
-eingebunden werden. Ein Cross-Compile-/Gradle-Skript für Android-Targets
-(`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
-steht noch aus.
+eingebunden werden. Die Skripte unter `apps/android/scripts/` generieren die
+Bindings und bauen die nativen Bibliotheken für
+`aarch64-linux-android`, `armv7-linux-androideabi` und `x86_64-linux-android`.
 
 ## Umfang
 
@@ -48,21 +48,33 @@ steht noch aus.
   Ordner-Dokumente inkl. Tombstones, Konfliktabfrage, signierte/verschlüsselte
   Sync-Bundles (`export_bundle`/`import_bundle`), `publish_vault`/
   `apply_to_vault`, Pairing-Angebot, Commitment, SAS und `accept_joiner`.
+- **iroh-Transport (`IrohSession`, `PairingJoin`):** `open_iroh_session` bindet
+  einen langlebigen iroh-Endpunkt mit stabilem 32-Byte-Transportschlüssel
+  (`generate_transport_key`), optionalen Custom-Relays und mDNS
+  (`TransportDiscovery`), ohne n0-Preset. `create_invite`, `pending_pairing`,
+  `confirm_pairing`, `wait_for_peer`/`learned_peer`, `cancel_pairing` und
+  `sync_with_peer` decken den Inviter-Flow und bidirektionalen Sync ab;
+  `start_pairing_join` + `PairingJoin::confirm` liefern einen frisch
+  verschlüsselten Vault samt Recovery-Code und gebundenem Sync-Store.
+  `qr_matrix` liefert QR-Matrizen für kurze Texte (der hybride PQ-signierte
+  Einladungstext ist zu groß für einen QR-Code; `InviteRecord.qr` ist dann
+  `None` und der Einladungstext wird als Text/Datei übertragen).
 - **Fehler:** `FfiError` mit kurzen, geheimnisfreien Meldungen; Eingaben werden
   vor dem Aufruf der Core-Crates validiert.
 
 ## Nicht enthalten / offene Anschlüsse
 
-- **Kein Netzwerk-Transport:** `safeky-p2p-iroh` (QUIC/mDNS/Relays, Pairing-
-  Aushandlung, Cross-NAT) ist noch nicht über FFI angebunden. Die Sync-Bundles
-  und Pairing-Angebote können derzeit nur über einen vom Client bereitgestellten
-  Kanal ausgetauscht werden.
-- **Keine High-Level-Revokation/Epochenrotation:** `SyncSession` prüft beim
-  Öffnen, dass Vault- und Store-Epoche übereinstimmen; die Koordination von
-  Gerätewiderruf, Schlüsselrotation und erneutem Öffnen folgt mit der
-  Android-Orchestrierung.
-- **Kein Android-Projekt:** `apps/android` (Kotlin/Compose, Autofill-Service,
-  Credential Manager, Biometrie/Keystore, SAF-Backups) ist der nächste Schritt.
+- **Keine High-Level-Revokation/Epochenrotation:** `IrohSession`/`SyncSession`
+  prüfen beim Öffnen, dass Vault- und Store-Epoche übereinstimmen; die
+  Koordination von Gerätewiderruf, Schlüsselrotation, erneutem Öffnen und
+  UI-Konfliktlösung folgt mit der Android-Orchestrierung.
+- **Kein QR-Scanner:** Die FFI-Schicht rendert QR-Matrizen (`qr_matrix`), aber
+  scannen/Kamera ist Sache des Clients (Android nutzt derzeit den
+  Einladungstext). Volle Einladungen überschreiten die QR-Kapazität.
+- **Android-App:** `apps/android` (Kotlin/Compose, P2P-Sync, Autofill-Service,
+  Biometrie/Keystore, SAF-Backups) nutzt die Bindings; Credential
+  Manager/Passkeys, Anhangs-/Karten-/Identitäts-UI und Geräte-Smoke-Tests sind
+  offen.
 - **Android-Bindings:** `uniffi.toml` setzt `java_8_compatible = true`, damit
   die Kotlin-Bindings den JNA-Cleaner statt `java.lang.ref.Cleaner` (API 33+)
   nutzen und auf Android API 26+ laufen. Die Skripte unter `apps/android/scripts/`
@@ -91,4 +103,7 @@ steht noch aus.
 CRUD/Ordnern/Anhängen/Passphrase-/Recovery-Restore, Import-Vorschau + Anwenden +
 Klartext-Export (inkl. 1PUX-Fixture), OTP/TOTP/HOTP gegen RFC-Testvektoren sowie
 Sync-Session mit SQLite-Persistenz, Bundle-Import, Tombstones und
-Pairing-Helfern.
+Pairing-Helfern. `tests/transport_flow.rs` testet den iroh-Transport über die
+FFI-API: Einladung/QR-Matrix, QR-/SAS-Pairing mit falschem und korrektem SAS,
+Erstsnapshot, gelernten Peer, bidirektionalen Sync (`sync_with_peer`) und
+stabile Endpoint-ID beim Wiederöffnen mit demselben Transportschlüssel.
