@@ -27,7 +27,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/desktop/src-tauri"]` in der Root-`Cargo.toml`), nutzt aber die Core-Crates per Pfad. Plattformspezifische Tauri-Konfigurationen: `tauri.windows.conf.json`, `tauri.macos.conf.json`, `tauri.linux.conf.json`. GitHub-Actions-Workflow: [`.github/workflows/desktop-build.yml`](../../.github/workflows/desktop-build.yml) (Linux deb+AppImage, macOS Universal, Windows NSIS).
+Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/desktop/src-tauri"]` in der Root-`Cargo.toml`), nutzt aber die Core-Crates per Pfad. Plattformspezifische Tauri-Konfigurationen: `tauri.windows.conf.json`, `tauri.macos.conf.json`, `tauri.linux.conf.json`. GitHub-Actions-Workflow: [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) (Linux deb+AppImage, macOS Universal, Windows NSIS).
 
 ## Funktionen (Alpha-Stand)
 

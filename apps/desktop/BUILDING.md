@@ -123,7 +123,7 @@ Enthalten sind `vault.safeky`, `sync.db` und `settings.json` (Transport-Schlüss
 
 ## CI-Workflow
 
-[`.github/workflows/desktop-build.yml`](../../.github/workflows/desktop-build.yml) baut und testet die Desktop-App auf:
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) baut und testet die Desktop-App auf:
 
 - **ubuntu-22.04:** Linux-Abhängigkeiten, Backend-Tests, Clippy, Kontrast-Check, `deb` + `AppImage`, Upload als `safeky-linux`.
 - **macos-14:** Universal-Build (`arm64` + `x86_64`), Backend-Tests, Clippy, `.app` + `.dmg`, Upload als `safeky-macos-universal`.
