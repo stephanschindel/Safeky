@@ -17,6 +17,7 @@ const palettes = {
     "ok-soft": "#e7f6ed",
     warn: "#7a4b00",
     "warn-soft": "#fff4d6",
+    focus: "#2457d6",
   },
   dark: {
     bg: "#11151f",
@@ -32,6 +33,7 @@ const palettes = {
     "ok-soft": "#163323",
     warn: "#ffd479",
     "warn-soft": "#3a2f14",
+    focus: "#a8c4ff",
   },
   "high-contrast": {
     bg: "#000000",
@@ -47,6 +49,7 @@ const palettes = {
     "ok-soft": "#003018",
     warn: "#ffe066",
     "warn-soft": "#332a00",
+    focus: "#8dffb0",
   },
 };
 
@@ -60,6 +63,8 @@ const pairs = [
   ["danger", "danger-soft"],
   ["ok", "ok-soft"],
   ["warn", "warn-soft"],
+  ["focus", "surface"],
+  ["focus", "bg"],
 ];
 
 function luminance(hex) {

@@ -8,6 +8,8 @@ mod backend;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use backend::{
     AppPaths, AppState, AppStatus, BackupInfo, BackupPreview, ConflictSummary, CreateVaultResult,
     ExportSummary, FolderInfo, ImportPreview, ImportSummary, ItemDetail, ItemSummary,
@@ -133,6 +135,7 @@ async fn create_vault(
     vault_name: String,
     device_name: String,
 ) -> Result<CreateVaultResult, String> {
+    let passphrase = Zeroizing::new(passphrase);
     state
         .create_vault(&passphrase, &vault_name, &device_name)
         .await
@@ -140,6 +143,7 @@ async fn create_vault(
 
 #[tauri::command]
 async fn unlock_vault(state: State<'_, AppState>, passphrase: String) -> Result<AppStatus, String> {
+    let passphrase = Zeroizing::new(passphrase);
     state.unlock_vault(&passphrase).await
 }
 
@@ -170,6 +174,7 @@ async fn add_login(
     totp_input: String,
     folder_id: String,
 ) -> Result<ItemDetail, String> {
+    let password = Zeroizing::new(password);
     state
         .add_login(
             &title,
@@ -206,6 +211,7 @@ async fn update_login(
     totp_input: String,
     folder_id: String,
 ) -> Result<ItemDetail, String> {
+    let password = Zeroizing::new(password);
     state
         .update_login(
             &id,
@@ -237,8 +243,234 @@ async fn list_folders(state: State<'_, AppState>) -> Result<Vec<FolderInfo>, Str
 }
 
 #[tauri::command]
-async fn add_folder(state: State<'_, AppState>, name: String) -> Result<FolderInfo, String> {
-    state.add_folder(&name).await
+async fn add_folder(
+    state: State<'_, AppState>,
+    name: String,
+    parent_id: String,
+) -> Result<FolderInfo, String> {
+    state.add_folder(&name, &parent_id).await
+}
+
+#[tauri::command]
+async fn update_folder(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    parent_id: String,
+) -> Result<FolderInfo, String> {
+    state.update_folder(&id, &name, &parent_id).await
+}
+
+#[tauri::command]
+async fn delete_folder(state: State<'_, AppState>, id: String) -> Result<AppStatus, String> {
+    state.delete_folder(&id).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn add_card(
+    state: State<'_, AppState>,
+    title: String,
+    cardholder_name: String,
+    number: String,
+    expiry_month: u32,
+    expiry_year: u32,
+    cvv: String,
+    brand: String,
+    notes: String,
+    folder_id: String,
+) -> Result<ItemDetail, String> {
+    let number = Zeroizing::new(number);
+    let cvv = Zeroizing::new(cvv);
+    state
+        .add_card(
+            &title,
+            &cardholder_name,
+            &number,
+            expiry_month,
+            expiry_year,
+            &cvv,
+            &brand,
+            &notes,
+            &folder_id,
+        )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_card(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+    cardholder_name: String,
+    number: String,
+    expiry_month: u32,
+    expiry_year: u32,
+    cvv: String,
+    brand: String,
+    notes: String,
+    folder_id: String,
+) -> Result<ItemDetail, String> {
+    let number = Zeroizing::new(number);
+    let cvv = Zeroizing::new(cvv);
+    state
+        .update_card(
+            &id,
+            &title,
+            &cardholder_name,
+            &number,
+            expiry_month,
+            expiry_year,
+            &cvv,
+            &brand,
+            &notes,
+            &folder_id,
+        )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn add_identity(
+    state: State<'_, AppState>,
+    title: String,
+    first_name: String,
+    last_name: String,
+    email: String,
+    phone: String,
+    address_line1: String,
+    address_line2: String,
+    city: String,
+    postal_code: String,
+    country: String,
+    notes: String,
+    folder_id: String,
+) -> Result<ItemDetail, String> {
+    state
+        .add_identity(
+            &title,
+            &first_name,
+            &last_name,
+            &email,
+            &phone,
+            &address_line1,
+            &address_line2,
+            &city,
+            &postal_code,
+            &country,
+            &notes,
+            &folder_id,
+        )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_identity(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+    first_name: String,
+    last_name: String,
+    email: String,
+    phone: String,
+    address_line1: String,
+    address_line2: String,
+    city: String,
+    postal_code: String,
+    country: String,
+    notes: String,
+    folder_id: String,
+) -> Result<ItemDetail, String> {
+    state
+        .update_identity(
+            &id,
+            &title,
+            &first_name,
+            &last_name,
+            &email,
+            &phone,
+            &address_line1,
+            &address_line2,
+            &city,
+            &postal_code,
+            &country,
+            &notes,
+            &folder_id,
+        )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn add_passkey(
+    state: State<'_, AppState>,
+    item_id: String,
+    rp_id: String,
+    username: String,
+    credential_id_hex: String,
+    private_key_hex: String,
+    user_handle_hex: String,
+    algorithm: i64,
+    sign_count: u32,
+    transports: String,
+) -> Result<ItemDetail, String> {
+    let private_key_hex = Zeroizing::new(private_key_hex);
+    let credential_id_hex = Zeroizing::new(credential_id_hex);
+    let user_handle_hex = Zeroizing::new(user_handle_hex);
+    state
+        .add_passkey(
+            &item_id,
+            &rp_id,
+            &username,
+            &credential_id_hex,
+            &private_key_hex,
+            &user_handle_hex,
+            algorithm,
+            sign_count,
+            &transports,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn remove_passkey(
+    state: State<'_, AppState>,
+    item_id: String,
+    index: usize,
+) -> Result<ItemDetail, String> {
+    state.remove_passkey(&item_id, index).await
+}
+
+#[tauri::command]
+async fn add_attachment(
+    state: State<'_, AppState>,
+    item_id: String,
+    path: String,
+) -> Result<ItemDetail, String> {
+    state.add_attachment(&item_id, &path).await
+}
+
+#[tauri::command]
+async fn remove_attachment(
+    state: State<'_, AppState>,
+    item_id: String,
+    attachment_id: String,
+) -> Result<ItemDetail, String> {
+    state.remove_attachment(&item_id, &attachment_id).await
+}
+
+#[tauri::command]
+async fn download_attachment(
+    state: State<'_, AppState>,
+    item_id: String,
+    attachment_id: String,
+    path: String,
+) -> Result<u64, String> {
+    state
+        .download_attachment(&item_id, &attachment_id, &path)
+        .await
 }
 
 #[tauri::command]
@@ -292,6 +524,8 @@ async fn revoke_device(
     passphrase: String,
     recovery_code: String,
 ) -> Result<AppStatus, String> {
+    let passphrase = Zeroizing::new(passphrase);
+    let recovery_code = Zeroizing::new(recovery_code);
     state
         .revoke_device(&device_id, &passphrase, &recovery_code)
         .await
@@ -353,14 +587,15 @@ async fn join_start(
     device_name: String,
     passphrase: String,
 ) -> Result<JoinStartView, String> {
+    let passphrase = Zeroizing::new(passphrase);
     state
         .join_start(&invite_text, &vault_name, &device_name, &passphrase)
         .await
 }
 
 #[tauri::command]
-async fn join_confirm(state: State<'_, AppState>) -> Result<JoinFinishResult, String> {
-    state.join_confirm().await
+async fn join_confirm(state: State<'_, AppState>, sas: String) -> Result<JoinFinishResult, String> {
+    state.join_confirm(&sas).await
 }
 
 #[tauri::command]
@@ -373,6 +608,7 @@ async fn complete_epoch_rotation(
     state: State<'_, AppState>,
     recovery_code: String,
 ) -> Result<AppStatus, String> {
+    let recovery_code = Zeroizing::new(recovery_code);
     state.complete_epoch_rotation(&recovery_code).await
 }
 
@@ -407,6 +643,8 @@ async fn preview_backup(
     passphrase: String,
     recovery_code: String,
 ) -> Result<BackupPreview, String> {
+    let passphrase = Zeroizing::new(passphrase);
+    let recovery_code = Zeroizing::new(recovery_code);
     state
         .preview_backup(&path, &passphrase, &recovery_code)
         .await
@@ -419,6 +657,8 @@ async fn restore_backup(
     passphrase: String,
     recovery_code: String,
 ) -> Result<AppStatus, String> {
+    let passphrase = Zeroizing::new(passphrase);
+    let recovery_code = Zeroizing::new(recovery_code);
     state
         .restore_backup(&path, &passphrase, &recovery_code)
         .await
@@ -432,6 +672,8 @@ async fn merge_backup(
     recovery_code: String,
     prefer_newer: bool,
 ) -> Result<MergeResult, String> {
+    let passphrase = Zeroizing::new(passphrase);
+    let recovery_code = Zeroizing::new(recovery_code);
     state
         .merge_backup(&path, &passphrase, &recovery_code, prefer_newer)
         .await
@@ -445,6 +687,7 @@ async fn preview_import(
     keyfile_path: String,
     password: String,
 ) -> Result<ImportPreview, String> {
+    let password = Zeroizing::new(password);
     state
         .preview_import(&path, &format, &keyfile_path, &password)
         .await
@@ -458,6 +701,7 @@ async fn import_file(
     keyfile_path: String,
     password: String,
 ) -> Result<ImportSummary, String> {
+    let password = Zeroizing::new(password);
     state
         .import_file(&path, &format, &keyfile_path, &password)
         .await
@@ -470,6 +714,7 @@ async fn export_plaintext(
     format: String,
     passphrase: String,
 ) -> Result<ExportSummary, String> {
+    let passphrase = Zeroizing::new(passphrase);
     state.export_plaintext(&path, &format, &passphrase).await
 }
 
@@ -597,6 +842,17 @@ fn main() {
             update_note,
             list_folders,
             add_folder,
+            update_folder,
+            delete_folder,
+            add_card,
+            update_card,
+            add_identity,
+            update_identity,
+            add_passkey,
+            remove_passkey,
+            add_attachment,
+            remove_attachment,
+            download_attachment,
             totp_now,
             generate_password,
             touch_activity,

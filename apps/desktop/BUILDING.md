@@ -133,7 +133,7 @@ Der Workflow läuft bei Änderungen an `apps/desktop/**`, `crates/**` oder am Wo
 
 ## Verifikationsstatus
 
-- **Windows 11 (Build 26200):** `cargo test` (4 Backend-Tests), `cargo clippy --all-targets -- -D warnings`, `npm run build:debug` und Start geprüft.
+- **Windows 11 (Build 26200):** `cargo test` (6 Backend-Tests inkl. Backup-Restore-Drill mit Ordnern/Anhängen/Merge), `cargo clippy --all-targets -- -D warnings`, `node scripts/check-contrast.mjs`, `node scripts/check-accessibility.mjs`, `npm run build:debug` und Start geprüft.
 - **macOS/Linux:** Build-Konfiguration, plattformspezifische Tauri-Configs, Skripte und CI-Workflow sind eingerichtet; ein lokaler Build auf diesen Plattformen war in der Windows-Entwicklungsumgebung nicht möglich und wird durch den CI-Workflow abgesichert. Es fehlen noch plattformspezifische Smoke-Tests (Tray, Dateidialoge, Gatekeeper/Notarisierung, Paketinstallation) vor einer Beta.
 
 ## Bezug

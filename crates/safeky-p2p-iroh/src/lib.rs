@@ -32,7 +32,7 @@ use n0_error::{Result, StdResultExt, anyerr};
 use safeky_crypto::aead::SymmetricKey;
 use safeky_p2p::{
     DeviceId, DeviceIdentity, DeviceList, EpochKeyGrant, PairedVault, PairingBundle, PairingOffer,
-    SyncNode, inspect_bundle, pairing_sas,
+    SyncNode, pairing_offer_commitment, pairing_sas,
 };
 use tokio::sync::Mutex;
 
@@ -89,7 +89,10 @@ pub fn endpoint_id_for_key(transport_key: [u8; 32]) -> String {
 
 const ALPN_SYNC: &[u8] = b"safeky-sync/1";
 const ALPN_PAIR: &[u8] = b"safeky-pair/1";
-const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_FRAME_FIELDS: usize = 8;
+const MAX_INVITE_BYTES: usize = 64 * 1024;
+const MAX_INVITE_ADDRS: usize = 16;
 const MAX_SYNC_ROUNDS: usize = 4;
 const INVITE_PREFIX: &str = "safeky-invite-v1";
 const MDNS_SERVICE: &str = "safeky-sync";
@@ -252,6 +255,9 @@ fn parse_frame(bytes: &[u8]) -> Result<(u8, Vec<&[u8]>)> {
     };
     let mut fields = Vec::new();
     while !rest.is_empty() {
+        if fields.len() >= MAX_FRAME_FIELDS {
+            return Err(anyerr!("frame has too many fields"));
+        }
         if rest.len() < 4 {
             return Err(anyerr!("truncated frame length"));
         }
@@ -343,6 +349,9 @@ impl PairingInvite {
     }
 
     pub fn decode(text: &str) -> Result<Self> {
+        if text.len() > MAX_INVITE_BYTES {
+            return Err(anyerr!("pairing invite exceeds size limit"));
+        }
         let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
         let Some(header) = lines.next() else {
             return Err(anyerr!("empty pairing invite"));
@@ -376,6 +385,9 @@ impl PairingInvite {
                     );
                 }
                 "addr" => {
+                    if addrs.len() >= MAX_INVITE_ADDRS {
+                        return Err(anyerr!("too many address hints in pairing invite"));
+                    }
                     if let Some(ip) = value.strip_prefix("ip:") {
                         let socket = ip
                             .parse()
@@ -409,6 +421,8 @@ impl PairingInvite {
 
 struct PairingSession {
     inviter_offer: PairingOffer,
+    inviter_commit: [u8; 64],
+    joiner_commit: Option<[u8; 64]>,
     joiner_offer: Option<PairingOffer>,
     sas: Option<String>,
     confirmed: bool,
@@ -563,16 +577,7 @@ async fn handle_sync_frame(
             let node = guard.node_mut()?;
             apply_incoming_list(node, fields[0])?;
             let bundle = fields[1];
-            let header = inspect_bundle(bundle).anyerr()?;
-            if header.vault_id != node.vault_id() {
-                return Err(anyerr!("sync bundle belongs to a different vault"));
-            }
-            let Some(sender_entry) = node.device_list().get(&header.sender) else {
-                return Err(anyerr!("sender is not a known device"));
-            };
-            if sender_entry.status != safeky_p2p::DeviceStatus::Active {
-                return Err(anyerr!("sender device is revoked"));
-            }
+            let header = node.verify_bundle_from_peer(bundle).anyerr()?;
             let result = if header.epoch == node.epoch() {
                 node.import_bundle_from_peer(bundle).anyerr()?;
                 sync_response(node)
@@ -633,9 +638,37 @@ async fn handle_pair_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
     let (kind, fields) = parse_frame(request)?;
     let mut guard = state.lock().await;
     match kind {
+        // 0: commit exchange. The joiner commits to its offer before either
+        // side reveals its offer; this prevents SAS grinding.
         0 => {
+            if fields.len() != 1 || fields[0].len() != 64 {
+                return Err(anyerr!("pair commit must carry one 64-byte commitment"));
+            }
+            let mut joiner_commit = [0u8; 64];
+            joiner_commit.copy_from_slice(fields[0]);
+            let node_public = guard.node()?.public_identity();
+            let Some(session) = guard.pairing.as_mut() else {
+                return Err(anyerr!("no pairing invitation is active"));
+            };
+            if session.inviter_offer.is_expired(now_secs()) {
+                return Err(anyerr!("pairing invitation is expired"));
+            }
+            if session.inviter_offer.identity != node_public {
+                return Err(anyerr!("pairing session is inconsistent"));
+            }
+            if let Some(existing) = session.joiner_commit {
+                if existing != joiner_commit {
+                    return Err(anyerr!("pairing already in progress with another device"));
+                }
+            } else {
+                session.joiner_commit = Some(joiner_commit);
+            }
+            Ok(encode_frame(0, &[&session.inviter_commit]))
+        }
+        // 1: offer reveal after commitment exchange.
+        1 => {
             if fields.len() != 1 {
-                return Err(anyerr!("pair request must carry one offer"));
+                return Err(anyerr!("pair reveal must carry one offer"));
             }
             let joiner_offer = PairingOffer::from_bytes(fields[0]).anyerr()?;
             if joiner_offer.is_expired(now_secs()) {
@@ -650,6 +683,13 @@ async fn handle_pair_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
             }
             if session.inviter_offer.identity != node_public {
                 return Err(anyerr!("pairing session is inconsistent"));
+            }
+            let Some(expected_commit) = session.joiner_commit else {
+                return Err(anyerr!("pairing commitment has not been received"));
+            };
+            let actual_commit = pairing_offer_commitment(&joiner_offer).anyerr()?;
+            if actual_commit != expected_commit {
+                return Err(anyerr!("joiner offer does not match its commitment"));
             }
             if joiner_offer.identity.device_id() == node_public.device_id() {
                 return Err(anyerr!("cannot pair a device with itself"));
@@ -666,7 +706,8 @@ async fn handle_pair_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
             let inviter_offer_bytes = session.inviter_offer.to_bytes().anyerr()?;
             Ok(encode_frame(0, &[&inviter_offer_bytes]))
         }
-        1 => {
+        // 2: one-time bundle fetch after the inviter confirmed the SAS.
+        2 => {
             if fields.len() != 1 {
                 return Err(anyerr!("pair fetch must carry one offer"));
             }
@@ -674,6 +715,14 @@ async fn handle_pair_frame(state: &Arc<Mutex<HandlerState>>, request: &[u8]) -> 
             let Some(session) = guard.pairing.as_mut() else {
                 return Err(anyerr!("no pairing invitation is active"));
             };
+            if session.inviter_offer.is_expired(now_secs())
+                || session
+                    .joiner_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.is_expired(now_secs()))
+            {
+                return Err(anyerr!("pairing offers are expired"));
+            }
             let Some(existing) = &session.joiner_offer else {
                 return Err(anyerr!("pairing has not been started by the joiner"));
             };
@@ -873,8 +922,11 @@ impl IrohSyncNode {
             .node()?
             .create_pairing_offer(expires_at, self.config.relay_urls().to_vec())
             .anyerr()?;
+        let inviter_commit = pairing_offer_commitment(&offer).anyerr()?;
         guard.pairing = Some(PairingSession {
             inviter_offer: offer.clone(),
+            inviter_commit,
+            joiner_commit: None,
             joiner_offer: None,
             sas: None,
             confirmed: false,
@@ -920,6 +972,9 @@ impl IrohSyncNode {
             let Some(expected_sas) = &session.sas else {
                 return Err(anyerr!("pairing SAS is not ready"));
             };
+            if session.inviter_offer.is_expired(now_secs()) || joiner_offer.is_expired(now_secs()) {
+                return Err(anyerr!("pairing offers are expired"));
+            }
             (
                 session.inviter_offer.clone(),
                 joiner_offer.clone(),
@@ -1178,6 +1233,10 @@ impl PendingJoiner {
         .await
     }
 
+    fn pairing_offers_equal(actual: &PairingOffer, expected: &PairingOffer) -> bool {
+        actual == expected
+    }
+
     async fn start_internal(
         invite: &PairingInvite,
         identity: DeviceIdentity,
@@ -1191,36 +1250,85 @@ impl PendingJoiner {
         let transport_key = overrides.transport_key;
         let joiner_offer = PairingOffer::create_named(&identity, device_name).anyerr()?;
         let offer_bytes = joiner_offer.to_bytes().anyerr()?;
-        let request = encode_frame(0, &[&offer_bytes]);
-        let response =
-            ephemeral_rpc(invite.addr.clone(), config, overrides, ALPN_PAIR, &request).await?;
-        let (kind, fields) = parse_frame(&response)?;
-        match kind {
-            0 if fields.len() == 1 => {
-                let inviter_offer = PairingOffer::from_bytes(fields[0]).anyerr()?;
-                if inviter_offer.identity == joiner_offer.identity {
-                    return Err(anyerr!("inviter and joiner must be different devices"));
-                }
-                let sas = pairing_sas(&inviter_offer, &joiner_offer).anyerr()?;
-                Ok(Self {
-                    identity,
-                    joiner_offer,
-                    inviter_offer,
-                    sas,
-                    inviter_addr: invite.addr.clone(),
-                    config: config.clone(),
-                    transport_key,
-                })
+        let joiner_commit = pairing_offer_commitment(&joiner_offer).anyerr()?;
+
+        // Step 1: exchange commitments before revealing either offer.
+        let commit_request = encode_frame(0, &[&joiner_commit]);
+        let commit_response = ephemeral_rpc(
+            invite.addr.clone(),
+            config,
+            overrides.clone(),
+            ALPN_PAIR,
+            &commit_request,
+        )
+        .await?;
+        let (kind, fields) = parse_frame(&commit_response)?;
+        let inviter_commit = match kind {
+            0 if fields.len() == 1 && fields[0].len() == 64 => {
+                let mut commit = [0u8; 64];
+                commit.copy_from_slice(fields[0]);
+                commit
             }
             1 => {
                 let message = fields
                     .first()
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                     .unwrap_or_else(|| "unknown inviter error".into());
-                Err(anyerr!("inviter rejected pairing: {message}"))
+                return Err(anyerr!("inviter rejected pairing commitment: {message}"));
             }
-            _ => Err(anyerr!("unexpected pairing response")),
+            _ => return Err(anyerr!("unexpected pairing commitment response")),
+        };
+
+        // Step 2: reveal our offer and verify the inviter's revealed offer
+        // against its commitment and the signed invitation.
+        let reveal_request = encode_frame(1, &[&offer_bytes]);
+        let reveal_response = ephemeral_rpc(
+            invite.addr.clone(),
+            config,
+            overrides,
+            ALPN_PAIR,
+            &reveal_request,
+        )
+        .await?;
+        let (kind, fields) = parse_frame(&reveal_response)?;
+        let inviter_offer = match kind {
+            0 if fields.len() == 1 => PairingOffer::from_bytes(fields[0]).anyerr()?,
+            1 => {
+                let message = fields
+                    .first()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_else(|| "unknown inviter error".into());
+                return Err(anyerr!("inviter rejected pairing reveal: {message}"));
+            }
+            _ => return Err(anyerr!("unexpected pairing reveal response")),
+        };
+        let actual_inviter_commit = pairing_offer_commitment(&inviter_offer).anyerr()?;
+        if actual_inviter_commit != inviter_commit {
+            return Err(anyerr!(
+                "inviter offer does not match its pairing commitment"
+            ));
         }
+        if !Self::pairing_offers_equal(&inviter_offer, invite.offer()) {
+            return Err(anyerr!(
+                "inviter offer does not match the signed pairing invitation"
+            ));
+        }
+        if inviter_offer.is_expired(now_secs()) {
+            return Err(anyerr!("inviter pairing offer is expired"));
+        }
+        if inviter_offer.identity == joiner_offer.identity {
+            return Err(anyerr!("inviter and joiner must be different devices"));
+        }
+        let sas = pairing_sas(&inviter_offer, &joiner_offer).anyerr()?;
+        Ok(Self {
+            identity,
+            joiner_offer,
+            inviter_offer,
+            sas,
+            inviter_addr: invite.addr.clone(),
+            config: config.clone(),
+            transport_key,
+        })
     }
 
     pub fn sas(&self) -> &str {
@@ -1276,7 +1384,7 @@ impl PendingJoiner {
 
     async fn fetch_bundle_once(&self, overrides: &BindOverrides) -> Result<Vec<u8>> {
         let offer_bytes = self.joiner_offer.to_bytes().anyerr()?;
-        let request = encode_frame(1, &[&offer_bytes]);
+        let request = encode_frame(2, &[&offer_bytes]);
         let response = ephemeral_rpc(
             self.inviter_addr.clone(),
             &self.config,
@@ -1306,6 +1414,13 @@ impl PendingJoiner {
         overrides: BindOverrides,
     ) -> Result<JoinedSession> {
         let bundle = PairingBundle::from_bytes(bundle_bytes).anyerr()?;
+        if !Self::pairing_offers_equal(&bundle.inviter_offer, &self.inviter_offer)
+            || !Self::pairing_offers_equal(&bundle.joiner_offer, &self.joiner_offer)
+        {
+            return Err(anyerr!(
+                "pairing bundle offers do not match this pairing session"
+            ));
+        }
         let material = bundle.open(&self.identity).anyerr()?;
         let node = SyncNode::from_paired(self.identity, material.clone()).anyerr()?;
         let node = IrohSyncNode::bind_internal(node, self.config, overrides).await?;

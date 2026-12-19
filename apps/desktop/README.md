@@ -2,7 +2,7 @@
 
 # Safeky Desktop (Tauri 2, Alpha-Entwurf)
 
-Native Desktop-Shell für Windows, macOS und Linux mit gemeinsamem Rust-Core, Pairing-UI, Sync-Verwaltung und Tray-Agent. Die App ist ein früher Alpha-Entwurf (M2/M3): Krypto und Protokoll sind nicht extern auditiert, Passkey-Provider/MSIX und Backup-/Import-UI fehlen noch.
+Native Desktop-Shell für Windows, macOS und Linux mit gemeinsamem Rust-Core, Pairing-UI, Sync-Verwaltung und Tray-Agent. Die App ist ein früher Alpha-Entwurf (M2/M3): Krypto und Protokoll sind nicht extern auditiert, Passkey-Provider/MSIX und die plattformabhängigen Smoke-Tests stehen noch aus.
 
 ## Starten und bauen
 
@@ -33,9 +33,10 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 
 - **Onboarding:** Neuen persönlichen Vault anlegen oder als neues Gerät per Einladung paaren (Einladungstext/QR, SAS auf beiden Geräten, einmalige Schlüsselübergabe). Recovery-Code wird einmalig angezeigt und kann kopiert werden.
 - **Entsperren/Sperren:** Master-Passphrase über Argon2id, Vault bleibt bis zum Sperren/Beenden im Speicher; Schließen des Fensters blendet es in den Tray aus.
-- **Einträge:** Logins (Titel, Benutzername, Passwort mit Anzeigen/Kopieren und Generator, URL, TOTP als otpauth-URI/Base32-Secret mit Code-Anzeige/Aktualisieren/Kopieren, Passwort-Historie) und sichere Notizen anlegen, bearbeiten, löschen und durchsuchen. Ordner anlegen, Einträge zuordnen und nach Ordner filtern. Löschungen erzeugen Tombstones für den Sync.
+- **Einträge:** Logins (Titel, Benutzername, Passwort mit Anzeigen/Kopieren und Generator, URL, TOTP als otpauth-URI/Base32-Secret mit Code-Anzeige/Aktualisieren/Kopieren, Passwort-Historie, Passkeys hinzufügen/entfernen), sichere Notizen, Karten und Identitäten anlegen/bearbeiten/löschen und durchsuchen. Debug-Ausgaben von Modell- und Detailtypen redigieren Geheimnisse. Ordner mit Hierarchie anlegen, umbenennen, verschieben, löschen (Einträge bleiben erhalten), Einträge zuordnen und nach Ordner filtern; Ordner-Metadaten werden über den Sync-Kern zwischen Geräten synchronisiert.
+- **Anhänge:** Dateien bis 16 MiB pro Datei (max. 64 MiB gesamt pro Vault) an jeden Eintrag hängen, verschlüsselt im Vault und im Sync-Store speichern, über Sync-Bundles an Peers übertragen, herunterladen und entfernen. Anhangs-Metadaten (`AttachmentRef`) bleiben Teil des synchronisierten Item-Payloads.
 - **Backup & Restore:** Verschlüsseltes `.safeky`-Backup über nativen Speichern-Dialog; Wiederherstellen in einen leeren/gesperrten oder bestehenden Vault (mit Warnung; Sync-Store bleibt bei kompatiblen Schlüsseln/Epoche erhalten); Backup zusammenführen mit Vorschau, optionalem „neuere Version bei gleicher ID übernehmen“ und Konfliktbericht; Backup-Wiederherstellung auch direkt vom Sperr-/Onboarding-Bildschirm.
-- **Import/Export:** Import aus Bitwarden JSON (unverschlüsselt), CSV, 1Password 1PUX und KeePass KDBX (Passwort/Keyfile) mit Vorschau, Warnungen, Dublettenhinweisen und Import in einen eigenen Ordner; Klartext-Export nach Bitwarden JSON/CSV nur nach erneuter Passphrase-Bestätigung und mit Warnhinweis.
+- **Import/Export:** Import aus Bitwarden JSON (unverschlüsselt und passwortgeschützt verschlüsselt), CSV (Chrome/Edge/Firefox/LastPass/1Password/Bitwarden/Apple/generisch), 1Password 1PUX (inkl. Dokument-/Datei-Anhängen) und KeePass KDBX (Passwort/Keyfile; inkl. Gruppenhierarchie, Historie, Zeitstempeln und Anhängen) mit Vorschau, Warnungen, Dublettenhinweisen, Quellordner-Hierarchie unter dem Import-Ordner und verschlüsselter Übernahme extrahierter Anhänge; Klartext-Export nach Bitwarden JSON/CSV nur nach erneuter Passphrase-Bestätigung und mit Warnhinweis.
 - **Pairing:** Einladung mit QR-Code, Gültigkeitsdauer und kopierbarem Text; Polling des Pairing-Status; SAS-Bestätigung auf dem Bestandsgerät; automatischer Peer-Eintrag nach dem Erstsync.
 - **Sync & Geräte:** Geräteliste mit Status, Widerruf mit Schlüsselrotation (Passphrase + Recovery-Code erforderlich), Peer-Verwaltung mit Adresshinweisen (`ip:`/`relay:` oder manuell), manueller „Jetzt synchronisieren“-Abruf, Anzeige des letzten Sync-Ergebnisses und gelernter Peer-Adressen.
 - **Konflikte:** Feldkonflikte mit Wertauswahl sowie Lösch-/Bearbeiten-Konflikte (Behalten vs. endgültig Löschen) werden sichtbar gemacht und aufgelöst.
@@ -53,21 +54,23 @@ Die App liegt bewusst außerhalb des Root-Cargo-Workspaces (`exclude = ["apps/de
 
 ## Sicherheits- und Entwurfsgrenzen
 
-- Keine Produktionsreife: Krypto/Protokoll sind Entwurf und nicht extern auditiert; Argon2-Parameter sind Produktionsdefaults (64 MiB, t=3, p=1).
+- Keine Produktionsreife: Krypto/Protokoll sind Entwurf und nicht extern auditiert; Argon2id wird auf 64 MiB Basis mit kalibrierten Zeitkosten (3..16) verwendet. Die Findings des internen Vorab-Reviews sind adressiert; das externe Audit steht aus.
 - Die Master-Passphrase bleibt während der entsperrten Sitzung im Speicher, damit eine Epochenrotation (Widerruf durch ein anderes Gerät) lokal neu wrappen kann; beim Sperren/Beenden wird sie zeroized. Auto-Lock entfernt die Sitzung nach Inaktivität (Standard 15 Minuten).
 - Clipboard-Auto-Clear ist best effort (30 s, nur bei fokussiertem Fenster) und kein OS-weiter Clipboard-Schutz; keine Benachrichtigungen bei Hintergrund-Sync-Fehlern außer Tooltip/Event.
-- Ordner werden lokal gespeichert; die Ordner-Metadaten selbst werden noch nicht über den Sync-Kern synchronisiert (Items tragen zwar ihre Ordner-ID, Peer-Geräte kennen den Ordnernamen ggf. nicht). Ordner-Hierarchien/Umbenennen/Löschen in der GUI fehlen.
-- Passkeys, Anhänge, Karten- und Identitätsdaten werden in der Detailansicht nur lesend angezeigt (inkl. Custom Fields und Tags); Anlegen/Bearbeiten, Passkey-Provider und Anhangs-Blobs fehlen in der GUI noch.
-- Backup-Merge arbeitet auf Item-Ebene (updated_at-Vergleich bei Option „neuere Version übernehmen“), nicht auf kausalem Feld-Merge; Backup/Restore enthält keine Sync-Geräteliste (Sync-Store wird bei inkompatiblen Schlüsseln neu aufgebaut).
-- Kein Windows-Passkey-Provider/MSIX und keine macOS-App-Extension (M6). Windows-Build und Start sind lokal geprüft; macOS-/Linux-Buildkonfiguration, plattformspezifische Tauri-Configs und CI-Workflow sind vorhanden, plattformspezifische Smoke-Tests (Tray, Dateidialoge, Gatekeeper/Notarisierung, Paketinstallation) stehen noch aus.
+- Ordner-Metadaten werden über den Sync-Kern als kausale Dokumente synchronisiert; die UI zeigt Ordnerkonflikte noch nicht als eigenen Dialog, und gelöschte Anhangs-Blobs werden lokal entfernt, aber nicht per Tombstone im Sync-Bundle bereinigt (verwaiste Blobs können auf Peers verbleiben).
+- Passkey-Anmeldung/Provider-Integration und Erstellung über WebAuthn fehlen (M6); die GUI kann Passkey-Metadaten und opaque Private Keys importieren/erfassen, anzeigen und entfernen. Anhänge sind auf 16 MiB pro Datei bzw. 64 MiB gesamt begrenzt.
+- Backup-Merge arbeitet auf Item-Ebene (updated_at-Vergleich bei Option „neuere Version übernehmen“), nicht auf kausalem Feld-Merge; Ordnerhierarchie und referenzierte Anhänge werden dabei übernommen. Backup/Restore enthält keine Sync-Geräteliste (Sync-Store wird bei inkompatiblen Schlüsseln neu aufgebaut).
+- Kein Windows-Passkey-Provider/MSIX und keine macOS-App-Extension (M6). Windows-Build und Start sind lokal geprüft; macOS-/Linux-Buildkonfiguration, plattformspezifische Tauri-Configs und CI-Workflow sind vorhanden, plattformspezifische Smoke-Tests (Tray, Dateidialoge, Gatekeeper/Notarisierung, Paketinstallation) sowie Code-Signing/Notarisierung stehen noch aus. Das formale Barrierefreiheits-Audit ist offen; automatisiert werden Kontrastpaare inkl. Fokusindikator geprüft, `:focus-visible` und `prefers-reduced-motion` sind umgesetzt.
 - Linux-Tray benötigt einen AppIndicator-Host; ohne Tray startet die App trotzdem und schließt normal beim Fenster-Schließen. Unix-Dateiberechtigungen werden auf `0700` (Datenverzeichnis) und `0600` (Vault, Sync-Store, Settings, Backups/Exporte) gesetzt.
 - Echte Cross-NAT-/CGNAT-/IPv6-/Android-Feldtests stehen aus; mDNS-Tests sind nicht als automatisierter LAN-Test beansprucht.
 
 ## Verifikation (Windows 11, Build 26200)
 
 - `cargo clippy --all-targets -- -D warnings`: sauber.
-- `node scripts/check-contrast.mjs`: alle Farbpaare in Hell/Dunkel/Hoher Kontrast ≥ 4,5:1 (WCAG AA).
-- `cargo test`: 4 Backend-Tests grün (Adresshinweise/QR/Hex; Vault-CRUD inkl. TOTP, Generator, Ordner, Passwort-Historie, Lock/Unlock, Settings/Auto-Lock, Peers; Backup/Restore/Merge und Import/Export mit Bitwarden-JSON/CSV-Vorschau; Pairing, bidirektionaler Sync, Widerruf mit Epochenrotation dreier Geräte).
+- `node scripts/check-contrast.mjs`: alle Farbpaare inkl. Fokusindikator in Hell/Dunkel/Hoher Kontrast ≥ 4,5:1 (WCAG AA).
+- `node scripts/check-accessibility.mjs`: 12 statische Barrierefreiheits-Guardrails grün (Sprache, Viewport, Live-Regionen, Fokusindikator, Reduced Motion, Farbschemata, Dialog-Semantik); das formale Audit bleibt offen.
+- Keine Secrets in Logs/Crash-Reports: Modell- und Detail-`Debug`-Ausgaben redigieren Klartext/Geheimnisse, Konfliktanzeige ersetzt Text/Bytes/Strukturen durch Längenangaben; Logging beschränkt sich auf Start-/Tray-Fehler ohne Vault-Inhalte.
+- `cargo test`: 6 Backend-Tests grün (Adresshinweise/QR/Hex; Vault-CRUD inkl. TOTP, Generator, Ordner, Passwort-Historie, Lock/Unlock, Settings/Auto-Lock, Peers; Backup/Restore/Merge und Import/Export mit Bitwarden-JSON/CSV-Vorschau; Backup-Restore-Drill mit verschachtelten Ordnern, Passkey, Anhang, Recovery-Code-Wiederherstellung und Merge in einen fremden Vault; M2-Lücken mit Ordnerhierarchie, Karten/Identitäten, Passkeys, Anhängen und Import-Hierarchie; Pairing, bidirektionaler Sync mit Ordnern/Passkeys/Anhängen und Widerruf mit Epochenrotation dreier Geräte).
 - `npx tauri build --debug --no-bundle`: baut `src-tauri/target/debug/safeky-desktop.exe`.
 - Start geprüft: Prozess läuft, Fenstertitel „Safeky“, `Responding=True`; Tray-Aufbau ohne Fehler.
 

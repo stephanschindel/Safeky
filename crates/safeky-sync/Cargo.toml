@@ -8,3 +8,4 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+zeroize = "1.9"

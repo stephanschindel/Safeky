@@ -32,7 +32,7 @@ use safeky_crypto::kdf::derive_subkey;
 use safeky_crypto::random_array;
 use safeky_model::ModelError;
 use safeky_model::cbor::{self, CborError, Value};
-use safeky_model::{Item, ItemId};
+use safeky_model::{Folder, FolderId, Item, ItemId};
 use safeky_sync::{CausalContext, Dot, ItemDoc, Lifecycle, MergeError, Register};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
@@ -46,15 +46,23 @@ pub type DeviceId = [u8; 16];
 const FORMAT_OFFER: &str = "safeky-pairing-offer-v1";
 const FORMAT_BUNDLE: &str = "safeky-pairing-bundle-v1";
 const FORMAT_SYNC_RECORD: &str = "safeky-sync-record-v1";
+const FORMAT_SYNC_FOLDER_RECORD: &str = "safeky-sync-folder-record-v1";
+const FORMAT_SYNC_ATTACHMENT_RECORD: &str = "safeky-sync-attachment-v1";
 const FORMAT_SYNC_BUNDLE: &str = "safeky-sync-bundle-v1";
 const FORMAT_EPOCH_GRANT: &str = "safeky-epoch-grant-v1";
 const CTX_OFFER: &str = "pairing-offer";
 const CTX_PAIRING_BUNDLE: &str = "pairing-bundle";
 const CTX_EPOCH_GRANT: &str = "epoch-grant";
 const CTX_SYNC_RECORD: &str = "sync-record";
+const CTX_SYNC_FOLDER_RECORD: &str = "sync-folder-record";
+const CTX_SYNC_ATTACHMENT_RECORD: &str = "sync-attachment-record";
+const CTX_SYNC_BUNDLE: &str = "sync-bundle";
 const PAIRING_OFFER_DEFAULT_TTL_SECS: u64 = 600;
 const MAX_RELAY_HINTS: usize = 8;
 const MAX_RELAY_HINT_LEN: usize = 512;
+pub const MAX_SYNC_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SYNC_TOTAL_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SYNC_BUNDLE_BYTES: usize = 80 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum P2pError {
@@ -577,6 +585,21 @@ pub fn pairing_sas(inviter: &PairingOffer, joiner: &PairingOffer) -> Result<Stri
     Ok(format!("{value:08}"))
 }
 
+/// Commitment to a pairing offer, exchanged before either side reveals its
+/// offer. This prevents a party from grinding its nonce/keys against the other
+/// side's offer to manipulate the 8-digit SAS.
+pub fn pairing_offer_commitment(offer: &PairingOffer) -> Result<[u8; 64], P2pError> {
+    let offer_bytes = offer.to_bytes()?;
+    let mut hasher = Sha512::new();
+    hasher.update(b"safeky/v1/pairing-offer-commitment");
+    hasher.update((offer_bytes.len() as u64).to_be_bytes());
+    hasher.update(&offer_bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
 fn pairing_keys_aad(
     transcript: &[u8; 64],
     device_list_digest: &[u8; 64],
@@ -636,6 +659,10 @@ impl PairingBundle {
     ) -> Result<Self, P2pError> {
         inviter_offer.verify()?;
         joiner_offer.verify()?;
+        let now = now_secs();
+        if inviter_offer.is_expired(now) || joiner_offer.is_expired(now) {
+            return Err(P2pError::Format("pairing offer is expired".into()));
+        }
         if inviter_identity.public_identity() != inviter_offer.identity {
             return Err(P2pError::Signature);
         }
@@ -699,6 +726,10 @@ impl PairingBundle {
     }
 
     pub fn open(&self, joiner_identity: &DeviceIdentity) -> Result<PairedVault, P2pError> {
+        let now = now_secs();
+        if self.inviter_offer.is_expired(now) || self.joiner_offer.is_expired(now) {
+            return Err(P2pError::Format("pairing offer is expired".into()));
+        }
         if joiner_identity.device_id() != self.joiner_offer.identity.device_id() {
             return Err(P2pError::Format(
                 "pairing bundle is addressed to a different joiner device".into(),
@@ -1259,6 +1290,18 @@ pub struct BundleHeader {
 
 /// Strictly parse the top-level bundle envelope and return its routing header.
 pub fn inspect_bundle(bundle_bytes: &[u8]) -> Result<BundleHeader, P2pError> {
+    Ok(parse_bundle_parts(bundle_bytes)?.0)
+}
+
+type ParsedBundle = (
+    BundleHeader,
+    Vec<Value>,
+    Vec<Value>,
+    Vec<Value>,
+    HybridSignature,
+);
+
+fn parse_bundle_parts(bundle_bytes: &[u8]) -> Result<ParsedBundle, P2pError> {
     let bundle_value = cbor::decode(bundle_bytes)?;
     let mut bundle = Fields::new(bundle_value, "sync bundle")?;
     let format = expect_text(bundle.required("format")?, "bundle.format")?;
@@ -1270,13 +1313,69 @@ pub fn inspect_bundle(bundle_bytes: &[u8]) -> Result<BundleHeader, P2pError> {
     let vault_id = parse_bytes16(bundle.required("vault_id")?, "bundle.vault_id")?;
     let epoch = expect_u64(bundle.required("epoch")?, "bundle.epoch")?;
     let sender = parse_bytes16(bundle.required("sender")?, "bundle.sender")?;
-    let _records = expect_array(bundle.required("records")?, "bundle.records")?;
+    let records = expect_array(bundle.required("records")?, "bundle.records")?;
+    let folders = expect_array(bundle.required("folders")?, "bundle.folders")?;
+    let attachments = expect_array(bundle.required("attachments")?, "bundle.attachments")?;
+    let signature = HybridSignature::from_bytes(&expect_bytes(
+        bundle.required("signature")?,
+        "bundle.signature",
+    )?)?;
     bundle.finish()?;
-    Ok(BundleHeader {
-        vault_id,
-        epoch,
-        sender,
-    })
+    Ok((
+        BundleHeader {
+            vault_id,
+            epoch,
+            sender,
+        },
+        records,
+        folders,
+        attachments,
+        signature,
+    ))
+}
+
+fn bundle_signature_body(
+    header: &BundleHeader,
+    records: &[Value],
+    folders: &[Value],
+    attachments: &[Value],
+) -> Result<Vec<u8>, P2pError> {
+    let value = Value::Map(vec![
+        kv("format", text(FORMAT_SYNC_BUNDLE)),
+        kv("vault_id", Value::Bytes(header.vault_id.to_vec())),
+        kv("epoch", v_uint(header.epoch, "bundle.epoch")?),
+        kv("sender", Value::Bytes(header.sender.to_vec())),
+        kv("records", Value::Array(records.to_vec())),
+        kv("folders", Value::Array(folders.to_vec())),
+        kv("attachments", Value::Array(attachments.to_vec())),
+    ]);
+    Ok(cbor::encode(&value)?)
+}
+
+fn verify_bundle_signature(
+    identity: &DevicePublicIdentity,
+    header: &BundleHeader,
+    records: &[Value],
+    folders: &[Value],
+    attachments: &[Value],
+    signature: &HybridSignature,
+) -> Result<(), P2pError> {
+    let body = bundle_signature_body(header, records, folders, attachments)?;
+    identity.verify(CTX_SYNC_BUNDLE, &body, signature)
+}
+
+fn folder_to_fields(folder: &Folder) -> Result<BTreeMap<String, Value>, P2pError> {
+    folder.validate()?;
+    let mut fields = BTreeMap::new();
+    fields.insert("name".into(), Value::Text(folder.name.clone()));
+    fields.insert(
+        "parent_id".into(),
+        match folder.parent_id {
+            Some(parent) => Value::Bytes(parent.to_bytes().to_vec()),
+            None => Value::Null,
+        },
+    );
+    Ok(fields)
 }
 
 // ---------------------------------------------------------------------------
@@ -1293,6 +1392,8 @@ pub struct SyncNode {
     vault_id: [u8; 16],
     epoch: u64,
     items: BTreeMap<[u8; 16], ItemDoc<Value>>,
+    folders: BTreeMap<[u8; 16], ItemDoc<Value>>,
+    attachments: BTreeMap<[u8; 16], Vec<u8>>,
     device_list: DeviceList,
     peer_contexts: BTreeMap<DeviceId, CausalContext>,
 }
@@ -1359,6 +1460,8 @@ impl SyncNode {
             vault_id,
             epoch,
             items: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            attachments: BTreeMap::new(),
             device_list,
             peer_contexts: BTreeMap::new(),
         })
@@ -1424,6 +1527,10 @@ impl SyncNode {
     ) -> Result<PairingBundle, P2pError> {
         inviter_offer.verify()?;
         joiner_offer.verify()?;
+        let now = now_secs();
+        if inviter_offer.is_expired(now) || joiner_offer.is_expired(now) {
+            return Err(P2pError::Format("pairing offer is expired".into()));
+        }
         if inviter_offer.identity != self.public_identity() {
             return Err(P2pError::Format(
                 "pairing offer does not belong to this device".into(),
@@ -1515,6 +1622,7 @@ impl SyncNode {
                 "epoch update belongs to a different vault".into(),
             ));
         }
+        let old_device_list = self.device_list.clone();
         if device_list.revision() == self.device_list.revision() {
             if device_list.digest()? != self.device_list.digest()? {
                 return Err(P2pError::Format(
@@ -1559,6 +1667,8 @@ impl SyncNode {
         let old_vault = self.vault_key.clone();
         let old_epoch = self.epoch;
         let old_items = std::mem::take(&mut self.items);
+        let old_folders = std::mem::take(&mut self.folders);
+        let old_attachments = std::mem::take(&mut self.attachments);
         let old_contexts = std::mem::take(&mut self.peer_contexts);
         self.root_key = granted.root_key;
         self.vault_key = granted.vault_key;
@@ -1580,7 +1690,10 @@ impl SyncNode {
             self.root_key = old_root;
             self.vault_key = old_vault;
             self.epoch = old_epoch;
+            self.device_list = old_device_list;
             self.items = old_items;
+            self.folders = old_folders;
+            self.attachments = old_attachments;
             self.peer_contexts = old_contexts;
         }
         result
@@ -1791,6 +1904,185 @@ impl SyncNode {
         Ok(items)
     }
 
+    pub fn folder(&self, folder_id: &[u8; 16]) -> Option<&ItemDoc<Value>> {
+        self.folders.get(folder_id)
+    }
+
+    pub fn folder_count(&self) -> usize {
+        self.folders.len()
+    }
+
+    pub fn folder_ids(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.folders.keys()
+    }
+
+    /// Insert or update a folder's mutable fields (`name`, `parent_id`).
+    /// Unchanged fields keep their causal dots; edits restore deleted folders.
+    pub fn set_folder(&mut self, folder: &Folder) -> Result<(), P2pError> {
+        folder.validate()?;
+        let fields = folder_to_fields(folder)?;
+        let device = self.identity.device_id();
+        let folder_id = folder.id.to_bytes();
+        let doc = self
+            .folders
+            .entry(folder_id)
+            .or_insert_with(|| ItemDoc::new(device));
+        let mut changed = false;
+        for (name, value) in &fields {
+            let current = doc.field_values(name);
+            if current.len() == 1 && *current[0] == *value {
+                continue;
+            }
+            doc.update_field(device, name.clone(), value.clone());
+            changed = true;
+        }
+        if !changed && !doc.is_active() {
+            doc.restore(device);
+        }
+        Ok(())
+    }
+
+    pub fn delete_folder(&mut self, folder_id: &[u8; 16]) -> Result<(), P2pError> {
+        let device = self.identity.device_id();
+        let doc = self
+            .folders
+            .get_mut(folder_id)
+            .ok_or_else(|| P2pError::Format("folder not found".into()))?;
+        doc.delete(device);
+        Ok(())
+    }
+
+    pub fn restore_folder(&mut self, folder_id: &[u8; 16]) -> Result<(), P2pError> {
+        let device = self.identity.device_id();
+        let doc = self
+            .folders
+            .get_mut(folder_id)
+            .ok_or_else(|| P2pError::Format("folder not found".into()))?;
+        doc.restore(device);
+        Ok(())
+    }
+
+    pub fn folder_conflicts(&self, folder_id: &[u8; 16]) -> Result<Vec<String>, P2pError> {
+        let doc = self
+            .folders
+            .get(folder_id)
+            .ok_or_else(|| P2pError::Format("folder not found".into()))?;
+        let mut conflicts = Vec::new();
+        if doc.has_lifecycle_conflict() {
+            conflicts.push("lifecycle".to_owned());
+        }
+        for name in doc.field_names() {
+            if doc.has_field_conflict(name) {
+                conflicts.push(name.clone());
+            }
+        }
+        conflicts.sort();
+        Ok(conflicts)
+    }
+
+    pub fn folder_model(&self, folder_id: &[u8; 16]) -> Result<Option<Folder>, P2pError> {
+        let Some(doc) = self.folders.get(folder_id) else {
+            return Ok(None);
+        };
+        if doc.is_deleted() {
+            return Ok(None);
+        }
+        if doc.has_lifecycle_conflict() {
+            return Err(P2pError::Conflict(
+                "folder has an unresolved delete/edit conflict".into(),
+            ));
+        }
+        let name = match doc.field_values("name").as_slice() {
+            [Value::Text(name)] => name.clone(),
+            [] => return Err(P2pError::Format("folder has no name".into())),
+            [_, _, ..] => {
+                return Err(P2pError::Conflict(
+                    "folder.name has concurrent values".into(),
+                ));
+            }
+            _ => return Err(P2pError::Format("folder name has invalid type".into())),
+        };
+        let parent_id = match doc.field_values("parent_id").as_slice() {
+            [] | [Value::Null] => None,
+            [Value::Bytes(bytes)] => {
+                let mut raw = [0u8; 16];
+                if bytes.len() != 16 {
+                    return Err(P2pError::Format("folder parent id must be 16 bytes".into()));
+                }
+                raw.copy_from_slice(bytes);
+                Some(FolderId::from_bytes(raw))
+            }
+            [_, _, ..] => {
+                return Err(P2pError::Conflict(
+                    "folder.parent_id has concurrent values".into(),
+                ));
+            }
+            _ => return Err(P2pError::Format("folder parent id has invalid type".into())),
+        };
+        let folder = Folder {
+            id: FolderId::from_bytes(*folder_id),
+            name,
+            parent_id,
+        };
+        folder.validate()?;
+        Ok(Some(folder))
+    }
+
+    /// Materialize all active, conflict-free folders.
+    pub fn resolved_folders(&self) -> Result<Vec<Folder>, P2pError> {
+        let mut folders = Vec::new();
+        for folder_id in self.folders.keys() {
+            if let Some(folder) = self.folder_model(folder_id)? {
+                folders.push(folder);
+            }
+        }
+        Ok(folders)
+    }
+
+    pub fn set_attachment(
+        &mut self,
+        attachment_id: [u8; 16],
+        bytes: Vec<u8>,
+    ) -> Result<(), P2pError> {
+        if bytes.len() > MAX_SYNC_ATTACHMENT_BYTES {
+            return Err(P2pError::Format(format!(
+                "attachment exceeds {} byte sync limit",
+                MAX_SYNC_ATTACHMENT_BYTES
+            )));
+        }
+        let total: usize = self
+            .attachments
+            .iter()
+            .filter(|(id, _)| **id != attachment_id)
+            .map(|(_, existing)| existing.len())
+            .sum();
+        let new_total = total.saturating_add(bytes.len());
+        if new_total > MAX_SYNC_TOTAL_ATTACHMENT_BYTES {
+            return Err(P2pError::Format(format!(
+                "total attachment size exceeds {} byte sync limit",
+                MAX_SYNC_TOTAL_ATTACHMENT_BYTES
+            )));
+        }
+        self.attachments.insert(attachment_id, bytes);
+        Ok(())
+    }
+
+    pub fn attachment(&self, attachment_id: &[u8; 16]) -> Option<&[u8]> {
+        self.attachments.get(attachment_id).map(Vec::as_slice)
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.attachments.len()
+    }
+
+    pub fn attachment_ids(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.attachments.keys()
+    }
+
+    pub fn remove_attachment(&mut self, attachment_id: &[u8; 16]) -> Option<Vec<u8>> {
+        self.attachments.remove(attachment_id)
+    }
+
     fn record_aad(&self, item_id: &[u8; 16], sealed: &SealedBytes) -> Result<Vec<u8>, P2pError> {
         let value = Value::Map(vec![
             kv("format", text(FORMAT_SYNC_RECORD)),
@@ -1838,21 +2130,150 @@ impl SyncNode {
         Ok(context)
     }
 
-    /// Export all local items as signed, encrypted records in one canonical
-    /// CBOR bundle.
+    fn make_folder_record(
+        &self,
+        folder_id: &[u8; 16],
+        doc: &ItemDoc<Value>,
+    ) -> Result<Vec<u8>, P2pError> {
+        let doc_bytes = encode_item_doc(doc)?;
+        let context = self.epoch_context()?;
+        let mut aad_header = Vec::new();
+        aad_header.extend_from_slice(FORMAT_SYNC_FOLDER_RECORD.as_bytes());
+        aad_header.push(0);
+        aad_header.extend_from_slice(&self.vault_id);
+        aad_header.extend_from_slice(&self.epoch.to_be_bytes());
+        aad_header.extend_from_slice(folder_id);
+        let key = derive_subkey(&self.vault_key, &context, "sync-folder-record")?;
+        let sealed = aead::seal(&key, &doc_bytes, &aad_header)?;
+        let aad = cbor::encode(&Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_FOLDER_RECORD)),
+            kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
+            kv("epoch", v_uint(self.epoch, "epoch")?),
+            kv("folder_id", Value::Bytes(folder_id.to_vec())),
+            kv("sender", Value::Bytes(self.identity.device_id().to_vec())),
+            kv("sealed", Value::Bytes(sealed.to_bytes())),
+        ]))?;
+        let signature = self.identity.sign(CTX_SYNC_FOLDER_RECORD, &aad);
+        let record = Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_FOLDER_RECORD)),
+            kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
+            kv("epoch", v_uint(self.epoch, "epoch")?),
+            kv("folder_id", Value::Bytes(folder_id.to_vec())),
+            kv("sender", Value::Bytes(self.identity.device_id().to_vec())),
+            kv("sealed", Value::Bytes(sealed.to_bytes())),
+            kv("signature", Value::Bytes(signature.to_bytes())),
+        ]);
+        Ok(cbor::encode(&record)?)
+    }
+
+    fn make_attachment_record(
+        &self,
+        attachment_id: &[u8; 16],
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, P2pError> {
+        let context = self.epoch_context()?;
+        let mut aad_header = Vec::new();
+        aad_header.extend_from_slice(FORMAT_SYNC_ATTACHMENT_RECORD.as_bytes());
+        aad_header.push(0);
+        aad_header.extend_from_slice(&self.vault_id);
+        aad_header.extend_from_slice(&self.epoch.to_be_bytes());
+        aad_header.extend_from_slice(attachment_id);
+        let key = derive_subkey(&self.vault_key, &context, "sync-attachment-record")?;
+        let sealed = aead::seal(&key, bytes, &aad_header)?;
+        let aad = cbor::encode(&Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_ATTACHMENT_RECORD)),
+            kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
+            kv("epoch", v_uint(self.epoch, "epoch")?),
+            kv("attachment_id", Value::Bytes(attachment_id.to_vec())),
+            kv("sender", Value::Bytes(self.identity.device_id().to_vec())),
+            kv("sealed", Value::Bytes(sealed.to_bytes())),
+        ]))?;
+        let signature = self.identity.sign(CTX_SYNC_ATTACHMENT_RECORD, &aad);
+        let record = Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_ATTACHMENT_RECORD)),
+            kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
+            kv("epoch", v_uint(self.epoch, "epoch")?),
+            kv("attachment_id", Value::Bytes(attachment_id.to_vec())),
+            kv("sender", Value::Bytes(self.identity.device_id().to_vec())),
+            kv("sealed", Value::Bytes(sealed.to_bytes())),
+            kv("signature", Value::Bytes(signature.to_bytes())),
+        ]);
+        Ok(cbor::encode(&record)?)
+    }
+
+    /// Export all local items, folders and attachments as signed, encrypted
+    /// records in one canonical CBOR bundle. The bundle envelope is signed by
+    /// the sending device so even an empty or cross-epoch bundle authenticates
+    /// its sender before any response or peer-address learning.
     pub fn export_bundle(&self) -> Result<Vec<u8>, P2pError> {
         let mut records = Vec::with_capacity(self.items.len());
         for (item_id, doc) in &self.items {
             records.push(Value::Bytes(self.make_record(item_id, doc)?));
         }
+        let mut folder_records = Vec::with_capacity(self.folders.len());
+        for (folder_id, doc) in &self.folders {
+            folder_records.push(Value::Bytes(self.make_folder_record(folder_id, doc)?));
+        }
+        let mut attachment_records = Vec::with_capacity(self.attachments.len());
+        for (attachment_id, bytes) in &self.attachments {
+            attachment_records.push(Value::Bytes(
+                self.make_attachment_record(attachment_id, bytes)?,
+            ));
+        }
+        let header = BundleHeader {
+            vault_id: self.vault_id,
+            epoch: self.epoch,
+            sender: self.identity.device_id(),
+        };
+        let body_bytes =
+            bundle_signature_body(&header, &records, &folder_records, &attachment_records)?;
+        let signature = self.identity.sign(CTX_SYNC_BUNDLE, &body_bytes);
         let value = Value::Map(vec![
             kv("format", text(FORMAT_SYNC_BUNDLE)),
             kv("vault_id", Value::Bytes(self.vault_id.to_vec())),
             kv("epoch", v_uint(self.epoch, "epoch")?),
             kv("sender", Value::Bytes(self.identity.device_id().to_vec())),
             kv("records", Value::Array(records)),
+            kv("folders", Value::Array(folder_records)),
+            kv("attachments", Value::Array(attachment_records)),
+            kv("signature", Value::Bytes(signature.to_bytes())),
         ]);
-        Ok(cbor::encode(&value)?)
+        let encoded = cbor::encode(&value)?;
+        if encoded.len() > MAX_SYNC_BUNDLE_BYTES {
+            return Err(P2pError::Format(format!(
+                "sync bundle exceeds {} byte limit; reduce attachment size",
+                MAX_SYNC_BUNDLE_BYTES
+            )));
+        }
+        Ok(encoded)
+    }
+
+    /// Authenticate a bundle envelope against the current active device list
+    /// without decrypting or merging records. Used to reject unauthenticated
+    /// stale-epoch requests before sending key grants/snapshots or learning
+    /// peer addresses.
+    pub fn verify_bundle_from_peer(&self, bundle_bytes: &[u8]) -> Result<BundleHeader, P2pError> {
+        let (header, records, folders, attachments, signature) = parse_bundle_parts(bundle_bytes)?;
+        if header.vault_id != self.vault_id {
+            return Err(P2pError::Format(
+                "sync bundle belongs to a different vault".into(),
+            ));
+        }
+        let identity = self
+            .device_list
+            .get(&header.sender)
+            .filter(|entry| entry.status == DeviceStatus::Active)
+            .map(|entry| entry.identity.clone())
+            .ok_or_else(|| P2pError::Format("sender is not an active device".into()))?;
+        verify_bundle_signature(
+            &identity,
+            &header,
+            &records,
+            &folders,
+            &attachments,
+            &signature,
+        )?;
+        Ok(header)
     }
 
     /// Resolve the bundle sender against the current active device list and
@@ -1886,17 +2307,11 @@ impl SyncNode {
         if expected_peer != from_peer {
             return Err(P2pError::Signature);
         }
-        let bundle_value = cbor::decode(bundle_bytes)?;
-        let mut bundle = Fields::new(bundle_value, "sync bundle")?;
-        let format = expect_text(bundle.required("format")?, "bundle.format")?;
-        if format != FORMAT_SYNC_BUNDLE {
-            return Err(P2pError::Format(format!(
-                "unsupported sync bundle format {format:?}"
-            )));
-        }
-        let vault_id = parse_bytes16(bundle.required("vault_id")?, "bundle.vault_id")?;
-        let epoch = expect_u64(bundle.required("epoch")?, "bundle.epoch")?;
-        let sender = parse_bytes16(bundle.required("sender")?, "bundle.sender")?;
+        let (header, record_values, folder_values, attachment_values, signature) =
+            parse_bundle_parts(bundle_bytes)?;
+        let vault_id = header.vault_id;
+        let epoch = header.epoch;
+        let sender = header.sender;
         if vault_id != self.vault_id || epoch != self.epoch {
             return Err(P2pError::Format(
                 "sync bundle belongs to a different vault or epoch".into(),
@@ -1905,61 +2320,65 @@ impl SyncNode {
         if sender != from_peer.device_id() {
             return Err(P2pError::Format("sync bundle sender mismatch".into()));
         }
-        let record_values = expect_array(bundle.required("records")?, "bundle.records")?;
-        bundle.finish()?;
+        verify_bundle_signature(
+            from_peer,
+            &header,
+            &record_values,
+            &folder_values,
+            &attachment_values,
+            &signature,
+        )?;
 
         let context = self.epoch_context()?;
         let key = derive_subkey(&self.vault_key, &context, "sync-record")?;
 
         let mut parsed = Vec::with_capacity(record_values.len());
         for record_bytes in record_values {
-            let record_bytes = expect_bytes(record_bytes, "bundle.records[]")?;
-            let record_value = cbor::decode(&record_bytes)?;
-            let mut record = Fields::new(record_value, "sync record")?;
-            let record_format = expect_text(record.required("format")?, "record.format")?;
-            if record_format != FORMAT_SYNC_RECORD {
-                return Err(P2pError::Format("unsupported sync record format".into()));
-            }
-            let r_vault = parse_bytes16(record.required("vault_id")?, "record.vault_id")?;
-            let r_epoch = expect_u64(record.required("epoch")?, "record.epoch")?;
-            let item_id = parse_bytes16(record.required("item_id")?, "record.item_id")?;
-            let r_sender = parse_bytes16(record.required("sender")?, "record.sender")?;
-            let sealed_bytes = expect_bytes(record.required("sealed")?, "record.sealed")?;
-            let signature_bytes = expect_bytes(record.required("signature")?, "record.signature")?;
-            record.finish()?;
-            if r_vault != self.vault_id || r_epoch != self.epoch || r_sender != sender {
-                return Err(P2pError::Format(
-                    "sync record routing metadata mismatch".into(),
-                ));
-            }
-            let sealed = SealedBytes::from_bytes(&sealed_bytes)?;
-            let signature = HybridSignature::from_bytes(&signature_bytes)?;
-            let aad = {
-                let value = Value::Map(vec![
-                    kv("format", text(FORMAT_SYNC_RECORD)),
-                    kv("vault_id", Value::Bytes(r_vault.to_vec())),
-                    kv("epoch", v_uint(r_epoch, "epoch")?),
-                    kv("item_id", Value::Bytes(item_id.to_vec())),
-                    kv("sender", Value::Bytes(r_sender.to_vec())),
-                    kv("sealed", Value::Bytes(sealed_bytes.clone())),
-                ]);
-                cbor::encode(&value)?
-            };
-            from_peer.verify(CTX_SYNC_RECORD, &aad, &signature)?;
+            parsed.push(self.decrypt_item_record(record_bytes, from_peer, sender, &key)?);
+        }
 
-            let mut aad_header = Vec::new();
-            aad_header.extend_from_slice(FORMAT_SYNC_RECORD.as_bytes());
-            aad_header.push(0);
-            aad_header.extend_from_slice(&r_vault);
-            aad_header.extend_from_slice(&r_epoch.to_be_bytes());
-            aad_header.extend_from_slice(&item_id);
-            let plaintext = aead::open(&key, &sealed, &aad_header)?;
-            let doc = decode_item_doc(&plaintext)?;
-            parsed.push((item_id, doc));
+        let folder_key = derive_subkey(&self.vault_key, &context, "sync-folder-record")?;
+        let mut parsed_folders = Vec::with_capacity(folder_values.len());
+        for record_bytes in folder_values {
+            parsed_folders.push(self.decrypt_folder_record(
+                record_bytes,
+                from_peer,
+                sender,
+                &folder_key,
+            )?);
+        }
+
+        let attachment_key = derive_subkey(&self.vault_key, &context, "sync-attachment-record")?;
+        let mut parsed_attachments = Vec::with_capacity(attachment_values.len());
+        for record_bytes in attachment_values {
+            parsed_attachments.push(self.decrypt_attachment_record(
+                record_bytes,
+                from_peer,
+                sender,
+                &attachment_key,
+            )?);
+        }
+
+        let incoming_ids: std::collections::BTreeSet<[u8; 16]> =
+            parsed_attachments.iter().map(|(id, _)| *id).collect();
+        let mut projected_total: usize = self
+            .attachments
+            .iter()
+            .filter(|(id, _)| !incoming_ids.contains(*id))
+            .map(|(_, bytes)| bytes.len())
+            .sum();
+        for (_, bytes) in &parsed_attachments {
+            projected_total = projected_total.saturating_add(bytes.len());
+        }
+        if projected_total > MAX_SYNC_TOTAL_ATTACHMENT_BYTES {
+            return Err(P2pError::Format(format!(
+                "total attachment size exceeds {} byte sync limit",
+                MAX_SYNC_TOTAL_ATTACHMENT_BYTES
+            )));
         }
 
         // Track what the peer has seen for tombstone pruning.
-        for (_, doc) in &parsed {
+        for (_, doc) in parsed.iter().chain(parsed_folders.iter()) {
             let entry = self.peer_contexts.entry(sender).or_default();
             *entry = entry.merge(doc.context());
         }
@@ -1973,7 +2392,177 @@ impl SyncNode {
             self.items.insert(item_id, new_doc);
             merged += 1;
         }
+        for (folder_id, incoming) in parsed_folders {
+            let new_doc = match self.folders.get(&folder_id) {
+                Some(local) => local.merge(&incoming)?,
+                None => incoming,
+            };
+            self.folders.insert(folder_id, new_doc);
+        }
+        for (attachment_id, bytes) in parsed_attachments {
+            self.attachments.insert(attachment_id, bytes);
+        }
         Ok(merged)
+    }
+
+    fn decrypt_item_record(
+        &self,
+        record_bytes: Value,
+        from_peer: &DevicePublicIdentity,
+        sender: DeviceId,
+        key: &SymmetricKey,
+    ) -> Result<([u8; 16], ItemDoc<Value>), P2pError> {
+        let record_bytes = expect_bytes(record_bytes, "bundle.records[]")?;
+        let record_value = cbor::decode(&record_bytes)?;
+        let mut record = Fields::new(record_value, "sync record")?;
+        let record_format = expect_text(record.required("format")?, "record.format")?;
+        if record_format != FORMAT_SYNC_RECORD {
+            return Err(P2pError::Format("unsupported sync record format".into()));
+        }
+        let r_vault = parse_bytes16(record.required("vault_id")?, "record.vault_id")?;
+        let r_epoch = expect_u64(record.required("epoch")?, "record.epoch")?;
+        let item_id = parse_bytes16(record.required("item_id")?, "record.item_id")?;
+        let r_sender = parse_bytes16(record.required("sender")?, "record.sender")?;
+        let sealed_bytes = expect_bytes(record.required("sealed")?, "record.sealed")?;
+        let signature_bytes = expect_bytes(record.required("signature")?, "record.signature")?;
+        record.finish()?;
+        if r_vault != self.vault_id || r_epoch != self.epoch || r_sender != sender {
+            return Err(P2pError::Format(
+                "sync record routing metadata mismatch".into(),
+            ));
+        }
+        let sealed = SealedBytes::from_bytes(&sealed_bytes)?;
+        let signature = HybridSignature::from_bytes(&signature_bytes)?;
+        let aad = cbor::encode(&Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_RECORD)),
+            kv("vault_id", Value::Bytes(r_vault.to_vec())),
+            kv("epoch", v_uint(r_epoch, "epoch")?),
+            kv("item_id", Value::Bytes(item_id.to_vec())),
+            kv("sender", Value::Bytes(r_sender.to_vec())),
+            kv("sealed", Value::Bytes(sealed_bytes.clone())),
+        ]))?;
+        from_peer.verify(CTX_SYNC_RECORD, &aad, &signature)?;
+
+        let mut aad_header = Vec::new();
+        aad_header.extend_from_slice(FORMAT_SYNC_RECORD.as_bytes());
+        aad_header.push(0);
+        aad_header.extend_from_slice(&r_vault);
+        aad_header.extend_from_slice(&r_epoch.to_be_bytes());
+        aad_header.extend_from_slice(&item_id);
+        let plaintext = aead::open(key, &sealed, &aad_header)?;
+        let doc = decode_item_doc(&plaintext)?;
+        Ok((item_id, doc))
+    }
+
+    fn decrypt_folder_record(
+        &self,
+        record_bytes: Value,
+        from_peer: &DevicePublicIdentity,
+        sender: DeviceId,
+        key: &SymmetricKey,
+    ) -> Result<([u8; 16], ItemDoc<Value>), P2pError> {
+        let record_bytes = expect_bytes(record_bytes, "bundle.folders[]")?;
+        let record_value = cbor::decode(&record_bytes)?;
+        let mut record = Fields::new(record_value, "sync folder record")?;
+        let record_format = expect_text(record.required("format")?, "folder_record.format")?;
+        if record_format != FORMAT_SYNC_FOLDER_RECORD {
+            return Err(P2pError::Format(
+                "unsupported sync folder record format".into(),
+            ));
+        }
+        let r_vault = parse_bytes16(record.required("vault_id")?, "folder_record.vault_id")?;
+        let r_epoch = expect_u64(record.required("epoch")?, "folder_record.epoch")?;
+        let folder_id = parse_bytes16(record.required("folder_id")?, "folder_record.folder_id")?;
+        let r_sender = parse_bytes16(record.required("sender")?, "folder_record.sender")?;
+        let sealed_bytes = expect_bytes(record.required("sealed")?, "folder_record.sealed")?;
+        let signature_bytes =
+            expect_bytes(record.required("signature")?, "folder_record.signature")?;
+        record.finish()?;
+        if r_vault != self.vault_id || r_epoch != self.epoch || r_sender != sender {
+            return Err(P2pError::Format(
+                "sync folder record routing metadata mismatch".into(),
+            ));
+        }
+        let sealed = SealedBytes::from_bytes(&sealed_bytes)?;
+        let signature = HybridSignature::from_bytes(&signature_bytes)?;
+        let aad = cbor::encode(&Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_FOLDER_RECORD)),
+            kv("vault_id", Value::Bytes(r_vault.to_vec())),
+            kv("epoch", v_uint(r_epoch, "epoch")?),
+            kv("folder_id", Value::Bytes(folder_id.to_vec())),
+            kv("sender", Value::Bytes(r_sender.to_vec())),
+            kv("sealed", Value::Bytes(sealed_bytes.clone())),
+        ]))?;
+        from_peer.verify(CTX_SYNC_FOLDER_RECORD, &aad, &signature)?;
+
+        let mut aad_header = Vec::new();
+        aad_header.extend_from_slice(FORMAT_SYNC_FOLDER_RECORD.as_bytes());
+        aad_header.push(0);
+        aad_header.extend_from_slice(&r_vault);
+        aad_header.extend_from_slice(&r_epoch.to_be_bytes());
+        aad_header.extend_from_slice(&folder_id);
+        let plaintext = aead::open(key, &sealed, &aad_header)?;
+        let doc = decode_item_doc(&plaintext)?;
+        Ok((folder_id, doc))
+    }
+
+    fn decrypt_attachment_record(
+        &self,
+        record_bytes: Value,
+        from_peer: &DevicePublicIdentity,
+        sender: DeviceId,
+        key: &SymmetricKey,
+    ) -> Result<([u8; 16], Vec<u8>), P2pError> {
+        let record_bytes = expect_bytes(record_bytes, "bundle.attachments[]")?;
+        let record_value = cbor::decode(&record_bytes)?;
+        let mut record = Fields::new(record_value, "sync attachment record")?;
+        let record_format = expect_text(record.required("format")?, "attachment_record.format")?;
+        if record_format != FORMAT_SYNC_ATTACHMENT_RECORD {
+            return Err(P2pError::Format(
+                "unsupported sync attachment record format".into(),
+            ));
+        }
+        let r_vault = parse_bytes16(record.required("vault_id")?, "attachment_record.vault_id")?;
+        let r_epoch = expect_u64(record.required("epoch")?, "attachment_record.epoch")?;
+        let attachment_id = parse_bytes16(
+            record.required("attachment_id")?,
+            "attachment_record.attachment_id",
+        )?;
+        let r_sender = parse_bytes16(record.required("sender")?, "attachment_record.sender")?;
+        let sealed_bytes = expect_bytes(record.required("sealed")?, "attachment_record.sealed")?;
+        let signature_bytes =
+            expect_bytes(record.required("signature")?, "attachment_record.signature")?;
+        record.finish()?;
+        if r_vault != self.vault_id || r_epoch != self.epoch || r_sender != sender {
+            return Err(P2pError::Format(
+                "sync attachment record routing metadata mismatch".into(),
+            ));
+        }
+        let sealed = SealedBytes::from_bytes(&sealed_bytes)?;
+        let signature = HybridSignature::from_bytes(&signature_bytes)?;
+        let aad = cbor::encode(&Value::Map(vec![
+            kv("format", text(FORMAT_SYNC_ATTACHMENT_RECORD)),
+            kv("vault_id", Value::Bytes(r_vault.to_vec())),
+            kv("epoch", v_uint(r_epoch, "epoch")?),
+            kv("attachment_id", Value::Bytes(attachment_id.to_vec())),
+            kv("sender", Value::Bytes(r_sender.to_vec())),
+            kv("sealed", Value::Bytes(sealed_bytes.clone())),
+        ]))?;
+        from_peer.verify(CTX_SYNC_ATTACHMENT_RECORD, &aad, &signature)?;
+
+        let mut aad_header = Vec::new();
+        aad_header.extend_from_slice(FORMAT_SYNC_ATTACHMENT_RECORD.as_bytes());
+        aad_header.push(0);
+        aad_header.extend_from_slice(&r_vault);
+        aad_header.extend_from_slice(&r_epoch.to_be_bytes());
+        aad_header.extend_from_slice(&attachment_id);
+        let plaintext = aead::open(key, &sealed, &aad_header)?;
+        if plaintext.len() > MAX_SYNC_ATTACHMENT_BYTES {
+            return Err(P2pError::Format(
+                "sync attachment exceeds size limit".into(),
+            ));
+        }
+        Ok((attachment_id, plaintext.to_vec()))
     }
 
     /// Complete an in-memory two-node sync: reconcile device lists and epochs
@@ -2023,8 +2612,11 @@ impl SyncNode {
         Ok(())
     }
 
-    /// Remove deleted tombstones once every active other device has been seen
-    /// to cover the tombstone's causal context. Returns the number removed.
+    /// Tombstone pruning relies on the documented trust boundary: paired
+    /// active devices are trusted to report their causal context truthfully.
+    /// Production paths currently do not call this method automatically; a
+    /// compromised paired device could otherwise claim coverage for dots it
+    /// has not seen. Callers must only use it with trusted peers.
     pub fn prune_tombstones(&mut self) -> usize {
         let other_active: Vec<DeviceId> = self
             .device_list
@@ -2054,6 +2646,22 @@ impl SyncNode {
             }
         });
         removed
+    }
+}
+
+impl Drop for SyncNode {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for doc in self.items.values_mut() {
+            doc.zeroize_values();
+        }
+        for doc in self.folders.values_mut() {
+            doc.zeroize_values();
+        }
+        for bytes in self.attachments.values_mut() {
+            bytes.zeroize();
+            bytes.clear();
+        }
     }
 }
 

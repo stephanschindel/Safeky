@@ -37,13 +37,13 @@ impl RecoveryCode {
     /// Render as groups of four uppercase hex characters, e.g.
     /// `A1B2-C3D4-...` (17 groups).
     pub fn encode(&self) -> String {
-        let mut bytes = Vec::with_capacity(SECRET_LEN + CHECKSUM_LEN);
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(SECRET_LEN + CHECKSUM_LEN));
         bytes.extend_from_slice(&self.secret);
         bytes.extend_from_slice(&checksum(&self.secret));
 
-        let mut hex = String::with_capacity(HEX_LEN);
+        let mut hex = zeroize::Zeroizing::new(String::with_capacity(HEX_LEN));
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        for byte in bytes {
+        for byte in bytes.iter() {
             hex.push(HEX[(byte >> 4) as usize] as char);
             hex.push(HEX[(byte & 0x0f) as usize] as char);
         }
@@ -62,7 +62,7 @@ impl RecoveryCode {
     /// ignored; hex digits may be upper- or lowercase. Any other character is
     /// rejected. The checksum must match.
     pub fn parse(input: &str) -> Result<Self, VaultError> {
-        let mut normalized = Vec::with_capacity(HEX_LEN);
+        let mut normalized = zeroize::Zeroizing::new(Vec::with_capacity(HEX_LEN));
         for byte in input.bytes() {
             if byte.is_ascii_hexdigit() {
                 normalized.push(byte);
@@ -76,7 +76,7 @@ impl RecoveryCode {
             return Err(VaultError::InvalidRecoveryCode);
         }
 
-        let mut bytes = Vec::with_capacity(SECRET_LEN + CHECKSUM_LEN);
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(SECRET_LEN + CHECKSUM_LEN));
         for pair in normalized.as_chunks::<2>().0 {
             let hi = hex_value(pair[0]).ok_or(VaultError::InvalidRecoveryCode)?;
             let lo = hex_value(pair[1]).ok_or(VaultError::InvalidRecoveryCode)?;

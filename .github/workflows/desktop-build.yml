@@ -56,6 +56,9 @@ jobs:
       - name: Contrast check
         working-directory: apps/desktop
         run: npm run check:contrast
+      - name: Accessibility guardrails
+        working-directory: apps/desktop
+        run: npm run check:a11y
       - name: Build Linux bundles
         working-directory: apps/desktop
         env:

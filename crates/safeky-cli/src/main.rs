@@ -266,7 +266,8 @@ fn cmd_init(args: Vec<String>) -> CliResult<()> {
     }
     let name = flag(&parsed, "name").unwrap_or("Safeky Vault");
     let passphrase = prompt_new_passphrase()?;
-    let (file, recovery) = VaultFile::create(passphrase.as_bytes(), name, Argon2Params::default())?;
+    let (file, recovery) =
+        VaultFile::create(passphrase.as_bytes(), name, Argon2Params::calibrated())?;
     save_vault(&path, &file)?;
     println!("Vault erstellt: {}", path.display());
     println!("Vault-ID: {}", hex(file.vault_id().as_bytes()));
@@ -518,10 +519,25 @@ fn cmd_import(args: Vec<String>) -> CliResult<()> {
     let vault_path = PathBuf::from(&parsed.positionals[0]);
     let import_path = PathBuf::from(&parsed.positionals[1]);
     let format = required_flag(&parsed, "format")?;
+    let metadata =
+        fs::metadata(&import_path).map_err(|e| format!("{}: {e}", import_path.display()))?;
+    if metadata.len() > safeky_import::MAX_IMPORT_FILE_BYTES {
+        return Err("Importdatei ist zu groß (max. 320 MiB)".into());
+    }
     let input = fs::read(&import_path).map_err(|e| format!("{}: {e}", import_path.display()))?;
     let now = now_secs();
     let result = match format {
-        "bitwarden-json" => safeky_import::import_bitwarden_json(&input, now)?,
+        "bitwarden-json" => {
+            let password = rpassword::prompt_password(
+                "Bitwarden-Export-Passwort (leer lassen bei unverschlüsseltem JSON): ",
+            )?;
+            let password = if password.is_empty() {
+                None
+            } else {
+                Some(password)
+            };
+            safeky_import::import_bitwarden_json_with_password(&input, password.as_deref(), now)?
+        }
         "csv" => safeky_import::import_csv(&input, now)?,
         "1pux" => safeky_import::import_onepux(&input, now)?,
         "kdbx" => {
@@ -564,9 +580,13 @@ fn cmd_import(args: Vec<String>) -> CliResult<()> {
             Err(err) => eprintln!("Warnung: Eintrag übersprungen: {err}"),
         }
     }
+    let attachment_count = result.attachments.len();
+    for attachment in result.attachments {
+        unlocked.put_attachment(attachment.id, attachment.bytes);
+    }
     save_unlocked(&vault_path, &unlocked)?;
     println!(
-        "Import abgeschlossen: {imported_items} Einträge, {folder_count} Ordner, {} Warnungen",
+        "Import abgeschlossen: {imported_items} Einträge, {folder_count} Ordner, {attachment_count} Anhänge, {} Warnungen",
         result.warnings.len()
     );
     for warning in result.warnings {
@@ -625,7 +645,7 @@ fn cmd_reset_passphrase(args: Vec<String>) -> CliResult<()> {
         format!("Vault konnte mit dem Recovery-Code nicht entsperrt werden: {err}")
     })?;
     let new_passphrase = prompt_new_passphrase()?;
-    unlocked.change_passphrase(new_passphrase.as_bytes(), Argon2Params::default())?;
+    unlocked.change_passphrase(new_passphrase.as_bytes(), Argon2Params::calibrated())?;
     save_unlocked(&path, &unlocked)?;
     println!("Passphrase wurde neu gesetzt. Der Recovery-Code bleibt gültig.");
     Ok(())
@@ -1020,7 +1040,7 @@ fn cmd_sync_join(args: Vec<String>) -> CliResult<()> {
         material.root_key.clone(),
         material.vault_key.clone(),
         items,
-        Argon2Params::default(),
+        Argon2Params::calibrated(),
     )?;
     save_vault(&vault_path, &file)?;
     println!("Vault erstellt: {}", vault_path.display());
@@ -1065,7 +1085,7 @@ fn cmd_revoke(args: Vec<String>) -> CliResult<()> {
         new_vault,
         passphrase.as_bytes(),
         &recovery,
-        Argon2Params::default(),
+        Argon2Params::calibrated(),
     )?;
     node.save_sqlite(&mut conn)?;
     save_unlocked(&vault_path, &unlocked)?;

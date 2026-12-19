@@ -2,8 +2,8 @@
 
 # Safeky – Kryptografie-Spezifikation (Entwurf)
 
-- **Status:** Entwurf v0.1 – nicht implementiert, benötigt unabhängiges Review
-- **Stand:** 18. Dezember 2026
+- **Status:** Entwurf v0.2 – an Implementierung angeglichen, unabhängiges Review ausstehend
+- **Stand:** 19. Dezember 2026
 - **Bezug:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md)
 
 Dieses Dokument beschreibt den geplanten kryptografischen Aufbau von Safeky. Es ist ausdrücklich ein **Entwurf**. Die Kombiner für Hybrid-KEM und Hybrid-Signaturen, die exakte CBOR-Kodierung und die Argon2id-Parameter müssen vor der Implementierung durch einen Krypto-Review bestätigt und mit Testvektoren eingefroren werden. Es wird keine eigene Primitive erfunden; eigene Kombiner sind konservativ zu spezifizieren und zu prüfen.
@@ -31,9 +31,9 @@ Dieses Dokument beschreibt den geplanten kryptografischen Aufbau von Safeky. Es 
 
 Argon2id-Parameter:
 
-- Beim Anlegen eines Vaults und bei Passphrase-Änderung wird auf dem jeweiligen Gerät kalibriert, sodass die Ableitung ca. 0,5–1,5 Sekunden dauert.
-- Untergrenze für neue Vaults: 64 MiB Speicher, 3 Iterationen, 1 Lane. Höhere Werte sind zulässig; ältere Vaults mit schwächeren Parametern werden bei der nächsten Entsperrung transparent neu gewrappt.
-- Die Parameter werden im Klartext-Header des Vaults gespeichert (sie sind kein Geheimnis), die Ableitung wird aber erst nach vollständiger Validierung des Headers ausgeführt.
+- Beim Anlegen eines Vaults und bei Passphrase-Änderung wird auf dem jeweiligen Gerät kalibriert (`Argon2Params::calibrated()`: 64 MiB Basis, Zeitkosten so gewählt, dass ein Lauf ca. 0,75 s dauert, begrenzt auf t=3..16).
+- Untergrenze für neue Vaults: 64 MiB Speicher, 3 Iterationen, 1 Lane. Höhere Werte sind zulässig; beim Entsperren im Desktop werden Vaults mit schwächeren Parametern transparent neu gewrappt.
+- Die Parameter werden im Klartext-Header des Vaults gespeichert (sie sind kein Geheimnis), die Ableitung wird aber erst nach vollständiger Validierung des Headers ausgeführt. Defensive Grenzen für untrusted Header: `m_cost_kib` ≤ 512 MiB, `t_cost` ≤ 16, `p_cost` ≤ 8 und `m_cost_kib * t_cost` ≤ 4.194.304. Import-KDFs für Bitwarden sind analog begrenzt (PBKDF2 ≤ 2 Mio., Argon2id ≤ 512 MiB, 2..20 Iterationen, Parallelität ≤ 8, `memory * iterations` ≤ 4096).
 
 ## 3. Schlüsselhierarchie
 
@@ -76,7 +76,7 @@ AEAD_Encrypt(key, plaintext, aad):
 ```
 
 - Nonces sind 24 Byte lang und werden für jede Verschlüsselung mit demselben Schlüssel zufällig gewählt. Die Kollisionswahrscheinlichkeit ist bei 192 Bit vernachlässigbar; es gibt keine deterministischen Nonces.
-- Jede Verschlüsselung hat einen eindeutigen Kontext in der AAD. Die AAD wird als deterministisches CBOR einer festen Map mit den Feldern `format`, `suite`, `vault_id`, `epoch`, `record_type`, `record_id`, ggf. `recipient` und `purpose` gebildet. Die exakte Schlüsselmenge wird in M1 eingefroren.
+- Jede Verschlüsselung hat einen eindeutigen Kontext in der AAD. Die AAD wird als deterministisches CBOR einer festen Map je Zweck gebildet; die verbindlichen Feldmengen stehen in [`vault-format.md`](vault-format.md) §6.2 (Vault: `format`, `purpose`, `vault_id`, `epoch` und `item_id`/`attachment_id`; Sync-Records: Header-Format + `vault_id`, `epoch`, Record-ID sowie signierte CBOR-Map mit `sender`/`sealed`).
 - Schlüssel-Wrapping nutzt dasselbe AEAD mit einem eigenen Kontext (`purpose = "wrap-root" | "wrap-vault" | "wrap-item" | "wrap-attachment" | "wrap-recovery"`).
 
 ### 4.2 Schlüsselableitung
@@ -85,7 +85,7 @@ Für unterschiedliche Zwecke werden getrennte Schlüssel abgeleitet:
 
 ```text
 HKDF-SHA-512(ikm, salt, info, length=32)
-  info = "safeky/v1/" || purpose || "||" || context
+  info = "safeky/v1/" || purpose || "|" || context
 ```
 
 Beispiele für Zwecke: `wrap-root`, `wrap-vault`, `wrap-item`, `wrap-attachment`, `sync-digest`, `pairing-sas`, `device-auth`. Kein Schlüssel wird für zwei Zwecke verwendet.
@@ -123,7 +123,7 @@ Ziel: Schlüsselaustausch, der sowohl gegen klassische als auch gegen quantencom
 4. `shared = HKDF-SHA-512(ikm = ss_X || ss_M, salt = SHA-512(transcript), info = "safeky/v1/kem/shared" || context, length = 32)`.
 5. KEM-Chiffrat ist `(epk, ct_M)`.
 
-**Decapsulation:** Der Empfänger rekonstruiert das Transkript aus seinem öffentlichen Schlüssel, `epk`, `ct_M` und dem Kontext, berechnet `ss_X = X25519(sk_X, epk)` und `ss_M, ok = ML-KEM-768.Decaps(sk_M, ct_M)`. Bei `ok = false` oder `ss_X = 0` wird die gesamte Operation abgelehnt.
+**Decapsulation:** Der Empfänger rekonstruiert das Transkript aus seinem öffentlichen Schlüssel, `epk`, `ct_M` und dem Kontext, berechnet `ss_X = X25519(sk_X, epk)` (nicht-kontributorische Ergebnisse werden abgelehnt) und `ss_M = ML-KEM-768.Decaps(sk_M, ct_M)`. Die verwendete `ml-kem`-Implementierung nutzt die standardisierte implizite Rejection (ein ungültiges Chiffrat liefert einen pseudozufälligen Shared Key statt eines Fehlerwerts); ein solcher Fehler schlägt spätestens bei der AEAD-Authentifizierung des Empfängers fehl und wird nicht als Orakel unterschieden.
 
 **Wichtig:**
 
@@ -152,14 +152,14 @@ sig = Ed25519.Sign(sk_Ed, M) || ML-DSA-65.Sign(sk_MLDSA, M)
 
 - **DeviceSigKey** (Ed25519 + ML-DSA-65) und **DeviceKemKey** (X25519 + ML-KEM-768) werden bei der Ersteinrichtung auf dem Gerät erzeugt und lokal geschützt gespeichert.
 - `device_id = SHA-512("safeky/v1/device-id" || canonical(pk_sig) || canonical(pk_kem))[0..16]`.
-- **Pairing-Kanal:** Ein neues Gerät und ein entsperrtes Bestandsgerät führen einen authentifizierten hybriden Schlüsselaustausch durch. Beide Geräte zeigen einen Short Authentication String (SAS), den der Nutzer auf beiden Seiten bestätigt. Der SAS wird aus dem Transkript-Hash abgeleitet (z. B. 8 Ziffern oder eine äquivalente Zeichenfolge). Commitment-Reveal verhindert, dass ein Angreifer den SAS durch Ausprobieren manipulieren kann.
-- Nach bestätigtem SAS transferiert das Bestandsgerät den RootKey (und über den anschließenden Sync den aktuellen VaultKey) mit hybridem KEM, gebunden an die neuen Geräteschlüssel und das Pairing-Transkript.
+- **Pairing-Kanal:** Ein neues Gerät und ein entsperrtes Bestandsgerät führen einen authentifizierten hybriden Schlüsselaustausch durch. Beide Geräte tauschen zuerst Commitments über ihre Angebote aus und offenbaren die Angebote erst danach (Commitment-Reveal verhindert SAS-Grinding). Der SAS wird aus dem Transkript-Hash beider Angebote abgeleitet.
+- Nach bestätigtem SAS transferiert das Bestandsgerät RootKey **und** VaultKey (sowie Epoche und signierte Geräteliste) mit hybridem KEM gebunden an das Pairing-Transkript und den Listen-Digest; ein anschließender Sync liefert Items, Ordner und Anhänge nach. Der Joiner pinnt das erwartete Inviter-Angebot aus der signierten Einladung und prüft sowohl die Offer-Reveal-Antwort als auch das Pairing-Bundle dagegen.
 - Das neue Gerät wählt seine lokale Master-Passphrase, leitet seine KEK ab und wrappt den empfangenen RootKey damit. Es gibt keinen gemeinsamen „Account-Schlüssel“, der vom Server abhängt.
 - Das Bestandsgerät signiert die Aufnahme des neuen Geräts in die Geräteliste. Weitere Geräte übernehmen die Änderung nach Signaturprüfung.
 
-## 8. Sync-Digest
+## 8. Sync-Digest (geplant)
 
-Für den Vergleich von Item-Zuständen ohne Übertragung des vollständigen Records wird ein keyed Digest verwendet:
+Für den Vergleich von Item-Zuständen ohne Übertragung des vollständigen Records ist ein keyed Digest vorgesehen; im aktuellen M3-Stand werden stattdessen vollständige, signierte und verschlüsselte Bundles ausgetauscht (siehe [`sync-protocol.md`](sync-protocol.md) §9/§10):
 
 ```text
 sync_mac_key = HKDF(VaultKey, salt = vault_id || epoch, info = "safeky/v1/sync-digest")
@@ -204,9 +204,9 @@ Bereits auf dem widerrufenen Gerät vorhandene Daten und alte Schlüssel können
 
 ### 9.5 Backup/Export
 
-- Der `.safeky`-Container enthält den verschlüsselten Vault-Zustand, die verschlüsselten Anhänge und die für die Wiederherstellung nötigen gewrappten Schlüssel.
-- Der RootKey wird im Backup zusätzlich mit einem aus der Backup-Passphrase abgeleiteten Schlüssel (Argon2id) gewrappt. Der Recovery-Code kann alternativ zum Entsperren verwendet werden.
-- Exporte sind versioniert und enthalten Suite, KDF-Parameter, Epoche und Integritätsschutz (AEAD). Klartext-Exporte sind nicht Teil dieser Spezifikation und werden separat behandelt.
+- Der `.safeky`-Container enthält den verschlüsselten Vault-Zustand, die verschlüsselten Anhänge, die für die Wiederherstellung nötigen gewrappten Schlüssel und ein authentisiertes Manifest (Digest über den gesamten Container-Inhalt ohne das Manifest, AEAD-geschützt mit einem VaultKey-Subkey).
+- Der RootKey wird im Container mit der Master-Passphrase (Argon2id-KEK) und alternativ mit dem Recovery-Code (separates Salt/Argon2id) gewrappt. Ein separater Backup-Passphrasen-Wrap ist in der Alpha nicht implementiert.
+- Exporte sind versioniert und enthalten Suite, KDF-Parameter, Epoche und Integritätsschutz (AEAD + Manifest). Klartext-Exporte sind nicht Teil dieser Spezifikation und werden separat behandelt.
 
 ## 10. Implementierungsanforderungen
 

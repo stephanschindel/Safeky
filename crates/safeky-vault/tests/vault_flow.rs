@@ -215,7 +215,7 @@ fn wrong_recovery_code_checksum_and_invalid_inputs_are_rejected() {
         Err(VaultError::InvalidRecoveryCode)
     ));
 
-    let (file, recovery) = VaultFile::create(b"passphrase", "Vault", fast_params()).unwrap();
+    let (file, recovery) = VaultFile::create(b"passphrase-123", "Vault", fast_params()).unwrap();
     let encoded = recovery.encode();
     let mut tampered = encoded.clone();
     // Flip the last hex digit (part of the checksum).
@@ -234,8 +234,8 @@ fn wrong_recovery_code_checksum_and_invalid_inputs_are_rejected() {
 #[test]
 fn tampering_with_ciphertext_is_detected() {
     let params = fast_params();
-    let (file, _recovery) = VaultFile::create(b"passphrase", "Vault", params).unwrap();
-    let mut unlocked = file.unlock(b"passphrase").unwrap();
+    let (file, _recovery) = VaultFile::create(b"passphrase-123", "Vault", params).unwrap();
+    let mut unlocked = file.unlock(b"passphrase-123").unwrap();
     unlocked.add_item(sample_login(5, "Login", "pw")).unwrap();
     let sealed = unlocked.seal().unwrap();
     let mut bytes = sealed.to_bytes().unwrap();
@@ -245,15 +245,15 @@ fn tampering_with_ciphertext_is_detected() {
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
     let parsed = VaultFile::from_bytes(&bytes).expect("outer container remains valid CBOR");
-    assert!(parsed.unlock(b"passphrase").is_err());
+    assert!(parsed.unlock(b"passphrase-123").is_err());
 }
 
 #[test]
 fn invalid_meta_and_record_variants_are_rejected() {
     // A vault with no records and a non-empty name can be created; an empty
     // item ID cannot be added because model validation rejects it.
-    let (file, _) = VaultFile::create(b"passphrase", "Vault", fast_params()).unwrap();
-    let mut unlocked = file.unlock(b"passphrase").unwrap();
+    let (file, _) = VaultFile::create(b"passphrase-123", "Vault", fast_params()).unwrap();
+    let mut unlocked = file.unlock(b"passphrase-123").unwrap();
 
     let mut bad = sample_login(7, "Bad", "pw");
     if let ItemKind::Login(login) = &mut bad.kind {

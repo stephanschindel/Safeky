@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bitwarden_crypto;
 mod kdbx;
 mod onepux;
 pub use kdbx::import_kdbx;
@@ -24,15 +25,30 @@ use std::fmt;
 use safeky_crypto::random_array;
 use safeky_model::cbor::CborError;
 use safeky_model::{
-    CardData, CustomField, Folder, FolderId, IdentityData, Item, ItemId, ItemKind, LoginData,
-    ModelError, PasswordHistoryEntry, Totp, TotpAlgorithm,
+    AttachmentId, AttachmentRef, CardData, CustomField, Folder, FolderId, IdentityData, Item,
+    ItemId, ItemKind, LoginData, ModelError, PasswordHistoryEntry, Totp, TotpAlgorithm,
 };
+
+/// Attachment blob extracted by an importer. The caller stores it next to the
+/// item whose `attachments` list references [`Self::id`].
+#[derive(Clone, Debug)]
+pub struct ImportedAttachment {
+    pub id: AttachmentId,
+    pub name: String,
+    pub media_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+pub const MAX_IMPORT_FILE_BYTES: u64 = 320 * 1024 * 1024;
+pub const MAX_IMPORT_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IMPORT_TOTAL_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Result of a local import operation.
 #[derive(Clone, Debug, Default)]
 pub struct ImportResult {
     pub items: Vec<Item>,
     pub folders: Vec<Folder>,
+    pub attachments: Vec<ImportedAttachment>,
     pub warnings: Vec<String>,
 }
 
@@ -89,6 +105,172 @@ fn new_folder_id() -> Result<FolderId, ImportError> {
     Ok(FolderId::from_bytes(
         random_array::<16>().map_err(|_| ImportError::Crypto)?,
     ))
+}
+
+fn new_attachment_id() -> Result<AttachmentId, ImportError> {
+    Ok(AttachmentId::from_bytes(
+        random_array::<16>().map_err(|_| ImportError::Crypto)?,
+    ))
+}
+
+/// Build an attachment reference and push its blob into the import result.
+fn push_imported_attachment(
+    result: &mut ImportResult,
+    name: &str,
+    media_type: Option<String>,
+    bytes: Vec<u8>,
+) -> Result<AttachmentRef, ImportError> {
+    let name = name.trim();
+    let name = if name.is_empty() {
+        "attachment".to_owned()
+    } else {
+        name.to_owned()
+    };
+    let id = new_attachment_id()?;
+    let size_bytes = bytes.len() as u64;
+    result.attachments.push(ImportedAttachment {
+        id,
+        name: name.clone(),
+        media_type: media_type.clone(),
+        bytes,
+    });
+    Ok(AttachmentRef {
+        id,
+        name,
+        size_bytes,
+        media_type,
+    })
+}
+
+fn guess_media_type(name: &str) -> Option<String> {
+    let extension = name.rsplit('.').next()?.to_ascii_lowercase();
+    let media = match extension.as_str() {
+        "txt" | "md" | "log" | "csv" => "text/plain",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "key" => "application/pgp-keys",
+        "pem" | "crt" | "cer" => "application/x-pem-file",
+        _ => return None,
+    };
+    Some(media.to_owned())
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = i64::from((month + 9) % 12);
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Parse an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM|-HH:MM]`)
+/// into Unix seconds UTC. Fractional seconds are truncated.
+pub fn parse_iso8601_utc(input: &str) -> Option<u64> {
+    let text = input.trim();
+    if text.len() < 19 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !(bytes[10] == b'T' || bytes[10] == b't' || bytes[10] == b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = text.get(0..4)?.parse().ok()?;
+    let month: u32 = text.get(5..7)?.parse().ok()?;
+    let day: u32 = text.get(8..10)?.parse().ok()?;
+    let hour: u32 = text.get(11..13)?.parse().ok()?;
+    let minute: u32 = text.get(14..16)?.parse().ok()?;
+    let second: u32 = text.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let mut rest = &text[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &fraction[digits..];
+    }
+    let offset_seconds: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let offset = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))?;
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let (hours, minutes) = if let Some((h, m)) = offset.split_once(':') {
+            (h, m)
+        } else if offset.len() == 4 {
+            (&offset[..2], &offset[2..])
+        } else {
+            return None;
+        };
+        let hours: i64 = hours.parse().ok()?;
+        let minutes: i64 = minutes.parse().ok()?;
+        if hours > 14 || minutes > 59 {
+            return None;
+        }
+        sign * (hours * 3600 + minutes * 60)
+    };
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_seconds)?;
+    u64::try_from(seconds).ok()
+}
+
+fn parse_timestamp_value(value: &serde_json::Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        // Bitwarden historically wrote epoch milliseconds; normalise them.
+        return Some(if number > 100_000_000_000 {
+            number / 1000
+        } else {
+            number
+        });
+    }
+    let text = value.as_str()?.trim();
+    if let Some(parsed) = parse_iso8601_utc(text) {
+        return Some(parsed);
+    }
+    let number: u64 = text.parse().ok()?;
+    Some(if number > 100_000_000_000 {
+        number / 1000
+    } else {
+        number
+    })
 }
 
 fn sanitize_title(title: Option<&str>, fallback: &str) -> String {
@@ -377,7 +559,10 @@ fn parse_bitwarden_item(
                         }
                         Some(PasswordHistoryEntry {
                             password: password.to_owned(),
-                            changed_at: json_opt_u64(entry, "lastUsedDate").unwrap_or(now),
+                            changed_at: entry
+                                .get("lastUsedDate")
+                                .and_then(parse_timestamp_value)
+                                .unwrap_or(now),
                         })
                     })
                     .collect();
@@ -447,6 +632,23 @@ fn parse_bitwarden_item(
         }
     };
 
+    let attachments = json_array(value, "attachments");
+    if !attachments.is_empty() {
+        result.warn(format!(
+            "item {name:?}: {} Bitwarden attachment(s) skipped (attachment blobs are separate downloads)",
+            attachments.len()
+        ));
+    }
+
+    let created_at = value
+        .get("creationDate")
+        .and_then(parse_timestamp_value)
+        .unwrap_or(now);
+    let updated_at = value
+        .get("revisionDate")
+        .and_then(parse_timestamp_value)
+        .unwrap_or(created_at);
+
     let item = Item {
         id: new_item_id()?,
         title: name,
@@ -454,8 +656,8 @@ fn parse_bitwarden_item(
         favorite,
         notes,
         tags,
-        created_at: now,
-        updated_at: now,
+        created_at,
+        updated_at,
         kind,
         custom_fields,
         attachments: Vec::new(),
@@ -472,20 +674,53 @@ fn parse_bitwarden_item(
 
 /// Import an unencrypted Bitwarden JSON export.
 ///
-/// Encrypted Bitwarden exports are rejected with a clear message. Passkeys in
-/// `fido2Credentials` are skipped with a warning because their JSON blob is not
-/// directly convertible to Safeky's credential model.
+/// Passkeys in `fido2Credentials` are skipped with a warning because their
+/// JSON blob is not directly convertible to Safeky's credential model.
 pub fn import_bitwarden_json(input: &[u8], now: u64) -> Result<ImportResult, ImportError> {
+    import_bitwarden_json_with_password(input, None, now)
+}
+
+/// Import a Bitwarden JSON export. Supports unencrypted exports
+/// (`"encrypted": false`) and password-protected encrypted exports
+/// (`"encrypted": true, "passwordProtected": true`) using `password`.
+/// Account-restricted encrypted exports need the originating account key and
+/// are rejected with a clear message.
+pub fn import_bitwarden_json_with_password(
+    input: &[u8],
+    password: Option<&str>,
+    now: u64,
+) -> Result<ImportResult, ImportError> {
     let text = std::str::from_utf8(input)
         .map_err(|_| ImportError::InvalidInput("input is not UTF-8".into()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let value: serde_json::Value =
+    let outer: serde_json::Value =
         serde_json::from_str(text).map_err(|err| ImportError::Json(err.to_string()))?;
-    if json_bool(&value, "encrypted") {
-        return Err(ImportError::InvalidInput(
-            "encrypted Bitwarden JSON exports are not supported; export an unencrypted JSON file from Bitwarden or use a CSV export".into(),
-        ));
-    }
+
+    let decrypted;
+    let value: &serde_json::Value = if json_bool(&outer, "encrypted") {
+        if !outer
+            .get("passwordProtected")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(ImportError::InvalidInput(
+                "account-restricted Bitwarden JSON exports need the originating account key and are not supported; export a password-protected or unencrypted JSON file".into(),
+            ));
+        }
+        let password = password.unwrap_or("");
+        let plain = bitwarden_crypto::decrypt_password_protected_export(&outer, password)?;
+        let inner: serde_json::Value =
+            serde_json::from_slice(&plain).map_err(|err| ImportError::Json(err.to_string()))?;
+        if inner.get("items").is_none() && inner.get("folders").is_none() {
+            return Err(ImportError::InvalidInput(
+                "decrypted Bitwarden export does not contain items/folders".into(),
+            ));
+        }
+        decrypted = inner;
+        &decrypted
+    } else {
+        &outer
+    };
     if value.get("items").is_none() && value.get("folders").is_none() {
         return Err(ImportError::InvalidInput(
             "JSON does not look like a Bitwarden export (missing items/folders)".into(),
@@ -495,7 +730,7 @@ pub fn import_bitwarden_json(input: &[u8], now: u64) -> Result<ImportResult, Imp
     let mut result = ImportResult::default();
 
     let mut folder_map = BTreeMap::new();
-    for folder in json_array(&value, "folders") {
+    for folder in json_array(value, "folders") {
         let Some(old_id) = json_str(folder, "id") else {
             result.warn("folder without id skipped");
             continue;
@@ -519,7 +754,7 @@ pub fn import_bitwarden_json(input: &[u8], now: u64) -> Result<ImportResult, Imp
         result.folders.push(folder);
     }
 
-    for item in json_array(&value, "items") {
+    for item in json_array(value, "items") {
         if let Some(parsed) = parse_bitwarden_item(item, &folder_map, now, &mut result)? {
             result.items.push(parsed);
         }
@@ -579,7 +814,10 @@ pub fn import_csv(input: &[u8], now: u64) -> Result<ImportResult, ImportError> {
     let headers: Vec<String> = raw_headers.iter().map(normalize_header).collect();
 
     let title_col = csv_column(&headers, &["title", "name", "account"]);
-    let url_col = csv_column(&headers, &["url", "urls", "website", "uri", "loginurl"]);
+    let url_col = csv_column(
+        &headers,
+        &["url", "urls", "website", "uri", "loginurl", "loginuri"],
+    );
     let username_col = csv_column(
         &headers,
         &["username", "login", "user", "username1", "loginusername"],
@@ -809,17 +1047,135 @@ mod tests {
         assert_eq!(login.urls, vec!["https://github.com"]);
         assert!(login.totp.is_some());
         assert_eq!(login.password_history.len(), 1);
-        assert_eq!(login.password_history[0].changed_at, 1_700_000_000_000);
+        assert_eq!(login.password_history[0].changed_at, 1_700_000_000);
 
         assert!(matches!(result.items[1].kind, ItemKind::SecureNote));
         assert!(matches!(result.items[2].kind, ItemKind::Card(_)));
         assert!(matches!(result.items[3].kind, ItemKind::Identity(_)));
     }
 
+    fn mutate_bytes(base: &[u8], rounds: usize, seed: u64, mut check: impl FnMut(&[u8])) {
+        let mut state = seed;
+        for _ in 0..rounds {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut mutated = base.to_vec();
+            if mutated.is_empty() {
+                continue;
+            }
+            let index = (state as usize) % mutated.len();
+            mutated[index] ^= ((state >> 24) as u8).max(1);
+            check(&mutated);
+        }
+    }
+
     #[test]
-    fn encrypted_bitwarden_export_is_rejected() {
-        let err = import_bitwarden_json(br#"{"encrypted": true, "items": []}"#, 0).unwrap_err();
-        assert!(matches!(err, ImportError::InvalidInput(_)));
+    fn parsers_never_panic_and_reject_mutated_inputs() {
+        let bitwarden = br#"{"encrypted":false,"folders":[{"id":"f","name":"Work"}],"items":[{"id":"i","type":1,"name":"Login","login":{"username":"a","password":"b","uris":[{"uri":"https://example.com"}],"passwordHistory":[{"lastUsedDate":"2024-01-01T00:00:00Z","password":"old"}]}}]}"#;
+        mutate_bytes(bitwarden, 600, 0x1234_5678_9abc_def0, |bytes| {
+            let _ = import_bitwarden_json(bytes, 42);
+        });
+        let csv = b"name,url,username,password,notes,totp,folder\nExample,https://example.com,alice,pw,note,JBSWY3DPEHPK3PXP,Work\n";
+        mutate_bytes(csv, 500, 0x0bad_c0de_f00d_1234, |bytes| {
+            let _ = import_csv(bytes, 42);
+        });
+        let encrypted = bitwarden_crypto::tests::encrypted_export_fixture(
+            "pw",
+            r#"{"encrypted":false,"items":[{"type":2,"name":"Note","notes":"x"}]}"#,
+            0,
+        );
+        let encrypted_bytes = serde_json::to_vec(&encrypted).unwrap();
+        mutate_bytes(&encrypted_bytes, 25, 0xfeed_beef_1234_5678, |bytes| {
+            let _ = import_bitwarden_json_with_password(bytes, Some("pw"), 42);
+        });
+
+        let mut state = 0x1111_2222_3333_4444u64;
+        for _ in 0..1500 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state as usize) % 40;
+            let mut text = String::with_capacity(len);
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let alphabet = b"0123456789-:TZ.+ abcXYZ";
+                let byte = alphabet[(state as usize) % alphabet.len()];
+                text.push(byte as char);
+            }
+            let _ = parse_iso8601_utc(&text);
+        }
+    }
+
+    #[test]
+    fn bitwarden_iso_timestamps_are_parsed() {
+        let json = r#"{
+          "encrypted": false,
+          "items": [
+            {
+              "id": "i1", "type": 1, "name": "Dated",
+              "creationDate": "2024-03-01T10:30:00Z",
+              "revisionDate": "2024-03-02T11:30:00.123Z",
+              "login": {
+                "username": "alice", "password": "pw", "uris": [],
+                "passwordHistory": [
+                  {"lastUsedDate": "2023-11-14T22:13:20+02:00", "password": "old"}
+                ]
+              }
+            },
+            {"id": "i2", "type": 2, "name": "Numeric", "creationDate": "1700000000000"}
+          ]
+        }"#;
+        let result = import_bitwarden_json(json.as_bytes(), 5).unwrap();
+        let dated = &result.items[0];
+        assert_eq!(dated.created_at, 1_709_289_000);
+        assert_eq!(dated.updated_at, 1_709_379_000);
+        let ItemKind::Login(login) = &dated.kind else {
+            panic!("expected login");
+        };
+        assert_eq!(login.password_history[0].changed_at, 1_699_992_800);
+        assert_eq!(result.items[1].created_at, 1_700_000_000);
+
+        assert_eq!(parse_iso8601_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_utc("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(
+            parse_iso8601_utc("2024-02-29T23:59:59.999Z"),
+            Some(1_709_251_199)
+        );
+        assert_eq!(parse_iso8601_utc("2023-02-29T00:00:00Z"), None);
+        assert_eq!(parse_iso8601_utc("not-a-date"), None);
+    }
+
+    #[test]
+    fn encrypted_bitwarden_export_is_imported_with_password() {
+        let payload = r#"{
+          "encrypted": false,
+          "folders": [{"id": "f1", "name": "Work"}],
+          "items": [{"id": "i1", "type": 1, "name": "Encrypted Login", "folderId": "f1",
+            "login": {"username": "alice", "password": "pw", "uris": [{"uri": "https://example.com"}]}}]
+        }"#;
+        for kdf_type in [0u64, 1] {
+            let export = bitwarden_crypto::tests::encrypted_export_fixture(
+                "export-pass-123",
+                payload,
+                kdf_type,
+            );
+            let bytes = serde_json::to_vec(&export).unwrap();
+            assert!(import_bitwarden_json(&bytes, 0).is_err());
+            assert!(import_bitwarden_json_with_password(&bytes, None, 0).is_err());
+            assert!(import_bitwarden_json_with_password(&bytes, Some("wrong"), 0).is_err());
+            let result =
+                import_bitwarden_json_with_password(&bytes, Some("export-pass-123"), 42).unwrap();
+            assert_eq!(result.items.len(), 1);
+            assert_eq!(result.items[0].title, "Encrypted Login");
+            assert_eq!(result.folders.len(), 1);
+            assert_eq!(result.items[0].folder_id, Some(result.folders[0].id));
+        }
+        let account_restricted =
+            r#"{"encrypted": true, "passwordProtected": false, "data": "2.x"}"#;
+        assert!(import_bitwarden_json(account_restricted.as_bytes(), 0).is_err());
     }
 
     #[test]
@@ -876,5 +1232,41 @@ mod tests {
             import_csv(b"foo,bar\n1,2\n", 0),
             Err(ImportError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn csv_import_handles_bitwarden_firefox_and_apple_headers() {
+        let bitwarden = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\nWork,1,login,BW Login,note,,0,https://bw.example,alice,pw-bw,JBSWY3DPEHPK3PXP\n";
+        let result = import_csv(bitwarden.as_bytes(), 10).unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.folders.len(), 1);
+        assert_eq!(result.items[0].title, "BW Login");
+        let ItemKind::Login(login) = &result.items[0].kind else {
+            panic!("expected login");
+        };
+        assert_eq!(login.urls, vec!["https://bw.example"]);
+        assert_eq!(login.username, "alice");
+        assert_eq!(login.password, "pw-bw");
+        assert!(login.totp.is_some());
+        assert_eq!(result.items[0].folder_id, Some(result.folders[0].id));
+
+        let firefox = "url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged\nhttps://ff.example,alice,pw-ff,Realm,https://ff.example,{guid},1700000000,1700000000,1700000000\n";
+        let result = import_csv(firefox.as_bytes(), 10).unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].title, "https://ff.example");
+        let ItemKind::Login(login) = &result.items[0].kind else {
+            panic!("expected login");
+        };
+        assert_eq!(login.username, "alice");
+        assert_eq!(login.password, "pw-ff");
+
+        let apple = "Title,URL,Username,Password,Notes,OTPAuth\nApple Login,https://apple.example,alice,pw-apple,note,otpauth://totp/Apple:alice?secret=JBSWY3DPEHPK3PXP\n";
+        let result = import_csv(apple.as_bytes(), 10).unwrap();
+        assert_eq!(result.items.len(), 1);
+        let ItemKind::Login(login) = &result.items[0].kind else {
+            panic!("expected login");
+        };
+        assert_eq!(login.urls, vec!["https://apple.example"]);
+        assert!(login.totp.is_some());
     }
 }

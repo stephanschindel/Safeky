@@ -7,21 +7,36 @@ use safeky_crypto::aead::{SealedBytes, SymmetricKey, open, seal, unwrap_key, wra
 use safeky_crypto::kdf::{Argon2Params, derive_key_from_passphrase, derive_subkey};
 use safeky_crypto::random_array;
 use safeky_model::cbor::{self, Value};
-use safeky_model::{Folder, FolderId, Item, ItemId};
+use safeky_model::{AttachmentId, Folder, FolderId, Item, ItemId};
+use sha2::{Digest, Sha512};
+use zeroize::Zeroizing;
 
 use crate::{RecoveryCode, VaultError};
 
 const FORMAT_VAULT: &str = "safeky-vault-v1";
 const FORMAT_META: &str = "safeky-meta-v1";
 const FORMAT_ITEM: &str = "safeky-item-v1";
+const FORMAT_ATTACHMENT: &str = "safeky-attachment-v1";
+const FORMAT_MANIFEST: &str = "safeky-manifest-v1";
 const SUITE: &str = "SAFEKY-V1";
 const SALT_LEN: usize = 16;
 const MAX_VAULT_NAME_LEN: usize = 1024;
+pub const MIN_PASSPHRASE_LEN: usize = 12;
 /// Defensive upper bounds for KDF parameters read from untrusted vault files.
 /// They prevent a crafted header from requesting unbounded CPU or memory.
-const MAX_KDF_M_COST_KIB: u32 = 1024 * 1024; // 1 GiB
-const MAX_KDF_T_COST: u32 = 32;
-const MAX_KDF_P_COST: u32 = 16;
+const MAX_KDF_M_COST_KIB: u32 = 512 * 1024; // 512 MiB
+const MAX_KDF_T_COST: u32 = 16;
+const MAX_KDF_P_COST: u32 = 8;
+const MAX_KDF_WORK_UNITS: u64 = 4 * 1024 * 1024; // m_cost_kib * t_cost
+
+fn validate_passphrase(passphrase: &[u8]) -> Result<(), VaultError> {
+    if passphrase.len() < MIN_PASSPHRASE_LEN {
+        return Err(VaultError::Format(format!(
+            "passphrase must be at least {MIN_PASSPHRASE_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
 
 /// 128-bit vault identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -173,6 +188,16 @@ fn parse_item_id(value: Value, field: &str) -> Result<ItemId, VaultError> {
         .map_err(|_| VaultError::Format(format!("{field} must be 16 bytes, got {}", bytes.len())))
 }
 
+fn attachment_id_value(id: AttachmentId) -> Value {
+    Value::Bytes(id.to_bytes().to_vec())
+}
+
+fn parse_attachment_id(value: Value, field: &str) -> Result<AttachmentId, VaultError> {
+    let bytes = expect_bytes(value, field)?;
+    AttachmentId::from_slice(&bytes)
+        .map_err(|_| VaultError::Format(format!("{field} must be 16 bytes, got {}", bytes.len())))
+}
+
 // ---------------------------------------------------------------------------
 // KDF header and AAD construction
 // ---------------------------------------------------------------------------
@@ -234,9 +259,13 @@ impl KdfHeader {
         let t_cost = expect_u32(fields.required("t_cost")?, &format!("{context}.t_cost"))?;
         let p_cost = expect_u32(fields.required("p_cost")?, &format!("{context}.p_cost"))?;
         fields.finish()?;
-        if m_cost_kib > MAX_KDF_M_COST_KIB || t_cost > MAX_KDF_T_COST || p_cost > MAX_KDF_P_COST {
+        if m_cost_kib > MAX_KDF_M_COST_KIB
+            || t_cost > MAX_KDF_T_COST
+            || p_cost > MAX_KDF_P_COST
+            || u64::from(m_cost_kib).saturating_mul(u64::from(t_cost)) > MAX_KDF_WORK_UNITS
+        {
             return Err(VaultError::Format(format!(
-                "{context} parameters exceed safety bounds (m_cost_kib <= {MAX_KDF_M_COST_KIB}, t_cost <= {MAX_KDF_T_COST}, p_cost <= {MAX_KDF_P_COST})"
+                "{context} parameters exceed safety bounds (m_cost_kib <= {MAX_KDF_M_COST_KIB}, t_cost <= {MAX_KDF_T_COST}, p_cost <= {MAX_KDF_P_COST}, m_cost_kib*t_cost <= {MAX_KDF_WORK_UNITS})"
             )));
         }
         let params = Argon2Params::new(m_cost_kib, t_cost, p_cost).map_err(VaultError::Crypto)?;
@@ -295,6 +324,32 @@ fn item_aad(
         kv("vault_id", vault_id.to_value()),
         kv("epoch", v_uint(epoch, "epoch")?),
         kv("item_id", item_id_value(item_id)),
+    ]);
+    Ok(cbor::encode(&value)?)
+}
+
+fn attachment_aad(
+    vault_id: VaultId,
+    epoch: u64,
+    attachment_id: AttachmentId,
+    purpose: &str,
+) -> Result<Vec<u8>, VaultError> {
+    let value = Value::Map(vec![
+        kv("format", text(FORMAT_ATTACHMENT)),
+        kv("purpose", text(purpose)),
+        kv("vault_id", vault_id.to_value()),
+        kv("epoch", v_uint(epoch, "epoch")?),
+        kv("attachment_id", attachment_id_value(attachment_id)),
+    ]);
+    Ok(cbor::encode(&value)?)
+}
+
+fn manifest_aad(vault_id: VaultId, epoch: u64) -> Result<Vec<u8>, VaultError> {
+    let value = Value::Map(vec![
+        kv("format", text(FORMAT_MANIFEST)),
+        kv("purpose", text("vault-manifest")),
+        kv("vault_id", vault_id.to_value()),
+        kv("epoch", v_uint(epoch, "epoch")?),
     ]);
     Ok(cbor::encode(&value)?)
 }
@@ -419,6 +474,61 @@ impl ItemRecord {
             epoch,
             item_id,
             wrapped_item_key,
+            payload,
+        })
+    }
+}
+
+struct AttachmentRecord {
+    vault_id: VaultId,
+    epoch: u64,
+    attachment_id: AttachmentId,
+    wrapped_attachment_key: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl AttachmentRecord {
+    fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
+        let value = Value::Map(vec![
+            kv("format", text(FORMAT_ATTACHMENT)),
+            kv("vault_id", self.vault_id.to_value()),
+            kv("epoch", v_uint(self.epoch, "attachment.epoch")?),
+            kv("attachment_id", attachment_id_value(self.attachment_id)),
+            kv(
+                "wrapped_attachment_key",
+                Value::Bytes(self.wrapped_attachment_key.clone()),
+            ),
+            kv("payload", Value::Bytes(self.payload.clone())),
+        ]);
+        Ok(cbor::encode(&value)?)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, VaultError> {
+        let value = cbor::decode(bytes)?;
+        let mut fields = Fields::new(value, "attachment record")?;
+        let format = expect_text(fields.required("format")?, "attachment.format")?;
+        if format != FORMAT_ATTACHMENT {
+            return Err(VaultError::Format(format!(
+                "unsupported attachment record format {format:?}"
+            )));
+        }
+        let vault_id = VaultId::from_value(fields.required("vault_id")?, "attachment.vault_id")?;
+        let epoch = expect_u64(fields.required("epoch")?, "attachment.epoch")?;
+        let attachment_id = parse_attachment_id(
+            fields.required("attachment_id")?,
+            "attachment.attachment_id",
+        )?;
+        let wrapped_attachment_key = expect_bytes(
+            fields.required("wrapped_attachment_key")?,
+            "attachment.wrapped_attachment_key",
+        )?;
+        let payload = expect_bytes(fields.required("payload")?, "attachment.payload")?;
+        fields.finish()?;
+        Ok(Self {
+            vault_id,
+            epoch,
+            attachment_id,
+            wrapped_attachment_key,
             payload,
         })
     }
@@ -551,6 +661,8 @@ pub struct VaultFile {
     wrapped_vault_key: Vec<u8>,
     meta: Vec<u8>,
     items: Vec<Vec<u8>>,
+    attachments: Vec<Vec<u8>>,
+    manifest: Vec<u8>,
 }
 
 impl VaultFile {
@@ -561,9 +673,7 @@ impl VaultFile {
         name: &str,
         params: Argon2Params,
     ) -> Result<(Self, RecoveryCode), VaultError> {
-        if passphrase.is_empty() {
-            return Err(VaultError::Format("passphrase must not be empty".into()));
-        }
+        validate_passphrase(passphrase)?;
         params.validate().map_err(VaultError::Crypto)?;
         if name.len() > MAX_VAULT_NAME_LEN {
             return Err(VaultError::Format(format!(
@@ -598,6 +708,8 @@ impl VaultFile {
             wrapped_vault_key,
             meta: Vec::new(),
             items: Vec::new(),
+            attachments: Vec::new(),
+            manifest: Vec::new(),
         };
         let unlocked = UnlockedVault {
             file,
@@ -606,6 +718,7 @@ impl VaultFile {
             name: name.to_owned(),
             folders: BTreeMap::new(),
             items: BTreeMap::new(),
+            attachments: BTreeMap::new(),
         };
         Ok((unlocked.seal()?, recovery_code))
     }
@@ -625,9 +738,35 @@ impl VaultFile {
         items: Vec<Item>,
         params: Argon2Params,
     ) -> Result<(Self, RecoveryCode), VaultError> {
-        if passphrase.is_empty() {
-            return Err(VaultError::Format("passphrase must not be empty".into()));
-        }
+        Self::from_paired_with_attachments(
+            passphrase,
+            name,
+            vault_id,
+            epoch,
+            root_key,
+            vault_key,
+            items,
+            Vec::new(),
+            params,
+        )
+    }
+
+    /// Variant of [`Self::from_paired`] that also imports attachment blobs
+    /// received from the paired device snapshot. Attachments are re-encrypted
+    /// under fresh AttachmentKeys on the next seal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_paired_with_attachments(
+        passphrase: &[u8],
+        name: &str,
+        vault_id: VaultId,
+        epoch: u64,
+        root_key: SymmetricKey,
+        vault_key: SymmetricKey,
+        items: Vec<Item>,
+        attachments: Vec<(AttachmentId, Vec<u8>)>,
+        params: Argon2Params,
+    ) -> Result<(Self, RecoveryCode), VaultError> {
+        validate_passphrase(passphrase)?;
         params.validate().map_err(VaultError::Crypto)?;
         if name.len() > MAX_VAULT_NAME_LEN {
             return Err(VaultError::Format(format!(
@@ -652,6 +791,8 @@ impl VaultFile {
             wrapped_vault_key: Vec::new(),
             meta: Vec::new(),
             items: Vec::new(),
+            attachments: Vec::new(),
+            manifest: Vec::new(),
         };
         let mut item_map = BTreeMap::new();
         for item in items {
@@ -661,6 +802,10 @@ impl VaultFile {
                 return Err(VaultError::DuplicateItemId(id));
             }
         }
+        let mut attachment_map = BTreeMap::new();
+        for (id, bytes) in attachments {
+            attachment_map.insert(id, Zeroizing::new(bytes));
+        }
         let unlocked = UnlockedVault {
             file,
             root_key,
@@ -668,6 +813,7 @@ impl VaultFile {
             name: name.to_owned(),
             folders: BTreeMap::new(),
             items: item_map,
+            attachments: attachment_map,
         };
         Ok((unlocked.seal()?, recovery_code))
     }
@@ -682,6 +828,77 @@ impl VaultFile {
 
     pub fn item_record_count(&self) -> usize {
         self.items.len()
+    }
+
+    fn manifest_digest(&self) -> Result<[u8; 64], VaultError> {
+        let recovery = Value::Map(vec![
+            kv("kdf", self.recovery_kdf.to_value()?),
+            kv(
+                "wrapped_root_key",
+                Value::Bytes(self.recovery_wrapped_root_key.clone()),
+            ),
+        ]);
+        let value = Value::Map(vec![
+            kv("format", text(FORMAT_VAULT)),
+            kv("suite", text(SUITE)),
+            kv("vault_id", self.vault_id.to_value()),
+            kv("kdf", self.kdf.to_value()?),
+            kv(
+                "wrapped_root_key",
+                Value::Bytes(self.wrapped_root_key.clone()),
+            ),
+            kv("recovery", recovery),
+            kv("epoch", v_uint(self.epoch, "vault.epoch")?),
+            kv(
+                "wrapped_vault_key",
+                Value::Bytes(self.wrapped_vault_key.clone()),
+            ),
+            kv("meta", Value::Bytes(self.meta.clone())),
+            kv(
+                "items",
+                Value::Array(self.items.iter().cloned().map(Value::Bytes).collect()),
+            ),
+            kv(
+                "attachments",
+                Value::Array(self.attachments.iter().cloned().map(Value::Bytes).collect()),
+            ),
+        ]);
+        let encoded = cbor::encode(&value)?;
+        let mut hasher = Sha512::new();
+        hasher.update(b"safeky/v1/vault-manifest-digest");
+        hasher.update(&encoded);
+        let digest = hasher.finalize();
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&digest);
+        Ok(out)
+    }
+
+    fn verify_manifest(&self, vault_key: &SymmetricKey, context: &[u8]) -> Result<(), VaultError> {
+        let manifest_key =
+            derive_subkey(vault_key, context, "vault-manifest").map_err(VaultError::Crypto)?;
+        let sealed = SealedBytes::from_bytes(&self.manifest)?;
+        let plaintext = open(
+            &manifest_key,
+            &sealed,
+            &manifest_aad(self.vault_id, self.epoch)?,
+        )?;
+        let value = cbor::decode(&plaintext)?;
+        let mut fields = Fields::new(value, "vault manifest")?;
+        let format = expect_text(fields.required("format")?, "manifest.format")?;
+        if format != FORMAT_MANIFEST {
+            return Err(VaultError::Format(format!(
+                "unsupported vault manifest format {format:?}"
+            )));
+        }
+        let digest = expect_bytes(fields.required("digest")?, "manifest.digest")?;
+        fields.finish()?;
+        let expected = self.manifest_digest()?;
+        if digest.len() != expected.len() || digest.as_slice() != expected.as_slice() {
+            return Err(VaultError::Format(
+                "vault manifest digest mismatch (container was modified or truncated)".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Unlock with the master passphrase. Wrong passphrase and corrupted
@@ -719,6 +936,7 @@ impl VaultFile {
             &self.wrapped_vault_key,
         )?;
         let context = epoch_context(self.vault_id, self.epoch);
+        self.verify_manifest(&vault_key, &context)?;
         let meta_key =
             derive_subkey(&vault_key, &context, "vault-meta").map_err(VaultError::Crypto)?;
         let meta_sealed = SealedBytes::from_bytes(&self.meta)?;
@@ -757,6 +975,45 @@ impl VaultFile {
             }
         }
 
+        let attachment_wrapping_key =
+            derive_subkey(&vault_key, &context, "wrap-attachment").map_err(VaultError::Crypto)?;
+        let mut attachments = BTreeMap::new();
+        for record_bytes in &self.attachments {
+            let record = AttachmentRecord::from_bytes(record_bytes)?;
+            if record.vault_id != self.vault_id || record.epoch != self.epoch {
+                return Err(VaultError::Format(
+                    "attachment record does not belong to this vault epoch".into(),
+                ));
+            }
+            let wrapping_aad = attachment_aad(
+                self.vault_id,
+                self.epoch,
+                record.attachment_id,
+                "wrap-attachment",
+            )?;
+            let attachment_key = unwrap_key_bytes(
+                &attachment_wrapping_key,
+                &record.wrapped_attachment_key,
+                &wrapping_aad,
+            )?;
+            let payload = SealedBytes::from_bytes(&record.payload)?;
+            let payload_aad = attachment_aad(
+                self.vault_id,
+                self.epoch,
+                record.attachment_id,
+                "attachment-payload",
+            )?;
+            let plaintext = open(&attachment_key, &payload, &payload_aad)?;
+            if attachments
+                .insert(record.attachment_id, Zeroizing::new(plaintext.to_vec()))
+                .is_some()
+            {
+                return Err(VaultError::Format(
+                    "duplicate attachment id in vault".into(),
+                ));
+            }
+        }
+
         Ok(UnlockedVault {
             file: self.clone(),
             root_key,
@@ -764,13 +1021,18 @@ impl VaultFile {
             name,
             folders,
             items,
+            attachments,
         })
     }
 
     /// Encode the vault container as canonical CBOR.
     pub fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
-        let item_values = self
-            .items
+        let mut item_values = Vec::new();
+        for record in &self.items {
+            item_values.push(Value::Bytes(record.clone()));
+        }
+        let attachment_values = self
+            .attachments
             .iter()
             .map(|record| Value::Bytes(record.clone()))
             .collect();
@@ -798,6 +1060,8 @@ impl VaultFile {
             ),
             kv("meta", Value::Bytes(self.meta.clone())),
             kv("items", Value::Array(item_values)),
+            kv("attachments", Value::Array(attachment_values)),
+            kv("manifest", Value::Bytes(self.manifest.clone())),
         ]);
         Ok(cbor::encode(&value)?)
     }
@@ -846,6 +1110,18 @@ impl VaultFile {
         for (index, item_value) in item_values.into_iter().enumerate() {
             items.push(expect_bytes(item_value, &format!("vault.items[{index}]"))?);
         }
+        let mut attachments = Vec::new();
+        for (index, attachment_value) in
+            expect_array(fields.required("attachments")?, "vault.attachments")?
+                .into_iter()
+                .enumerate()
+        {
+            attachments.push(expect_bytes(
+                attachment_value,
+                &format!("vault.attachments[{index}]"),
+            )?);
+        }
+        let manifest = expect_bytes(fields.required("manifest")?, "vault.manifest")?;
         fields.finish()?;
 
         // Validate AEAD container lengths early so obviously malformed files
@@ -854,6 +1130,7 @@ impl VaultFile {
         SealedBytes::from_bytes(&recovery_wrapped_root_key)?;
         SealedBytes::from_bytes(&wrapped_vault_key)?;
         SealedBytes::from_bytes(&meta)?;
+        SealedBytes::from_bytes(&manifest)?;
 
         Ok(Self {
             vault_id,
@@ -865,6 +1142,8 @@ impl VaultFile {
             wrapped_vault_key,
             meta,
             items,
+            attachments,
+            manifest,
         })
     }
 }
@@ -883,6 +1162,7 @@ pub struct UnlockedVault {
     name: String,
     folders: BTreeMap<FolderId, Folder>,
     items: BTreeMap<ItemId, Item>,
+    attachments: BTreeMap<AttachmentId, Zeroizing<Vec<u8>>>,
 }
 
 impl UnlockedVault {
@@ -922,9 +1202,7 @@ impl UnlockedVault {
         recovery: &RecoveryCode,
         params: Argon2Params,
     ) -> Result<(), VaultError> {
-        if passphrase.is_empty() {
-            return Err(VaultError::Format("passphrase must not be empty".into()));
-        }
+        validate_passphrase(passphrase)?;
         params.validate().map_err(VaultError::Crypto)?;
         if new_epoch <= self.file.epoch {
             return Err(VaultError::Format(format!(
@@ -978,6 +1256,88 @@ impl UnlockedVault {
 
     pub fn folders(&self) -> impl Iterator<Item = &Folder> {
         self.folders.values()
+    }
+
+    pub fn get_folder(&self, id: &FolderId) -> Option<&Folder> {
+        self.folders.get(id)
+    }
+
+    /// Replace the complete folder map from a validated sync result. Rejects
+    /// duplicate ids, missing parents and cycles atomically.
+    pub fn replace_folders(
+        &mut self,
+        folders: impl IntoIterator<Item = Folder>,
+    ) -> Result<(), VaultError> {
+        let mut next = BTreeMap::new();
+        for folder in folders {
+            folder.validate()?;
+            let id = folder.id;
+            if next.insert(id, folder).is_some() {
+                return Err(VaultError::Format("duplicate folder id".into()));
+            }
+        }
+        validate_folder_tree(&next)?;
+        self.folders = next;
+        Ok(())
+    }
+
+    /// Update name and parent of an existing folder. Rejects missing parents
+    /// and hierarchy cycles without changing state.
+    pub fn update_folder(&mut self, folder: Folder) -> Result<(), VaultError> {
+        folder.validate()?;
+        let id = folder.id;
+        if !self.folders.contains_key(&id) {
+            return Err(VaultError::FolderNotFound(id));
+        }
+        if let Some(parent) = folder.parent_id
+            && !self.folders.contains_key(&parent)
+        {
+            return Err(VaultError::FolderNotFound(parent));
+        }
+        let mut next = self.folders.clone();
+        next.insert(id, folder);
+        validate_folder_tree(&next)?;
+        self.folders = next;
+        Ok(())
+    }
+
+    pub fn kdf_params(&self) -> Argon2Params {
+        self.file.kdf.params
+    }
+
+    pub fn attachments(&self) -> impl Iterator<Item = (&AttachmentId, &[u8])> {
+        self.attachments
+            .iter()
+            .map(|(id, bytes)| (id, bytes.as_slice()))
+    }
+
+    pub fn attachment(&self, id: &AttachmentId) -> Option<&[u8]> {
+        self.attachments.get(id).map(|bytes| bytes.as_slice())
+    }
+
+    pub fn attachment_bytes(&self, id: &AttachmentId) -> Option<Vec<u8>> {
+        self.attachments.get(id).map(|bytes| bytes.to_vec())
+    }
+
+    pub fn put_attachment(&mut self, id: AttachmentId, bytes: Vec<u8>) {
+        self.attachments.insert(id, Zeroizing::new(bytes));
+    }
+
+    pub fn remove_attachment(&mut self, id: &AttachmentId) -> Option<Vec<u8>> {
+        self.attachments.remove(id).map(|bytes| bytes.to_vec())
+    }
+
+    /// Replace the complete attachment map from a validated sync result.
+    pub fn replace_attachments(
+        &mut self,
+        attachments: impl IntoIterator<Item = (AttachmentId, Vec<u8>)>,
+    ) -> Result<(), VaultError> {
+        let mut next = BTreeMap::new();
+        for (id, bytes) in attachments {
+            next.insert(id, Zeroizing::new(bytes));
+        }
+        self.attachments = next;
+        Ok(())
     }
 
     pub fn items(&self) -> impl Iterator<Item = &Item> {
@@ -1046,9 +1406,7 @@ impl UnlockedVault {
         new_passphrase: &[u8],
         params: Argon2Params,
     ) -> Result<(), VaultError> {
-        if new_passphrase.is_empty() {
-            return Err(VaultError::Format("passphrase must not be empty".into()));
-        }
+        validate_passphrase(new_passphrase)?;
         params.validate().map_err(VaultError::Crypto)?;
         let salt = random_array::<SALT_LEN>()?;
         let kdf = KdfHeader::new(params, salt);
@@ -1119,7 +1477,44 @@ impl UnlockedVault {
             self.file.epoch,
         )?;
 
-        Ok(VaultFile {
+        let attachment_wrapping_key = derive_subkey(&self.vault_key, &context, "wrap-attachment")
+            .map_err(VaultError::Crypto)?;
+        let mut attachment_records = Vec::with_capacity(self.attachments.len());
+        for (attachment_id, bytes) in &self.attachments {
+            let attachment_key = SymmetricKey::generate()?;
+            let wrapped_attachment_key = wrap_key(
+                &attachment_wrapping_key,
+                &attachment_key,
+                &attachment_aad(
+                    self.file.vault_id,
+                    self.file.epoch,
+                    *attachment_id,
+                    "wrap-attachment",
+                )?,
+            )?
+            .to_bytes();
+            let sealed_payload = seal(
+                &attachment_key,
+                bytes.as_slice(),
+                &attachment_aad(
+                    self.file.vault_id,
+                    self.file.epoch,
+                    *attachment_id,
+                    "attachment-payload",
+                )?,
+            )?
+            .to_bytes();
+            let record = AttachmentRecord {
+                vault_id: self.file.vault_id,
+                epoch: self.file.epoch,
+                attachment_id: *attachment_id,
+                wrapped_attachment_key,
+                payload: sealed_payload,
+            };
+            attachment_records.push(record.to_bytes()?);
+        }
+
+        let mut file = VaultFile {
             vault_id: self.file.vault_id,
             kdf: self.file.kdf.clone(),
             wrapped_root_key: self.file.wrapped_root_key.clone(),
@@ -1129,7 +1524,23 @@ impl UnlockedVault {
             wrapped_vault_key,
             meta,
             items: item_records,
-        })
+            attachments: attachment_records,
+            manifest: Vec::new(),
+        };
+        let digest = file.manifest_digest()?;
+        let manifest_key = derive_subkey(&self.vault_key, &context, "vault-manifest")
+            .map_err(VaultError::Crypto)?;
+        let manifest_plaintext = cbor::encode(&Value::Map(vec![
+            kv("format", text(FORMAT_MANIFEST)),
+            kv("digest", Value::Bytes(digest.to_vec())),
+        ]))?;
+        file.manifest = seal(
+            &manifest_key,
+            &manifest_plaintext,
+            &manifest_aad(file.vault_id, file.epoch)?,
+        )?
+        .to_bytes();
+        Ok(file)
     }
 }
 
@@ -1165,6 +1576,279 @@ mod tests {
         assert!(KdfHeader::from_value(salt_value(MAX_KDF_M_COST_KIB + 1, 1, 1), "kdf").is_err());
         assert!(KdfHeader::from_value(salt_value(8 * 1024, MAX_KDF_T_COST + 1, 1), "kdf").is_err());
         assert!(KdfHeader::from_value(salt_value(8 * 1024, 1, MAX_KDF_P_COST + 1), "kdf").is_err());
+        // Individually valid but combined work factor exceeds the budget.
+        assert!(KdfHeader::from_value(salt_value(512 * 1024, 16, 1), "kdf").is_err());
         assert!(KdfHeader::from_value(salt_value(8 * 1024, 1, 1), "kdf").is_ok());
+    }
+
+    #[test]
+    fn attachment_blobs_and_folder_hierarchy_roundtrip_and_reseal() {
+        let params = Argon2Params::new(8 * 1024, 1, 1).unwrap();
+        let (file, recovery) =
+            VaultFile::create(b"test-passphrase", "Attachments", params).unwrap();
+        let mut unlocked = file.unlock(b"test-passphrase").unwrap();
+        let attachment_id = AttachmentId::from_bytes([5u8; 16]);
+        unlocked.put_attachment(attachment_id, b"secret blob bytes".to_vec());
+        let parent = Folder {
+            id: FolderId::from_bytes([1u8; 16]),
+            name: "Parent".into(),
+            parent_id: None,
+        };
+        unlocked.add_folder(parent.clone()).unwrap();
+        let child = Folder {
+            id: FolderId::from_bytes([2u8; 16]),
+            name: "Child".into(),
+            parent_id: Some(parent.id),
+        };
+        unlocked.add_folder(child.clone()).unwrap();
+        let mut renamed = child.clone();
+        renamed.name = "Child2".into();
+        unlocked.update_folder(renamed.clone()).unwrap();
+        // Cycle via update_folder is rejected without changing state.
+        let mut cyclic = parent.clone();
+        cyclic.parent_id = Some(child.id);
+        assert!(unlocked.update_folder(cyclic).is_err());
+        assert_eq!(unlocked.get_folder(&parent.id), Some(&parent));
+
+        let sealed = unlocked.seal().unwrap();
+        let bytes = sealed.to_bytes().unwrap();
+        // The plaintext attachment must not appear in the container bytes.
+        assert!(
+            !bytes
+                .windows(17)
+                .any(|window| window == b"secret blob bytes")
+        );
+        let reopened = VaultFile::from_bytes(&bytes).unwrap();
+        let reopened = reopened.unlock(b"test-passphrase").unwrap();
+        assert_eq!(
+            reopened.attachment(&attachment_id),
+            Some(&b"secret blob bytes"[..])
+        );
+        assert_eq!(reopened.get_folder(&child.id), Some(&renamed));
+        assert_eq!(reopened.get_folder(&parent.id), Some(&parent));
+
+        // Recovery unlock still works and sees the same state.
+        let via_recovery = sealed.unlock_with_recovery(&recovery).unwrap();
+        assert_eq!(
+            via_recovery.attachment(&attachment_id),
+            Some(&b"secret blob bytes"[..])
+        );
+
+        // Reseal rotates attachment keys/nonces: ciphertext changes.
+        let resealed = reopened.seal().unwrap().to_bytes().unwrap();
+        assert_ne!(bytes, resealed);
+        let reopened = VaultFile::from_bytes(&resealed)
+            .unwrap()
+            .unlock(b"test-passphrase")
+            .unwrap();
+        assert_eq!(
+            reopened.attachment(&attachment_id),
+            Some(&b"secret blob bytes"[..])
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn fixed_sealed(tag: u8, body_len: usize) -> Vec<u8> {
+        let mut bytes = vec![tag; safeky_crypto::aead::NONCE_LEN];
+        bytes.extend(std::iter::repeat_n(
+            tag.wrapping_mul(37).wrapping_add(11),
+            body_len,
+        ));
+        bytes
+    }
+
+    fn fixed_kdf(salt_tag: u8) -> KdfHeader {
+        KdfHeader::new(
+            Argon2Params::new(8 * 1024, 1, 1).unwrap(),
+            [salt_tag; SALT_LEN],
+        )
+    }
+
+    fn fixed_meta() -> Vec<u8> {
+        let parent = Folder {
+            id: FolderId::from_bytes([0x21; 16]),
+            name: "Work".into(),
+            parent_id: None,
+        };
+        let child = Folder {
+            id: FolderId::from_bytes([0x22; 16]),
+            name: "Child".into(),
+            parent_id: Some(parent.id),
+        };
+        let mut folders = BTreeMap::new();
+        folders.insert(parent.id, parent);
+        folders.insert(child.id, child);
+        cbor::encode(&meta_to_value("Drill Vault", &folders).unwrap()).unwrap()
+    }
+
+    /// Frozen v1 vault container and record encodings. Any change to the CBOR
+    /// layout, field names, ordering or record/AAD construction must bump the
+    /// format version and update `docs/vault-format.md`.
+    #[test]
+    fn container_record_and_aad_golden_vectors() {
+        let record = ItemRecord {
+            vault_id: VaultId::from_bytes([0x01; 16]),
+            epoch: 7,
+            item_id: ItemId::from_bytes([0x02; 16]),
+            wrapped_item_key: fixed_sealed(0x11, 32),
+            payload: fixed_sealed(0x22, 48),
+        };
+        let item_record = record.to_bytes().unwrap();
+        assert_eq!(
+            hex(&item_record),
+            "a66565706f63680766666f726d61746e706173736b792d6974656d2d7631676974656d5f69645002020202020202020202020202020202677061796c6f61645848222222222222222222222222222222222222222222222222f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5687661756c745f6964500101010101010101010101010101010170777261707065645f6974656d5f6b657958381111111111111111111111111111111111111111111111118080808080808080808080808080808080808080808080808080808080808080"
+        );
+        assert_eq!(
+            hex(&ItemRecord::from_bytes(&item_record)
+                .unwrap()
+                .to_bytes()
+                .unwrap()),
+            hex(&item_record)
+        );
+
+        let attachment = AttachmentRecord {
+            vault_id: VaultId::from_bytes([0x01; 16]),
+            epoch: 7,
+            attachment_id: AttachmentId::from_bytes([0x03; 16]),
+            wrapped_attachment_key: fixed_sealed(0x33, 32),
+            payload: fixed_sealed(0x44, 64),
+        };
+        let attachment_record = attachment.to_bytes().unwrap();
+        assert_eq!(
+            hex(&attachment_record),
+            "a66565706f63680766666f726d617474706173736b792d6174746163686d656e742d7631677061796c6f61645858444444444444444444444444444444444444444444444444dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf687661756c745f696450010101010101010101010101010101016d6174746163686d656e745f6964500303030303030303030303030303030376777261707065645f6174746163686d656e745f6b657958383333333333333333333333333333333333333333333333336a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a"
+        );
+        assert_eq!(
+            hex(&AttachmentRecord::from_bytes(&attachment_record)
+                .unwrap()
+                .to_bytes()
+                .unwrap()),
+            hex(&attachment_record)
+        );
+
+        let meta = fixed_meta();
+        assert_eq!(
+            hex(&meta),
+            "a2646e616d656b4472696c6c205661756c7467666f6c6465727382a36269645021212121212121212121212121212121646e616d6564576f726b66736368656d6101a46269645022222222222222222222222222222222646e616d65654368696c6466736368656d610169706172656e745f69645021212121212121212121212121212121"
+        );
+
+        let container = VaultFile {
+            vault_id: VaultId::from_bytes([0x01; 16]),
+            kdf: fixed_kdf(0x10),
+            wrapped_root_key: fixed_sealed(0x55, 48),
+            recovery_kdf: fixed_kdf(0x20),
+            recovery_wrapped_root_key: fixed_sealed(0x66, 48),
+            epoch: 7,
+            wrapped_vault_key: fixed_sealed(0x77, 48),
+            meta: fixed_sealed(0x88, 80),
+            items: vec![item_record],
+            attachments: vec![attachment_record],
+            manifest: fixed_sealed(0x99, 48),
+        };
+        let container_bytes = container.to_bytes().unwrap();
+        assert_eq!(
+            hex(&container_bytes),
+            "ac636b6466a56473616c74501010101010101010101010101010101066705f636f73740166745f636f73740169616c676f726974686d686172676f6e3269646a6d5f636f73745f6b6962192000646d6574615868888888888888888888888888888888888888888888888888b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b36565706f636807656974656d738158eea66565706f63680766666f726d61746e706173736b792d6974656d2d7631676974656d5f69645002020202020202020202020202020202677061796c6f61645848222222222222222222222222222222222222222222222222f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5687661756c745f6964500101010101010101010101010101010170777261707065645f6974656d5f6b65795838111111111111111111111111111111111111111111111111808080808080808080808080808080808080808080808080808080808080808065737569746569504153534b592d563166666f726d61746f706173736b792d7661756c742d7631686d616e69666573745848999999999999999999999999999999999999999999999999282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828687265636f76657279a2636b6466a56473616c74502020202020202020202020202020202066705f636f73740166745f636f73740169616c676f726974686d686172676f6e3269646a6d5f636f73745f6b696219200070777261707065645f726f6f745f6b65795848666666666666666666666666666666666666666666666666c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9687661756c745f696450010101010101010101010101010101016b6174746163686d656e747381590110a66565706f63680766666f726d617474706173736b792d6174746163686d656e742d7631677061796c6f61645858444444444444444444444444444444444444444444444444dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf687661756c745f696450010101010101010101010101010101016d6174746163686d656e745f6964500303030303030303030303030303030376777261707065645f6174746163686d656e745f6b657958383333333333333333333333333333333333333333333333336a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a70777261707065645f726f6f745f6b6579584855555555555555555555555555555555555555555555555554545454545454545454545454545454545454545454545454545454545454545454545454545454545454545454545471777261707065645f7661756c745f6b657958487777777777777777777777777777777777777777777777773e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e"
+        );
+        // The container round-trips byte-for-byte through the strict parser.
+        let reparsed = VaultFile::from_bytes(&container_bytes).unwrap();
+        assert_eq!(reparsed.to_bytes().unwrap(), container_bytes);
+
+        let vault_id = VaultId::from_bytes([0x01; 16]);
+        let item_id = ItemId::from_bytes([0x02; 16]);
+        let attachment_id = AttachmentId::from_bytes([0x03; 16]);
+        assert_eq!(
+            hex(&item_aad(vault_id, 7, item_id, "item-payload").unwrap()),
+            "a56565706f63680766666f726d61746e706173736b792d6974656d2d7631676974656d5f6964500202020202020202020202020202020267707572706f73656c6974656d2d7061796c6f6164687661756c745f69645001010101010101010101010101010101"
+        );
+        assert_eq!(
+            hex(&attachment_aad(vault_id, 7, attachment_id, "attachment-payload").unwrap()),
+            "a56565706f63680766666f726d617474706173736b792d6174746163686d656e742d763167707572706f7365726174746163686d656e742d7061796c6f6164687661756c745f696450010101010101010101010101010101016d6174746163686d656e745f69645003030303030303030303030303030303"
+        );
+        assert_eq!(
+            hex(&meta_aad(vault_id, 7).unwrap()),
+            "a46565706f63680766666f726d61746e706173736b792d6d6574612d763167707572706f73656a7661756c742d6d657461687661756c745f69645001010101010101010101010101010101"
+        );
+        assert_eq!(
+            hex(&wrap_vault_aad(vault_id, 7).unwrap()),
+            "a56565706f63680765737569746569504153534b592d563166666f726d61746f706173736b792d7661756c742d763167707572706f73656a777261702d7661756c74687661756c745f69645001010101010101010101010101010101"
+        );
+    }
+
+    #[test]
+    fn container_parser_is_canonical_and_never_panics_on_mutations() {
+        let container = VaultFile::create(
+            b"robustness-passphrase",
+            "Robustness",
+            Argon2Params::new(8 * 1024, 1, 1).unwrap(),
+        )
+        .unwrap()
+        .0;
+        let bytes = container.to_bytes().unwrap();
+        // Every strict prefix is rejected without panicking.
+        for end in 0..bytes.len() {
+            assert!(VaultFile::from_bytes(&bytes[..end]).is_err());
+        }
+        // Deterministic byte-mutation sweep: accepted inputs must re-encode
+        // identically because the container format is canonical CBOR.
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for _ in 0..1500 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut mutated = bytes.clone();
+            let index = (state as usize) % mutated.len();
+            let mask = (state >> 32) as u8;
+            mutated[index] ^= if mask == 0 { 0x01 } else { mask };
+            if let Ok(parsed) = VaultFile::from_bytes(&mutated) {
+                assert_eq!(
+                    parsed.to_bytes().unwrap(),
+                    mutated,
+                    "accepted non-canonical container encoding"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vault_manifest_detects_record_deletion_and_enforces_passphrase_minimum() {
+        let params = Argon2Params::new(8 * 1024, 1, 1).unwrap();
+        assert!(VaultFile::create(b"too-short", "Vault", params).is_err());
+        let passphrase = b"long-enough-passphrase";
+        let (file, _) = VaultFile::create(passphrase, "Manifest", params).unwrap();
+        let mut unlocked = file.unlock(passphrase).unwrap();
+        let item = Item {
+            id: ItemId::from_bytes([7u8; 16]),
+            title: "Protected".into(),
+            folder_id: None,
+            favorite: false,
+            notes: "secret".into(),
+            tags: Vec::new(),
+            created_at: 1,
+            updated_at: 2,
+            kind: safeky_model::ItemKind::SecureNote,
+            custom_fields: Vec::new(),
+            attachments: Vec::new(),
+        };
+        unlocked.add_item(item).unwrap();
+        let bytes = unlocked.seal().unwrap().to_bytes().unwrap();
+        let value = cbor::decode(&bytes).unwrap();
+        let Value::Map(mut entries) = value else {
+            panic!("expected map");
+        };
+        for (key, val) in &mut entries {
+            if *key == Value::Text("items".into()) {
+                let Value::Array(items) = val else {
+                    panic!("expected items array");
+                };
+                items.clear();
+            }
+        }
+        let tampered = cbor::encode(&Value::Map(entries)).unwrap();
+        let parsed = VaultFile::from_bytes(&tampered).unwrap();
+        assert!(parsed.unlock(passphrase).is_err());
     }
 }

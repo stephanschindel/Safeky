@@ -8,17 +8,80 @@
 //!
 //! Attachments, passkeys/FIDO2 metadata and unknown binary blobs are skipped.
 
-use std::io::{Cursor, Read};
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Seek};
 
 use safeky_model::{
-    CardData, CustomField, Folder, FolderId, IdentityData, Item, ItemKind, LoginData,
-    PasswordHistoryEntry, Totp,
+    AttachmentRef, CardData, CustomField, Folder, FolderId, IdentityData, Item, ItemKind,
+    LoginData, PasswordHistoryEntry, Totp,
 };
 use serde_json::Value as Json;
 
-use crate::{ImportError, ImportResult, new_folder_id, new_item_id, parse_totp, sanitize_title};
+use crate::{
+    ImportError, ImportResult, MAX_IMPORT_ATTACHMENT_BYTES, MAX_IMPORT_TOTAL_ATTACHMENT_BYTES,
+    new_folder_id, new_item_id, parse_totp, push_imported_attachment, sanitize_title,
+};
 
 const MAX_EXPORT_DATA_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Map documentId -> ZIP entry name for entries under `files/`.
+fn index_archive_files<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for index in 0..archive.len() {
+        let Ok(entry) = archive.by_index(index) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("files/") else {
+            continue;
+        };
+        if let Some((document_id, _)) = rest.split_once("___") {
+            files.insert(document_id.to_owned(), name.to_string());
+        } else {
+            // Also tolerate archives that name files only by documentId.
+            files.insert(rest.to_owned(), name.to_string());
+        }
+    }
+    files
+}
+
+fn read_archive_attachment<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    entry_name: &str,
+    remaining_total: &mut u64,
+) -> Result<Vec<u8>, String> {
+    let mut entry = archive
+        .by_name(entry_name)
+        .map_err(|err| format!("could not open archive entry: {err}"))?;
+    let max_attachment = MAX_IMPORT_ATTACHMENT_BYTES as u64;
+    if entry.size() > max_attachment {
+        return Err("attachment exceeds the 16 MiB limit".into());
+    }
+    if entry.size() > *remaining_total {
+        return Err("attachment budget (32 MiB total) exceeded".into());
+    }
+    let mut bytes = Vec::with_capacity(entry.size().min(max_attachment) as usize);
+    entry
+        .by_ref()
+        .take(max_attachment + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("could not read attachment: {err}"))?;
+    if bytes.len() as u64 > max_attachment {
+        return Err("attachment exceeds the 16 MiB limit".into());
+    }
+    if bytes.len() as u64 > *remaining_total {
+        return Err("attachment budget (32 MiB total) exceeded".into());
+    }
+    *remaining_total -= bytes.len() as u64;
+    Ok(bytes)
+}
 
 fn jstr<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Json::as_str)
@@ -87,10 +150,49 @@ struct ExtraField {
     hidden: bool,
 }
 
-fn parse_onepux_item(
+#[allow(clippy::too_many_arguments)]
+fn load_onepux_file<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    file_name: &str,
+    document_id: &str,
+    file_index: &BTreeMap<String, String>,
+    remaining_attachment_budget: &mut u64,
+    title: &str,
+    result: &mut ImportResult,
+    attachments: &mut Vec<AttachmentRef>,
+) -> Result<(), ImportError> {
+    if attachments.len() >= 1024 {
+        result.warn(format!(
+            "item {title:?}: more than 1024 attachments, extra file skipped"
+        ));
+        return Ok(());
+    }
+    let Some(entry_name) = file_index.get(document_id) else {
+        result.warn(format!(
+            "item {title:?}: attachment file {file_name:?} (document {document_id:?}) is missing from the archive"
+        ));
+        return Ok(());
+    };
+    match read_archive_attachment(archive, entry_name, remaining_attachment_budget) {
+        Ok(bytes) => {
+            let media_type = crate::guess_media_type(file_name);
+            let reference = push_imported_attachment(result, file_name, media_type, bytes)?;
+            attachments.push(reference);
+        }
+        Err(err) => result.warn(format!(
+            "item {title:?}: attachment file {file_name:?} skipped: {err}"
+        )),
+    }
+    Ok(())
+}
+
+fn parse_onepux_item<R: Read + Seek>(
     value: &Json,
     folder_id: Option<FolderId>,
     now: u64,
+    archive: &mut zip::ZipArchive<R>,
+    file_index: &BTreeMap<String, String>,
+    remaining_attachment_budget: &mut u64,
     result: &mut ImportResult,
 ) -> Result<Option<Item>, ImportError> {
     let overview = value.get("overview").unwrap_or(&Json::Null);
@@ -98,6 +200,7 @@ fn parse_onepux_item(
     let title = sanitize_title(jstr(overview, "title"), "Imported item");
     let category = jstr(value, "categoryUuid").unwrap_or("");
     let notes = jstr(details, "notesPlain").unwrap_or("").to_owned();
+    let mut attachments: Vec<AttachmentRef> = Vec::new();
     let favorite = value.get("favIndex").and_then(Json::as_u64).unwrap_or(0) > 0;
     let created_at = ju64(value, "createdAt").unwrap_or(now);
     let updated_at = ju64(value, "updatedAt").unwrap_or(created_at);
@@ -176,9 +279,23 @@ fn parse_onepux_item(
                     }
                 }
             }
+            if let Some(file) = raw.get("file").filter(|file| file.is_object()) {
+                let file_name = jstr(file, "fileName").unwrap_or("attachment");
+                let document_id = jstr(file, "documentId").unwrap_or("");
+                load_onepux_file(
+                    archive,
+                    file_name,
+                    document_id,
+                    file_index,
+                    remaining_attachment_budget,
+                    &title,
+                    result,
+                    &mut attachments,
+                )?;
+                continue;
+            }
             if raw.is_object()
-                && (raw.get("file").is_some()
-                    || raw.get("sshKey").is_some()
+                && (raw.get("sshKey").is_some()
                     || raw.get("passkey").is_some()
                     || raw.get("fido2").is_some())
             {
@@ -223,9 +340,26 @@ fn parse_onepux_item(
             });
         }
     }
+    if let Some(document) = details
+        .get("documentAttributes")
+        .filter(|doc| doc.is_object())
+    {
+        let file_name = jstr(document, "fileName").unwrap_or("document");
+        let document_id = jstr(document, "documentId").unwrap_or("");
+        load_onepux_file(
+            archive,
+            file_name,
+            document_id,
+            file_index,
+            remaining_attachment_budget,
+            &title,
+            result,
+            &mut attachments,
+        )?;
+    }
     if skipped_blobs > 0 {
         result.warn(format!(
-            "item {title:?}: {skipped_blobs} unsupported field(s) (attachment/SSH/passkey or complex value) skipped"
+            "item {title:?}: {skipped_blobs} unsupported field(s) (SSH/passkey or complex value) skipped"
         ));
     }
 
@@ -277,7 +411,7 @@ fn parse_onepux_item(
                 ItemKind::SecureNote
             }
         },
-        "003" => ItemKind::SecureNote,
+        "003" | "006" => ItemKind::SecureNote,
         "004" => ItemKind::Identity(parse_identity(&extra_fields)),
         other => {
             // Some 1PUX files have category values as full UUIDs rather than
@@ -302,7 +436,7 @@ fn parse_onepux_item(
         updated_at,
         kind,
         custom_fields: std::mem::take(&mut custom_fields),
-        attachments: Vec::new(),
+        attachments,
     };
     if let Err(err) = item.validate() {
         result.warn(format!("item {title:?}: validation failed, skipped: {err}"));
@@ -417,31 +551,36 @@ fn parse_identity(fields: &[ExtraField]) -> IdentityData {
 pub fn import_onepux(input: &[u8], now: u64) -> Result<ImportResult, ImportError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(input))
         .map_err(|err| ImportError::InvalidInput(format!("invalid 1PUX ZIP archive: {err}")))?;
-    let mut data_file = archive.by_name("export.data").map_err(|_| {
-        ImportError::InvalidInput("1PUX archive does not contain export.data".into())
-    })?;
-    if data_file.size() > MAX_EXPORT_DATA_BYTES {
-        return Err(ImportError::InvalidInput(
-            "1PUX export.data exceeds the 256 MiB limit".into(),
-        ));
-    }
-    let mut text = String::new();
-    data_file
-        .by_ref()
-        .take(MAX_EXPORT_DATA_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|err| {
-            ImportError::InvalidInput(format!("could not read 1PUX export.data: {err}"))
+    let text = {
+        let mut data_file = archive.by_name("export.data").map_err(|_| {
+            ImportError::InvalidInput("1PUX archive does not contain export.data".into())
         })?;
-    if text.len() as u64 > MAX_EXPORT_DATA_BYTES {
-        return Err(ImportError::InvalidInput(
-            "1PUX export.data exceeds the 256 MiB limit".into(),
-        ));
-    }
+        if data_file.size() > MAX_EXPORT_DATA_BYTES {
+            return Err(ImportError::InvalidInput(
+                "1PUX export.data exceeds the 256 MiB limit".into(),
+            ));
+        }
+        let mut text = String::new();
+        data_file
+            .by_ref()
+            .take(MAX_EXPORT_DATA_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|err| {
+                ImportError::InvalidInput(format!("could not read 1PUX export.data: {err}"))
+            })?;
+        if text.len() as u64 > MAX_EXPORT_DATA_BYTES {
+            return Err(ImportError::InvalidInput(
+                "1PUX export.data exceeds the 256 MiB limit".into(),
+            ));
+        }
+        text
+    };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
     let root: Json =
         serde_json::from_str(text).map_err(|err| ImportError::Json(err.to_string()))?;
+    let file_index = index_archive_files(&mut archive);
+    let mut remaining_attachment_budget = MAX_IMPORT_TOTAL_ATTACHMENT_BYTES as u64;
     let accounts = root
         .get("accounts")
         .or_else(|| root.get("data").and_then(|data| data.get("accounts")))
@@ -483,7 +622,15 @@ pub fn import_onepux(input: &[u8], now: u64) -> Result<ImportResult, ImportError
                 if state.eq_ignore_ascii_case("archived") && jstr(item, "categoryUuid").is_none() {
                     continue;
                 }
-                if let Some(parsed) = parse_onepux_item(item, folder_id, now, &mut result)? {
+                if let Some(parsed) = parse_onepux_item(
+                    item,
+                    folder_id,
+                    now,
+                    &mut archive,
+                    &file_index,
+                    &mut remaining_attachment_budget,
+                    &mut result,
+                )? {
                     result.items.push(parsed);
                 }
             }
@@ -566,6 +713,123 @@ mod tests {
             .find(|i| i.title == "API Thing")
             .unwrap();
         assert!(matches!(unsupported.kind, ItemKind::SecureNote));
+    }
+
+    #[test]
+    fn imports_document_and_file_attachments_from_archive() {
+        let data = r#"{
+          "accounts": [{"vaults": [{"attrs": {"name": "Personal"}, "items": [
+            {"uuid": "I1", "favIndex": 0, "createdAt": 10, "updatedAt": 20, "state": "active",
+             "categoryUuid": "001", "overview": {"title": "Login"},
+             "details": {"loginFields": [{"value": "pw", "name": "password", "designation": "password"}],
+               "sections": [{"title": "Files", "fields": [
+                 {"title": "Project plan", "id": "F1", "value": {"file": {"fileName": "plan.pdf", "documentId": "DOC1", "decryptedSize": 5}}}
+               ]}]}},
+            {"uuid": "I2", "favIndex": 0, "createdAt": 10, "updatedAt": 20, "state": "active",
+             "categoryUuid": "006", "overview": {"title": "Passport scan"},
+             "details": {"documentAttributes": {"fileName": "passport.png", "documentId": "DOC2", "decryptedSize": 4}}},
+            {"uuid": "I3", "favIndex": 0, "createdAt": 10, "updatedAt": 20, "state": "active",
+             "categoryUuid": "001", "overview": {"title": "Missing file"},
+             "details": {"sections": [{"title": "Files", "fields": [
+               {"title": "Gone", "id": "F2", "value": {"file": {"fileName": "gone.txt", "documentId": "DOC3", "decryptedSize": 1}}}
+             ]}]}}
+          ]}]}]
+        }"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            writer
+                .start_file::<_, ()>("export.data", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            use std::io::Write as _;
+            writer.write_all(data.as_bytes()).unwrap();
+            writer
+                .start_file::<_, ()>(
+                    "files/DOC1___plan.pdf",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"%PDF-").unwrap();
+            writer
+                .start_file::<_, ()>(
+                    "files/DOC2___passport.png",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"PNG!").unwrap();
+            writer.finish().unwrap();
+        }
+        let result = import_onepux(cursor.get_ref(), 99).unwrap();
+        assert_eq!(result.items.len(), 3);
+        let login = result.items.iter().find(|i| i.title == "Login").unwrap();
+        assert_eq!(login.attachments.len(), 1);
+        assert_eq!(login.attachments[0].name, "plan.pdf");
+        assert_eq!(login.attachments[0].size_bytes, 5);
+        assert_eq!(
+            login.attachments[0].media_type.as_deref(),
+            Some("application/pdf")
+        );
+        let blob = result
+            .attachments
+            .iter()
+            .find(|a| a.id == login.attachments[0].id)
+            .unwrap();
+        assert_eq!(blob.bytes, b"%PDF-");
+
+        let document = result
+            .items
+            .iter()
+            .find(|i| i.title == "Passport scan")
+            .unwrap();
+        assert!(matches!(document.kind, ItemKind::SecureNote));
+        assert_eq!(document.attachments.len(), 1);
+        assert_eq!(document.attachments[0].name, "passport.png");
+        assert_eq!(
+            document.attachments[0].media_type.as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(result.attachments.len(), 2);
+
+        // Missing archive files produce a warning but keep the item.
+        let missing = result
+            .items
+            .iter()
+            .find(|i| i.title == "Missing file")
+            .unwrap();
+        assert!(missing.attachments.is_empty());
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("missing from the archive"))
+        );
+    }
+
+    #[test]
+    fn onepux_parser_survives_mutated_and_truncated_archives() {
+        for end in 0..FIXTURE.len() {
+            assert!(import_onepux(&FIXTURE[..end], 0).is_err());
+        }
+        let mut state = 0xabcd_ef01_2345_6789u64;
+        for _ in 0..300 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut mutated = FIXTURE.to_vec();
+            let index = (state as usize) % mutated.len();
+            mutated[index] ^= ((state >> 24) as u8).max(1);
+            let _ = import_onepux(&mutated, 42);
+        }
+        for len in 0..128usize {
+            let mut bytes = vec![0u8; len];
+            for byte in &mut bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            let _ = import_onepux(&bytes, 42);
+        }
     }
 
     #[test]

@@ -2704,17 +2704,28 @@ dependencies = [
 name = "safeky-import"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "argon2",
+ "cbc",
+ "chrono",
  "csv",
+ "hkdf",
+ "hmac",
  "keepass",
  "safeky-crypto",
  "safeky-model",
  "serde_json",
+ "sha2",
+ "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "safeky-model"
 version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "safeky-otp"
@@ -2754,6 +2765,9 @@ dependencies = [
 [[package]]
 name = "safeky-sync"
 version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "safeky-vault"

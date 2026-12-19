@@ -2,19 +2,26 @@
 //! KeePass KDBX import (password and/or keyfile).
 //!
 //! Supported: KDBX 3.1 and KDBX 4.x files readable by the `keepass` crate.
-//! Entries are imported as login items; the parent group (except the root
-//! group) becomes a folder, custom fields become `custom_fields`, and the
-//! `otp` field is parsed as an `otpauth://` URI or bare Base32 secret.
-//! Attachments are not imported yet.
+//! Entries are imported as login items; the full group hierarchy below the
+//! root group becomes nested folders, custom fields become `custom_fields`,
+//! the `otp` field is parsed as an `otpauth://` URI or bare Base32 secret,
+//! password history and entry attachments are preserved, and creation /
+//! modification timestamps are mapped to Unix seconds.
 
-use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::collections::HashMap;
 
 use keepass::db::fields;
+use keepass::db::{EntryRef, GroupId, GroupRef};
 use keepass::{Database, DatabaseKey};
-use safeky_model::{CustomField, Folder, FolderId, Item, ItemKind, LoginData, Totp};
+use safeky_model::{
+    AttachmentRef, CustomField, Folder, FolderId, Item, ItemKind, LoginData, PasswordHistoryEntry,
+    Totp,
+};
 
-use crate::{ImportError, ImportResult, new_folder_id, new_item_id, parse_totp, sanitize_title};
+use crate::{
+    ImportError, ImportResult, MAX_IMPORT_ATTACHMENT_BYTES, MAX_IMPORT_TOTAL_ATTACHMENT_BYTES,
+    new_folder_id, new_item_id, parse_totp, push_imported_attachment, sanitize_title,
+};
 
 const STANDARD_FIELDS: [&str; 6] = [
     fields::TITLE,
@@ -24,6 +31,101 @@ const STANDARD_FIELDS: [&str; 6] = [
     fields::NOTES,
     fields::OTP,
 ];
+
+const MAX_HISTORY_ENTRIES: usize = 10_000;
+
+fn collect_groups(
+    group: GroupRef<'_>,
+    parent_folder: Option<FolderId>,
+    map: &mut HashMap<GroupId, FolderId>,
+    result: &mut ImportResult,
+) -> Result<(), ImportError> {
+    for child in group.groups() {
+        let name = child.name.trim();
+        let folder_id = if name.is_empty() {
+            result.warn("KDBX group with empty name skipped");
+            parent_folder
+        } else {
+            let id = new_folder_id()?;
+            let folder = Folder {
+                id,
+                name: name.to_owned(),
+                parent_id: parent_folder,
+            };
+            if let Err(err) = folder.validate() {
+                result.warn(format!("KDBX group {name:?} skipped: {err}"));
+                parent_folder
+            } else {
+                result.folders.push(folder);
+                map.insert(child.id(), id);
+                Some(id)
+            }
+        };
+        collect_groups(child, folder_id, map, result)?;
+    }
+    Ok(())
+}
+
+fn naive_to_unix(value: Option<chrono::NaiveDateTime>) -> Option<u64> {
+    let timestamp = value?.and_utc().timestamp();
+    u64::try_from(timestamp).ok()
+}
+
+fn entry_attachments(
+    entry: &EntryRef<'_>,
+    title: &str,
+    attachment_budget: &mut u64,
+    result: &mut ImportResult,
+) -> Result<Vec<AttachmentRef>, ImportError> {
+    let mut attachments = Vec::new();
+    for (name, attachment) in entry.attachments_named() {
+        if attachments.len() >= 1024 {
+            result.warn(format!(
+                "entry {title:?}: more than 1024 attachments, extra attachments skipped"
+            ));
+            break;
+        }
+        let bytes = attachment.get().clone();
+        if bytes.len() > MAX_IMPORT_ATTACHMENT_BYTES || bytes.len() as u64 > *attachment_budget {
+            result.warn(format!(
+                "entry {title:?}: attachment {name:?} skipped (16 MiB/32 MiB import limit)"
+            ));
+            continue;
+        }
+        *attachment_budget -= bytes.len() as u64;
+        let media_type = crate::guess_media_type(name);
+        let reference = push_imported_attachment(result, name, media_type, bytes)?;
+        attachments.push(reference);
+    }
+    Ok(attachments)
+}
+
+fn entry_history(entry: &EntryRef<'_>) -> Vec<PasswordHistoryEntry> {
+    let Some(history) = entry.history.as_ref() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PasswordHistoryEntry> = history
+        .get_entries()
+        .iter()
+        .filter_map(|version| {
+            let password = version.get(fields::PASSWORD).unwrap_or("");
+            if password.is_empty() {
+                return None;
+            }
+            Some(PasswordHistoryEntry {
+                password: password.to_owned(),
+                changed_at: naive_to_unix(version.times.last_modification).unwrap_or(0),
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.changed_at);
+    entries.dedup_by(|a, b| a.password == b.password && a.changed_at == b.changed_at);
+    let len = entries.len();
+    if len > MAX_HISTORY_ENTRIES {
+        entries.drain(..len - MAX_HISTORY_ENTRIES);
+    }
+    entries
+}
 
 /// Import a KDBX database. At least one of `password` or `keyfile` must be
 /// supplied. Returns a clear error for a wrong credential or corrupt file.
@@ -45,44 +147,24 @@ pub fn import_kdbx(
     }
     if let Some(keyfile) = keyfile {
         key = key
-            .with_keyfile(&mut Cursor::new(keyfile))
+            .with_keyfile(&mut std::io::Cursor::new(keyfile))
             .map_err(|err| ImportError::InvalidInput(format!("invalid KDBX keyfile: {err}")))?;
     }
 
-    let db = Database::open(&mut Cursor::new(input), key)
-        .map_err(|err| ImportError::InvalidInput(format!("could not open KDBX database: {err}")))?;
+    let db = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Database::open(&mut std::io::Cursor::new(input), key)
+    }))
+    .map_err(|_| ImportError::InvalidInput("KDBX parser aborted on malformed input".into()))?
+    .map_err(|err| ImportError::InvalidInput(format!("could not open KDBX database: {err}")))?;
 
-    let root_name = db.root().name.clone();
     let mut result = ImportResult::default();
-    let mut folders_by_name: BTreeMap<String, FolderId> = BTreeMap::new();
+    let mut attachment_budget = MAX_IMPORT_TOTAL_ATTACHMENT_BYTES as u64;
+    let mut group_folders: HashMap<GroupId, FolderId> = HashMap::new();
+    collect_groups(db.root(), None, &mut group_folders, &mut result)?;
 
     for entry in db.iter_all_entries() {
         let title = sanitize_title(entry.get_title(), "Imported item");
-
-        let mut folder_id = None;
-        let parent = entry.parent();
-        let parent_name = parent.name.trim();
-        if parent_name != root_name.trim() && !parent_name.is_empty() {
-            if let Some(existing) = folders_by_name.get(parent_name) {
-                folder_id = Some(*existing);
-            } else {
-                let id = new_folder_id()?;
-                let folder = Folder {
-                    id,
-                    name: parent_name.to_owned(),
-                    parent_id: None,
-                };
-                if folder.validate().is_ok() {
-                    folders_by_name.insert(parent_name.to_owned(), id);
-                    result.folders.push(folder);
-                    folder_id = Some(id);
-                } else {
-                    result.warn(format!(
-                        "entry {title:?}: invalid group name {parent_name:?}, imported without folder"
-                    ));
-                }
-            }
-        }
+        let folder_id = group_folders.get(&entry.parent().id()).copied();
 
         let username = entry.get_username().unwrap_or("").to_owned();
         let password = entry.get_password().unwrap_or("").to_owned();
@@ -129,6 +211,11 @@ pub fn import_kdbx(
             })
             .collect();
 
+        let attachments = entry_attachments(&entry, &title, &mut attachment_budget, &mut result)?;
+        let password_history = entry_history(&entry);
+        let created_at = naive_to_unix(entry.times.creation).unwrap_or(now);
+        let updated_at = naive_to_unix(entry.times.last_modification).unwrap_or(created_at);
+
         let item = Item {
             id: new_item_id()?,
             title: title.clone(),
@@ -136,18 +223,18 @@ pub fn import_kdbx(
             favorite: false,
             notes,
             tags: entry.tags.clone(),
-            created_at: now,
-            updated_at: now,
+            created_at,
+            updated_at,
             kind: ItemKind::Login(LoginData {
                 username,
                 password,
                 urls,
                 totp,
                 passkeys: Vec::new(),
-                password_history: Vec::new(),
+                password_history,
             }),
             custom_fields,
-            attachments: Vec::new(),
+            attachments,
         };
         if let Err(err) = item.validate() {
             result.warn(format!(
@@ -161,7 +248,7 @@ pub fn import_kdbx(
     Ok(result)
 }
 
-fn value_is_hidden(entry: &keepass::db::EntryRef<'_>, key: &str) -> bool {
+fn value_is_hidden(entry: &EntryRef<'_>, key: &str) -> bool {
     entry
         .fields
         .get(key)
@@ -180,7 +267,7 @@ mod tests {
             let mut entry = root.add_entry();
             entry.set_unprotected(fields::TITLE, "KeePass Login");
             entry.set_unprotected(fields::USERNAME, "alice");
-            entry.set_protected(fields::PASSWORD, "s3cret");
+            entry.set_protected(fields::PASSWORD, "old-secret");
             entry.set_unprotected(fields::URL, "https://example.com");
             entry.set_unprotected(fields::NOTES, "from kdbx");
             entry.set_unprotected(
@@ -189,6 +276,13 @@ mod tests {
             );
             entry.set_unprotected("PIN", "1234");
             entry.tags.push("keepass".into());
+            entry.times.last_modification = Some(keepass::db::Times::epoch());
+            let mut tracked = entry.track_changes();
+            tracked.set_protected(fields::PASSWORD, "s3cret");
+            tracked.add_attachment(
+                "recovery.txt",
+                keepass::db::Value::unprotected(b"codes".to_vec()),
+            );
         }
         {
             let mut root = db.root_mut();
@@ -198,6 +292,12 @@ mod tests {
             entry.set_unprotected(fields::TITLE, "Group Login");
             entry.set_unprotected(fields::USERNAME, "bob");
             entry.set_protected(fields::PASSWORD, "pw2");
+            let mut nested = group.add_group();
+            nested.name = "Nested".into();
+            let mut nested_entry = nested.add_entry();
+            nested_entry.set_unprotected(fields::TITLE, "Nested Login");
+            nested_entry.set_unprotected(fields::USERNAME, "carol");
+            nested_entry.set_protected(fields::PASSWORD, "pw3");
         }
         let mut bytes = Vec::new();
         db.save(&mut bytes, DatabaseKey::new().with_password(password))
@@ -209,9 +309,12 @@ mod tests {
     fn imports_entries_groups_custom_fields_and_totp() {
         let bytes = sample_kdbx("test-password");
         let result = import_kdbx(&bytes, Some("test-password"), None, 123).unwrap();
-        assert_eq!(result.items.len(), 2);
-        assert_eq!(result.folders.len(), 1);
-        assert_eq!(result.folders[0].name, "Work");
+        assert_eq!(result.items.len(), 3);
+        assert_eq!(result.folders.len(), 2);
+        let work = result.folders.iter().find(|f| f.name == "Work").unwrap();
+        assert!(work.parent_id.is_none());
+        let nested = result.folders.iter().find(|f| f.name == "Nested").unwrap();
+        assert_eq!(nested.parent_id, Some(work.id));
 
         let first = result
             .items
@@ -223,6 +326,14 @@ mod tests {
         assert_eq!(first.custom_fields.len(), 1);
         assert_eq!(first.custom_fields[0].name, "PIN");
         assert_eq!(first.custom_fields[0].value, "1234");
+        assert_eq!(first.attachments.len(), 1);
+        assert_eq!(first.attachments[0].name, "recovery.txt");
+        let blob = result
+            .attachments
+            .iter()
+            .find(|a| a.id == first.attachments[0].id)
+            .unwrap();
+        assert_eq!(blob.bytes, b"codes");
         let ItemKind::Login(login) = &first.kind else {
             panic!("expected login");
         };
@@ -236,7 +347,31 @@ mod tests {
             .iter()
             .find(|i| i.title == "Group Login")
             .unwrap();
-        assert_eq!(second.folder_id, Some(result.folders[0].id));
+        assert_eq!(second.folder_id, Some(work.id));
+        let third = result
+            .items
+            .iter()
+            .find(|i| i.title == "Nested Login")
+            .unwrap();
+        assert_eq!(third.folder_id, Some(nested.id));
+    }
+
+    #[test]
+    fn kdbx_parser_rejects_mutated_and_truncated_files_without_panicking() {
+        let bytes = sample_kdbx("robustness-password");
+        for end in [0usize, 1, 4, 8, 16, bytes.len() / 2, bytes.len() - 1] {
+            assert!(import_kdbx(&bytes[..end], Some("robustness-password"), None, 0).is_err());
+        }
+        let mut state = 0x5555_aaaa_1234_9876u64;
+        for _ in 0..25 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut mutated = bytes.clone();
+            let index = (state as usize) % mutated.len();
+            mutated[index] ^= ((state >> 24) as u8).max(1);
+            let _ = import_kdbx(&mutated, Some("robustness-password"), None, 0);
+        }
     }
 
     #[test]

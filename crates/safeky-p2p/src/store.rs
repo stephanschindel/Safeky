@@ -17,9 +17,12 @@ use safeky_crypto::aead::{self, SealedBytes, SymmetricKey};
 use safeky_crypto::kdf::derive_subkey;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{DeviceIdentity, DeviceList, P2pError, SyncNode, decode_item_doc, encode_item_doc};
+use crate::{
+    DeviceIdentity, DeviceList, MAX_SYNC_ATTACHMENT_BYTES, P2pError, SyncNode, decode_item_doc,
+    encode_item_doc,
+};
 
-const STORE_FORMAT: &[u8] = b"safeky-sync-store-v2";
+const STORE_FORMAT: &[u8] = b"safeky-sync-store-v3";
 const ROOT_CHECK_PLAINTEXT: &[u8] = b"safeky-sync-root-check-v1";
 
 fn storage(err: impl std::fmt::Display) -> P2pError {
@@ -34,6 +37,14 @@ fn ensure_schema(conn: &Connection) -> Result<(), P2pError> {
          );
          CREATE TABLE IF NOT EXISTS items (
              item_id BLOB PRIMARY KEY,
+             sealed BLOB NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS folders (
+             folder_id BLOB PRIMARY KEY,
+             sealed BLOB NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS attachments (
+             attachment_id BLOB PRIMARY KEY,
              sealed BLOB NOT NULL
          );",
     )
@@ -61,6 +72,32 @@ fn item_aad(vault_id: &[u8; 16], epoch: u64, item_id: &[u8; 16]) -> Vec<u8> {
     aad.extend_from_slice(vault_id);
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.extend_from_slice(item_id);
+    aad
+}
+
+fn folder_aad(vault_id: &[u8; 16], epoch: u64, folder_id: &[u8; 16]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + 16 + 8 + 16);
+    aad.extend_from_slice(b"safeky-sync-store-folder-v1");
+    aad.extend_from_slice(vault_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(folder_id);
+    aad
+}
+
+fn attachment_aad(vault_id: &[u8; 16], epoch: u64, attachment_id: &[u8; 16]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(32 + 16 + 8 + 16);
+    aad.extend_from_slice(b"safeky-sync-store-attachment-v1");
+    aad.extend_from_slice(vault_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(attachment_id);
+    aad
+}
+
+fn device_list_aad(vault_id: &[u8; 16], epoch: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(33 + 16 + 8);
+    aad.extend_from_slice(b"safeky-sync-store-device-list-v1");
+    aad.extend_from_slice(vault_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
     aad
 }
 
@@ -110,6 +147,13 @@ impl SyncNode {
             &root_check_aad(&self.vault_id()),
         )?;
         let item_key = derive_subkey(self.vault_key(), &self.vault_id(), "sync-store-item")?;
+        let device_list_key =
+            derive_subkey(self.root_key(), &self.vault_id(), "sync-store-device-list")?;
+        let sealed_device_list = aead::seal(
+            &device_list_key,
+            &self.device_list().to_bytes()?,
+            &device_list_aad(&self.vault_id(), self.epoch()),
+        )?;
 
         tx.execute("DELETE FROM meta", []).map_err(storage)?;
         for (key, value) in [
@@ -118,7 +162,7 @@ impl SyncNode {
             ("epoch", self.epoch().to_be_bytes().to_vec()),
             ("wrapped_identity", sealed_identity.to_bytes()),
             ("root_key_check", root_check.to_bytes()),
-            ("device_list", self.device_list().to_bytes()?),
+            ("device_list", sealed_device_list.to_bytes()),
         ] {
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -141,6 +185,44 @@ impl SyncNode {
             tx.execute(
                 "INSERT INTO items (item_id, sealed) VALUES (?1, ?2)",
                 params![item_id.to_vec(), sealed.to_bytes()],
+            )
+            .map_err(storage)?;
+        }
+
+        let folder_key = derive_subkey(self.vault_key(), &self.vault_id(), "sync-store-folder")?;
+        tx.execute("DELETE FROM folders", []).map_err(storage)?;
+        for folder_id in self.folder_ids() {
+            let doc = self
+                .folder(folder_id)
+                .ok_or_else(|| P2pError::Format("folder disappeared during save".into()))?;
+            let plaintext = encode_item_doc(doc)?;
+            let sealed = aead::seal(
+                &folder_key,
+                &plaintext,
+                &folder_aad(&self.vault_id(), self.epoch(), folder_id),
+            )?;
+            tx.execute(
+                "INSERT INTO folders (folder_id, sealed) VALUES (?1, ?2)",
+                params![folder_id.to_vec(), sealed.to_bytes()],
+            )
+            .map_err(storage)?;
+        }
+
+        let attachment_key =
+            derive_subkey(self.vault_key(), &self.vault_id(), "sync-store-attachment")?;
+        tx.execute("DELETE FROM attachments", []).map_err(storage)?;
+        for attachment_id in self.attachment_ids() {
+            let bytes = self
+                .attachment(attachment_id)
+                .ok_or_else(|| P2pError::Format("attachment disappeared during save".into()))?;
+            let sealed = aead::seal(
+                &attachment_key,
+                bytes,
+                &attachment_aad(&self.vault_id(), self.epoch(), attachment_id),
+            )?;
+            tx.execute(
+                "INSERT INTO attachments (attachment_id, sealed) VALUES (?1, ?2)",
+                params![attachment_id.to_vec(), sealed.to_bytes()],
             )
             .map_err(storage)?;
         }
@@ -182,15 +264,6 @@ impl SyncNode {
             return Err(P2pError::Format("sync store root key mismatch".into()));
         }
 
-        let device_list_bytes = get_meta(conn, "device_list")?
-            .ok_or_else(|| P2pError::Format("sync store has no device list".into()))?;
-        let device_list = DeviceList::from_bytes(&device_list_bytes)?;
-        if device_list.vault_id() != vault_id {
-            return Err(P2pError::Format(
-                "stored device list vault id mismatch".into(),
-            ));
-        }
-
         let wrapped_identity = get_meta(conn, "wrapped_identity")?
             .ok_or_else(|| P2pError::Format("sync store has no device identity".into()))?;
         let identity_key = derive_subkey(vault_key, &vault_id, "wrap-device-identity")?;
@@ -201,6 +274,31 @@ impl SyncNode {
             &identity_aad(&vault_id, epoch),
         )?;
         let identity = DeviceIdentity::from_bytes(&identity_plain)?;
+
+        let sealed_device_list = get_meta(conn, "device_list")?
+            .ok_or_else(|| P2pError::Format("sync store has no device list".into()))?;
+        let device_list_key = derive_subkey(root_key, &vault_id, "sync-store-device-list")?;
+        let sealed_device_list = SealedBytes::from_bytes(&sealed_device_list)?;
+        let device_list_bytes = aead::open(
+            &device_list_key,
+            &sealed_device_list,
+            &device_list_aad(&vault_id, epoch),
+        )?;
+        let device_list = DeviceList::from_bytes(&device_list_bytes)?;
+        if device_list.vault_id() != vault_id {
+            return Err(P2pError::Format(
+                "stored device list vault id mismatch".into(),
+            ));
+        }
+        let local_entry = device_list
+            .get(&identity.device_id())
+            .filter(|entry| entry.status == crate::DeviceStatus::Active)
+            .ok_or_else(|| P2pError::Format("local device is not active in sync store".into()))?;
+        if local_entry.identity != identity.public_identity() {
+            return Err(P2pError::Format(
+                "local device identity does not match sync store device list".into(),
+            ));
+        }
 
         let item_key = derive_subkey(vault_key, &vault_id, "sync-store-item")?;
         let mut items = BTreeMap::new();
@@ -227,6 +325,72 @@ impl SyncNode {
             }
         }
 
+        let folder_key = derive_subkey(vault_key, &vault_id, "sync-store-folder")?;
+        let mut folders = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT folder_id, sealed FROM folders")
+                .map_err(storage)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(storage)?;
+            for row in rows {
+                let (id_bytes, sealed_bytes) = row.map_err(storage)?;
+                let folder_id = parse_vault_id(&id_bytes)
+                    .map_err(|_| P2pError::Format("stored folder id must be 16 bytes".into()))?;
+                let sealed = SealedBytes::from_bytes(&sealed_bytes)?;
+                let plaintext = aead::open(
+                    &folder_key,
+                    &sealed,
+                    &folder_aad(&vault_id, epoch, &folder_id),
+                )?;
+                let doc = decode_item_doc(&plaintext)?;
+                if folders.insert(folder_id, doc).is_some() {
+                    return Err(P2pError::Format("duplicate folder id in sync store".into()));
+                }
+            }
+        }
+
+        let attachment_key = derive_subkey(vault_key, &vault_id, "sync-store-attachment")?;
+        let mut attachments = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT attachment_id, sealed FROM attachments")
+                .map_err(storage)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(storage)?;
+            for row in rows {
+                let (id_bytes, sealed_bytes) = row.map_err(storage)?;
+                let attachment_id = parse_vault_id(&id_bytes).map_err(|_| {
+                    P2pError::Format("stored attachment id must be 16 bytes".into())
+                })?;
+                let sealed = SealedBytes::from_bytes(&sealed_bytes)?;
+                let plaintext = aead::open(
+                    &attachment_key,
+                    &sealed,
+                    &attachment_aad(&vault_id, epoch, &attachment_id),
+                )?;
+                if plaintext.len() > MAX_SYNC_ATTACHMENT_BYTES {
+                    return Err(P2pError::Format(
+                        "stored attachment exceeds size limit".into(),
+                    ));
+                }
+                if attachments
+                    .insert(attachment_id, plaintext.to_vec())
+                    .is_some()
+                {
+                    return Err(P2pError::Format(
+                        "duplicate attachment id in sync store".into(),
+                    ));
+                }
+            }
+        }
+
         Ok(Self {
             identity,
             root_key: root_key.clone(),
@@ -234,6 +398,8 @@ impl SyncNode {
             vault_id,
             epoch,
             items,
+            folders,
+            attachments,
             device_list,
             peer_contexts: BTreeMap::new(),
         })

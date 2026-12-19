@@ -373,7 +373,7 @@ impl TotpAlgorithm {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Totp {
     /// Raw shared secret bytes (decoded from Base32 during import).
     pub secret: Vec<u8>,
@@ -485,7 +485,7 @@ impl PasskeyTransport {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Passkey {
     pub credential_id: Vec<u8>,
     pub rp_id: String,
@@ -659,7 +659,7 @@ impl Passkey {
 // Login / history
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PasswordHistoryEntry {
     pub password: String,
     pub changed_at: u64,
@@ -696,7 +696,7 @@ impl PasswordHistoryEntry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoginData {
     pub username: String,
     pub password: String,
@@ -813,7 +813,7 @@ impl LoginData {
 // Card / identity
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CardData {
     pub cardholder_name: String,
     pub number: String,
@@ -882,7 +882,7 @@ impl CardData {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdentityData {
     pub first_name: String,
     pub last_name: String,
@@ -987,7 +987,7 @@ impl ItemKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CustomField {
     pub name: String,
     pub value: String,
@@ -1028,7 +1028,7 @@ impl CustomField {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AttachmentRef {
     pub id: AttachmentId,
     pub name: String,
@@ -1083,7 +1083,7 @@ impl AttachmentRef {
 }
 
 /// Encrypted item payload (schema version 1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: ItemId,
     pub title: String,
@@ -1252,7 +1252,7 @@ impl Item {
 // Folder
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Folder {
     pub id: FolderId,
     pub name: String,
@@ -1317,6 +1317,269 @@ impl Folder {
     pub fn from_canonical_cbor(bytes: &[u8]) -> ModelResult<Self> {
         let value = cbor::decode(bytes)?;
         Self::from_value(value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redacted Debug implementations
+// ---------------------------------------------------------------------------
+//
+// Vault payloads, key material and plaintext must never leak through logs,
+// crash reports or `{:?}` diagnostics. These manual implementations expose
+// only lengths, identifiers and non-sensitive flags.
+
+impl fmt::Debug for Totp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Totp")
+            .field("secret", &"[REDACTED]")
+            .field("algorithm", &self.algorithm)
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .field("issuer", &self.issuer.as_ref().map(|_| "[REDACTED]"))
+            .field("account", &self.account.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl fmt::Debug for Passkey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Passkey")
+            .field("credential_id", &"[REDACTED]")
+            .field("rp_id", &"[REDACTED]")
+            .field(
+                "user_handle",
+                &self.user_handle.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("username", &self.username.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "user_display_name",
+                &self.user_display_name.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("private_key", &"[REDACTED]")
+            .field("algorithm", &self.algorithm)
+            .field("sign_count", &self.sign_count)
+            .field("transports", &self.transports)
+            .field("aaguid", &self.aaguid.map(|_| "[REDACTED]"))
+            .field("backup_eligible", &self.backup_eligible)
+            .field("backup_state", &self.backup_state)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+impl fmt::Debug for PasswordHistoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordHistoryEntry")
+            .field("password", &"[REDACTED]")
+            .field("changed_at", &self.changed_at)
+            .finish()
+    }
+}
+
+impl fmt::Debug for LoginData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginData")
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .field("urls", &self.urls.len())
+            .field("totp", &self.totp)
+            .field("passkeys", &self.passkeys)
+            .field("password_history", &self.password_history.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for CardData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CardData")
+            .field("cardholder_name", &"[REDACTED]")
+            .field("number", &"[REDACTED]")
+            .field("expiry_month", &self.expiry_month)
+            .field("expiry_year", &self.expiry_year)
+            .field("cvv", &"[REDACTED]")
+            .field("brand", &self.brand.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl fmt::Debug for IdentityData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentityData")
+            .field("first_name", &"[REDACTED]")
+            .field("last_name", &"[REDACTED]")
+            .field("email", &"[REDACTED]")
+            .field("phone", &"[REDACTED]")
+            .field("address_line1", &"[REDACTED]")
+            .field(
+                "address_line2",
+                &self.address_line2.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("city", &"[REDACTED]")
+            .field("postal_code", &"[REDACTED]")
+            .field("country", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for CustomField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomField")
+            .field("name", &"[REDACTED]")
+            .field("value", &"[REDACTED]")
+            .field("hidden", &self.hidden)
+            .finish()
+    }
+}
+
+impl fmt::Debug for AttachmentRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentRef")
+            .field("id", &self.id)
+            .field("name", &"[REDACTED]")
+            .field("size_bytes", &self.size_bytes)
+            .field(
+                "media_type",
+                &self.media_type.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for Item {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Item")
+            .field("id", &self.id)
+            .field("title", &"[REDACTED]")
+            .field("folder_id", &self.folder_id)
+            .field("favorite", &self.favorite)
+            .field("notes", &"[REDACTED]")
+            .field("tags", &self.tags.len())
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("kind", &self.kind)
+            .field("custom_fields", &self.custom_fields)
+            .field("attachments", &self.attachments)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Folder")
+            .field("id", &self.id)
+            .field("name", &"[REDACTED]")
+            .field("parent_id", &self.parent_id)
+            .finish()
+    }
+}
+
+// Implement zeroization for plaintext values on drop paths.
+impl zeroize::Zeroize for Value {
+    fn zeroize(&mut self) {
+        match self {
+            Value::Text(text) => text.zeroize(),
+            Value::Bytes(bytes) => {
+                bytes.zeroize();
+                bytes.clear();
+            }
+            Value::Array(values) => {
+                for value in values {
+                    value.zeroize();
+                }
+            }
+            Value::Map(entries) => {
+                for (key, value) in entries {
+                    key.zeroize();
+                    value.zeroize();
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Int(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drop-time zeroization of plaintext item fields
+// ---------------------------------------------------------------------------
+
+impl Drop for Item {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.title.zeroize();
+        self.notes.zeroize();
+        for tag in &mut self.tags {
+            tag.zeroize();
+        }
+        for field in &mut self.custom_fields {
+            field.name.zeroize();
+            field.value.zeroize();
+        }
+        for attachment in &mut self.attachments {
+            attachment.name.zeroize();
+            if let Some(media_type) = &mut attachment.media_type {
+                media_type.zeroize();
+            }
+        }
+        match &mut self.kind {
+            ItemKind::Login(login) => {
+                login.username.zeroize();
+                login.password.zeroize();
+                for url in &mut login.urls {
+                    url.zeroize();
+                }
+                if let Some(totp) = &mut login.totp {
+                    totp.secret.zeroize();
+                    if let Some(issuer) = &mut totp.issuer {
+                        issuer.zeroize();
+                    }
+                    if let Some(account) = &mut totp.account {
+                        account.zeroize();
+                    }
+                }
+                for passkey in &mut login.passkeys {
+                    passkey.credential_id.zeroize();
+                    passkey.rp_id.zeroize();
+                    if let Some(user_handle) = &mut passkey.user_handle {
+                        user_handle.zeroize();
+                    }
+                    if let Some(username) = &mut passkey.username {
+                        username.zeroize();
+                    }
+                    if let Some(display_name) = &mut passkey.user_display_name {
+                        display_name.zeroize();
+                    }
+                    passkey.private_key.zeroize();
+                    if let Some(aaguid) = &mut passkey.aaguid {
+                        aaguid.zeroize();
+                    }
+                }
+                for entry in &mut login.password_history {
+                    entry.password.zeroize();
+                }
+            }
+            ItemKind::Card(card) => {
+                card.cardholder_name.zeroize();
+                card.number.zeroize();
+                card.cvv.zeroize();
+                if let Some(brand) = &mut card.brand {
+                    brand.zeroize();
+                }
+            }
+            ItemKind::Identity(identity) => {
+                identity.first_name.zeroize();
+                identity.last_name.zeroize();
+                identity.email.zeroize();
+                identity.phone.zeroize();
+                identity.address_line1.zeroize();
+                if let Some(address_line2) = &mut identity.address_line2 {
+                    address_line2.zeroize();
+                }
+                identity.city.zeroize();
+                identity.postal_code.zeroize();
+                identity.country.zeroize();
+            }
+            ItemKind::SecureNote => {}
+        }
     }
 }
 
@@ -1480,6 +1743,11 @@ mod tests {
         };
         let bytes = folder.to_canonical_cbor().unwrap();
         assert_eq!(Folder::from_canonical_cbor(&bytes).unwrap(), folder);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "a46269645009090909090909090909090909090909646e616d6564576f726b66736368656d610169706172656e745f69645008080808080808080808080808080808"
+        );
 
         let mut invalid_folder = folder;
         invalid_folder.parent_id = Some(invalid_folder.id);
@@ -1625,5 +1893,28 @@ mod tests {
             Item::from_canonical_cbor(&with_trailing),
             Err(ModelError::Cbor(CborError::TrailingBytes))
         ));
+    }
+
+    #[test]
+    fn debug_output_redacts_item_plaintext_and_secrets() {
+        let item = sample_login();
+        let debug = format!("{item:?}");
+        for secret in [
+            "Example login",
+            "alice@example.com",
+            "correct horse battery staple",
+            "old-password",
+            "recovery-codes.txt",
+            "1234",
+            "example.com",
+        ] {
+            assert!(!debug.contains(secret), "debug leaked {secret:?}: {debug}");
+        }
+        let folder = Folder {
+            id: FolderId::from_bytes([9; 16]),
+            name: "Secret folder".into(),
+            parent_id: None,
+        };
+        assert!(!format!("{folder:?}").contains("Secret folder"));
     }
 }

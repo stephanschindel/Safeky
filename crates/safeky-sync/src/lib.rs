@@ -421,6 +421,19 @@ impl<T: Clone + PartialEq> ItemDoc<T> {
         self.fields.get(field)
     }
 
+    /// Zeroize all stored field values and drop them from the document.
+    pub fn zeroize_values(&mut self)
+    where
+        T: zeroize::Zeroize,
+    {
+        for register in self.fields.values_mut() {
+            for value in register.entries.values_mut() {
+                value.zeroize();
+            }
+        }
+        self.fields.clear();
+    }
+
     /// All currently active values for a field, in deterministic dot order.
     pub fn field_values(&self, field: &str) -> Vec<&T> {
         self.fields

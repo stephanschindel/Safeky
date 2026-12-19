@@ -218,6 +218,112 @@ fn item_doc_serialization_roundtrip() {
     assert_eq!(decoded, doc);
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn item_doc_and_folder_fields_golden_vectors() {
+    // Frozen causal document encoding (v1). Changing field names, dot/context
+    // serialization or lifecycle encoding requires a sync format version bump.
+    let device = [0x33u8; 16];
+    let mut doc = ItemDoc::new(device);
+    doc.update_field(device, "title", Value::text("Hello"));
+    doc.update_field(device, "folder_id", Value::Null);
+    doc.update_field(device, "login.password", Value::text("secret"));
+    let encoded = encode_item_doc(&doc).unwrap();
+    assert_eq!(
+        hex(&encoded),
+        "a3666669656c6473a3657469746c658182825033333333333333333333333333333333026548656c6c6f69666f6c6465725f6964818282503333333333333333333333333333333304f66e6c6f67696e2e70617373776f72648182825033333333333333333333333333333333066673656372657467636f6e746578748182503333333333333333333333333333333307696c6966656379636c6581828250333333333333333333333333333333330766616374697665"
+    );
+    assert_eq!(decode_item_doc(&encoded).unwrap(), doc);
+
+    let folder = Folder {
+        id: FolderId::from_bytes([0x21; 16]),
+        name: "Work".into(),
+        parent_id: Some(FolderId::from_bytes([0x22; 16])),
+    };
+    let fields = folder_to_fields(&folder).unwrap();
+    let value = Value::Map(
+        fields
+            .into_iter()
+            .map(|(key, value)| (Value::Text(key), value))
+            .collect(),
+    );
+    let encoded = cbor::encode(&value).unwrap();
+    assert_eq!(
+        hex(&encoded),
+        "a2646e616d6564576f726b69706172656e745f69645022222222222222222222222222222222"
+    );
+}
+
+#[test]
+fn sync_parsers_stay_canonical_and_never_panic_on_mutations() {
+    let device = [0x44u8; 16];
+    let mut doc = ItemDoc::new(device);
+    doc.update_field(device, "title", Value::text("Hello"));
+    doc.update_field(device, "notes", Value::Null);
+    let valid_doc = encode_item_doc(&doc).unwrap();
+    for end in 0..valid_doc.len() {
+        assert!(decode_item_doc(&valid_doc[..end]).is_err());
+    }
+    let mut state = 0xdead_beef_1234_5678u64;
+    for _ in 0..2000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut mutated = valid_doc.clone();
+        let index = (state as usize) % mutated.len();
+        let value = (state >> 32) as u8;
+        mutated[index] ^= if value == 0 { 0x01 } else { value };
+        if let Ok(decoded) = decode_item_doc(&mutated) {
+            assert_eq!(encode_item_doc(&decoded).unwrap(), mutated);
+        }
+    }
+
+    // Bundle header inspection and full bundle import reject arbitrary bytes
+    // without panicking; accepted bundles must stay canonical.
+    let vault = TestVault::new();
+    let alice_id = DeviceIdentity::generate().unwrap();
+    let bob_id = DeviceIdentity::generate().unwrap();
+    let list = shared_list(
+        &alice_id,
+        &[(&alice_id, "alice"), (&bob_id, "bob")],
+        vault.vault_id,
+    );
+    let mut alice = vault.node(copy_identity(&alice_id), 0, list.clone());
+    let mut bob = vault.node(copy_identity(&bob_id), 0, list);
+    alice.set_item(&sample_login(1)).unwrap();
+    let bundle = alice.export_bundle().unwrap();
+    assert_eq!(inspect_bundle(&bundle).unwrap().sender, alice.device_id());
+    for end in 0..bundle.len() {
+        assert!(inspect_bundle(&bundle[..end]).is_err());
+    }
+    for _ in 0..600 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut mutated = bundle.clone();
+        let index = (state as usize) % mutated.len();
+        mutated[index] ^= ((state >> 24) as u8).max(1);
+        let _ = inspect_bundle(&mutated);
+        let _ = bob.import_bundle_from_peer(&mutated);
+    }
+
+    // Pairing-offer parser: random mutations fail closed without panicking.
+    let offer = PairingOffer::create_named(&alice_id, "alice").unwrap();
+    let offer_bytes = offer.to_bytes().unwrap();
+    for _ in 0..300 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let mut mutated = offer_bytes.clone();
+        let index = (state as usize) % mutated.len();
+        mutated[index] ^= ((state >> 24) as u8).max(1);
+        let _ = PairingOffer::from_bytes(&mutated);
+    }
+}
+
 #[test]
 fn item_field_mapping_roundtrips_all_kinds() {
     let login = sample_login(1);
@@ -670,6 +776,7 @@ fn tampered_epoch_update_rolls_back_state() {
     let snapshot = alice.export_bundle().unwrap();
 
     // A corrupted snapshot must not leave Bob half-updated.
+    let old_digest = bob.device_list().digest().unwrap();
     let mut corrupted = snapshot.clone();
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0x01;
@@ -678,6 +785,8 @@ fn tampered_epoch_update_rolls_back_state() {
     assert_eq!(bob.vault_key().as_bytes(), vault.vault_key.as_bytes());
     assert_eq!(bob.root_key().as_bytes(), vault.root_key.as_bytes());
     assert_eq!(bob.item(&[1u8; 16]), None);
+    // The rejected epoch update must not leave the newer device list applied.
+    assert_eq!(bob.device_list().digest().unwrap(), old_digest);
 
     // A grant re-addressed/replayed for another device fails.
     let carol_grant = alice.key_grant_for(carol_id.device_id());
@@ -765,4 +874,101 @@ fn device_list_rejects_revoked_reactivation_and_same_revision_forks() {
     let bob_only = revoked.revoke_device(&alice_id, bob_pub_id).unwrap();
     assert!(bob_only.revoke_device(&alice_id, alice_pub_id).is_err());
     assert!(bob_only.revoke_device(&bob_id, alice_pub_id).is_err());
+}
+
+#[test]
+fn folders_and_attachments_sync_with_conflict_resolution() {
+    let vault = TestVault::new();
+    let alice_id = DeviceIdentity::generate().unwrap();
+    let bob_id = DeviceIdentity::generate().unwrap();
+    let list = shared_list(
+        &alice_id,
+        &[(&alice_id, "alice"), (&bob_id, "bob")],
+        vault.vault_id,
+    );
+    let mut alice = vault.node(copy_identity(&alice_id), 0, list.clone());
+    let mut bob = vault.node(copy_identity(&bob_id), 0, list);
+
+    let work_id = FolderId::from_bytes([9u8; 16]);
+    let child_id = FolderId::from_bytes([10u8; 16]);
+    let work = Folder {
+        id: work_id,
+        name: "Work".into(),
+        parent_id: None,
+    };
+    let child = Folder {
+        id: child_id,
+        name: "Child".into(),
+        parent_id: Some(work_id),
+    };
+    alice.set_folder(&work).unwrap();
+    alice.set_folder(&child).unwrap();
+    alice
+        .set_attachment([0xAAu8; 16], b"secret attachment".to_vec())
+        .unwrap();
+
+    alice.sync_with(&mut bob).unwrap();
+    assert_eq!(bob.resolved_folders().unwrap().len(), 2);
+    assert_eq!(
+        bob.folder_model(&work_id.to_bytes()).unwrap(),
+        Some(work.clone())
+    );
+    assert_eq!(
+        bob.folder_model(&child_id.to_bytes()).unwrap(),
+        Some(child.clone())
+    );
+    assert_eq!(
+        bob.attachment(&[0xAAu8; 16]),
+        Some(&b"secret attachment"[..])
+    );
+
+    // Concurrent rename of the same folder becomes a visible conflict.
+    let mut renamed_alice = work.clone();
+    renamed_alice.name = "Arbeit".into();
+    let mut renamed_bob = work.clone();
+    renamed_bob.name = "Job".into();
+    alice.set_folder(&renamed_alice).unwrap();
+    bob.set_folder(&renamed_bob).unwrap();
+    alice.sync_with(&mut bob).unwrap();
+    let conflicts = alice.folder_conflicts(&work_id.to_bytes()).unwrap();
+    assert_eq!(conflicts, vec!["name".to_owned()]);
+    assert!(alice.folder_model(&work_id.to_bytes()).is_err());
+
+    // Choosing one value through a new edit resolves the conflict on both nodes.
+    alice.set_folder(&renamed_alice).unwrap();
+    alice.sync_with(&mut bob).unwrap();
+    assert_eq!(
+        bob.folder_model(&work_id.to_bytes()).unwrap(),
+        Some(renamed_alice)
+    );
+
+    // Folder deletion propagates as a tombstone.
+    alice.delete_folder(&child_id.to_bytes()).unwrap();
+    alice.sync_with(&mut bob).unwrap();
+    assert_eq!(bob.folder_model(&child_id.to_bytes()).unwrap(), None);
+    assert_eq!(alice.folder_model(&child_id.to_bytes()).unwrap(), None);
+}
+
+#[test]
+fn sqlite_persists_folders_and_attachments() {
+    let vault = TestVault::new();
+    let alice_id = DeviceIdentity::generate().unwrap();
+    let list = DeviceList::bootstrap(&alice_id, "alice", vault.vault_id).unwrap();
+    let mut alice = vault.node(copy_identity(&alice_id), 0, list);
+    let folder = Folder {
+        id: FolderId::from_bytes([4u8; 16]),
+        name: "Synced".into(),
+        parent_id: None,
+    };
+    alice.set_folder(&folder).unwrap();
+    alice
+        .set_attachment([7u8; 16], b"blob bytes".to_vec())
+        .unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    alice.save_sqlite(&mut conn).unwrap();
+    let loaded = SyncNode::load_sqlite(&mut conn, &vault.root_key, &vault.vault_key).unwrap();
+    assert_eq!(loaded.folder_count(), 1);
+    assert_eq!(loaded.folder_model(&[4u8; 16]).unwrap(), Some(folder));
+    assert_eq!(loaded.attachment(&[7u8; 16]), Some(&b"blob bytes"[..]));
+    assert_eq!(loaded.attachment_count(), 1);
 }

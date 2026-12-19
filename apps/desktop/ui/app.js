@@ -518,15 +518,22 @@ function buildJoinForm() {
 
 function renderJoinSas(screen) {
   const error = h("div", { class: "error-text" });
+  const sasInput = h("input", {
+    type: "text",
+    inputMode: "numeric",
+    maxlength: 8,
+    placeholder: "8 Ziffern vom Bestandsgerät",
+    autocomplete: "off",
+  });
   const confirm = h("button", {
     class: "primary",
-    text: "SAS stimmt – Paarung abschließen",
+    text: "SAS eingeben und Paarung abschließen",
     onClick: async () => {
       error.textContent = "";
       confirm.disabled = true;
       confirm.textContent = "Warte auf Bestätigung des Bestandsgeräts…";
       try {
-        const result = await invoke("join_confirm");
+        const result = await invoke("join_confirm", { sas: sasInput.value.trim() });
         state.joinSas = null;
         state.joinInviter = "";
         state.status = result.status;
@@ -537,7 +544,7 @@ function renderJoinSas(screen) {
       } catch (err) {
         error.textContent = errorMessage(err);
         confirm.disabled = false;
-        confirm.textContent = "SAS stimmt – Paarung abschließen";
+        confirm.textContent = "SAS eingeben und Paarung abschließen";
       }
     },
   });
@@ -561,9 +568,10 @@ function renderJoinSas(screen) {
       h("h1", { text: "SAS vergleichen" }),
       h("p", {
         class: "muted",
-        text: `Einladung von „${state.joinInviter || "Bestandsgerät"}“ empfangen. Vergleiche die 8 Ziffern mit der Anzeige auf dem Bestandsgerät.`,
+        text: `Einladung von „${state.joinInviter || "Bestandsgerät"}“ empfangen. Vergleiche die 8 Ziffern mit der Anzeige auf dem Bestandsgerät und tippe sie zur Bestätigung ein.`,
       }),
       h("div", { class: "sas", text: state.joinSas }),
+      h("div", { class: "field" }, h("label", { text: "SAS vom Bestandsgerät" }), sasInput),
       h("p", {
         class: "hint",
         text: "Erst wenn der Code auf beiden Geräten übereinstimmt und dort bestätigt wurde, wird der Vault übertragen. Stimmt er nicht, brich die Paarung ab.",
@@ -753,20 +761,39 @@ function folderNameById(id) {
   return folder ? folder.name : "";
 }
 
-function renderItemsTab(screen) {
-  const folderSelect = h(
+function folderPath(id) {
+  if (!id) return "";
+  const parts = [];
+  const seen = new Set();
+  let current = state.folders.find((entry) => entry.id === id);
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    parts.unshift(current.name);
+    current = current.parent_id ? state.folders.find((entry) => entry.id === current.parent_id) : null;
+  }
+  return parts.join(" / ");
+}
+
+function folderOptions(emptyLabel, selectedId) {
+  const select = h(
     "select",
-    {
-      value: state.folderFilter,
-      onChange: (event) => {
-        state.folderFilter = event.target.value;
-        renderItemListOnly();
-      },
-    },
-    h("option", { value: "", text: "Alle Ordner" }),
-    state.folders.map((folder) => h("option", { value: folder.id, text: folder.name })),
+    null,
+    h("option", { value: "", text: emptyLabel }),
+    state.folders
+      .map((folder) => ({ folder, path: folderPath(folder.id) || folder.name }))
+      .sort((a, b) => a.path.localeCompare(b.path, "de"))
+      .map(({ folder, path }) => h("option", { value: folder.id, text: path })),
   );
-  folderSelect.value = state.folderFilter;
+  select.value = selectedId || "";
+  return select;
+}
+
+function renderItemsTab(screen) {
+  const folderSelect = folderOptions("Alle Ordner", state.folderFilter);
+  folderSelect.addEventListener("change", (event) => {
+    state.folderFilter = event.target.value;
+    renderItemListOnly();
+  });
   const toolbar = h(
     "div",
     { class: "toolbar" },
@@ -781,9 +808,9 @@ function renderItemsTab(screen) {
     }),
     folderSelect,
     h("button", {
-      text: "+ Ordner",
-      onClick: openFolderModal,
-      title: "Neuen Ordner anlegen",
+      text: "Ordner",
+      onClick: openFolderManager,
+      title: "Ordner anlegen, umbenennen, verschieben und löschen",
     }),
     h("span", { class: "muted small", text: `${state.items.length} Einträge` }),
     h("span", { class: "spacer" }),
@@ -793,6 +820,8 @@ function renderItemsTab(screen) {
       onClick: () => openItemModal("login", null),
     }),
     h("button", { text: "+ Notiz", onClick: () => openItemModal("note", null) }),
+    h("button", { text: "+ Karte", onClick: () => openItemModal("card", null) }),
+    h("button", { text: "+ Identität", onClick: () => openItemModal("identity", null) }),
   );
   const layout = h(
     "div",
@@ -835,7 +864,7 @@ function renderItemListOnly() {
     const metaParts = [];
     if (item.username) metaParts.push(item.username);
     if (item.url) metaParts.push(item.url);
-    const folderName = folderNameById(item.folder_id);
+    const folderName = folderPath(item.folder_id);
     if (folderName) metaParts.push(folderName);
     metaParts.push(item.kind === "login" ? "Login" : item.kind === "note" ? "Notiz" : item.kind);
     list.appendChild(
@@ -886,7 +915,7 @@ function renderItemDetailOnly() {
   rows.push(h("dt", { text: "Typ" }), h("dd", { text: kindLabel }));
   rows.push(
     h("dt", { text: "Ordner" }),
-    h("dd", { text: folderNameById(item.folder_id) || "-" }),
+    h("dd", { text: folderPath(item.folder_id) || "-" }),
   );
   if (item.kind === "login") {
     rows.push(h("dt", { text: "Benutzername" }), h("dd", { text: item.username || "-" }));
@@ -982,41 +1011,90 @@ function renderItemDetailOnly() {
             h(
               "li",
               null,
-              `${passkey.rp_id}${passkey.username ? ` · ${passkey.username}` : ""} · Algorithmus ${passkey.algorithm} · Sign-Counter ${passkey.sign_count}${passkey.transports.length ? ` · ${passkey.transports.join(", ")}` : ""}`,
+              `${passkey.rp_id}${passkey.username ? ` · ${passkey.username}` : ""} · Algorithmus ${passkey.algorithm} · Sign-Counter ${passkey.sign_count}${passkey.transports.length ? ` · ${passkey.transports.join(", ")}` : ""} `,
+              h("button", {
+                class: "link danger",
+                text: "Entfernen",
+                onClick: async () => {
+                  if (!window.confirm(`Passkey für „${passkey.rp_id}“ entfernen?`)) return;
+                  try {
+                    state.selected = await invoke("remove_passkey", {
+                      itemId: item.id,
+                      index: passkey.index,
+                    });
+                    await refreshData();
+                    renderItemDetailOnly();
+                    renderItemListOnly();
+                    toast("Passkey entfernt.");
+                  } catch (err) {
+                    toast(errorMessage(err), true);
+                  }
+                },
+              }),
             ),
           ),
         ),
+        item.kind === "login"
+          ? h("button", {
+              text: "Passkey hinzufügen…",
+              onClick: () => openPasskeyModal(item),
+            })
+          : null,
         h("p", {
           class: "hint",
-          text: "Passkey-Anmeldung/Provider-Integration folgt mit M6; hier nur lesbar.",
+          text: "Der Passkey-Private-Key bleibt verschlüsselt im Vault; die Provider-Anmeldung folgt mit M6.",
         }),
       ),
     );
-  }
-  if (item.attachments && item.attachments.length) {
+  } else if (item.kind === "login") {
     rows.push(
-      h("dt", { text: "Anhänge" }),
+      h("dt", { text: "Passkeys" }),
       h(
         "dd",
         null,
-        h(
-          "ul",
-          { class: "history-list" },
-          item.attachments.map((attachment) =>
-            h(
-              "li",
-              null,
-              `${attachment.name} (${attachment.size_bytes} Bytes${attachment.media_type ? `, ${attachment.media_type}` : ""})`,
-            ),
-          ),
-        ),
-        h("p", {
-          class: "hint",
-          text: "Anhangs-Blobs/Download und -Bearbeitung folgen; hier nur Metadaten.",
+        h("button", {
+          text: "Passkey hinzufügen…",
+          onClick: () => openPasskeyModal(item),
         }),
       ),
     );
   }
+  rows.push(
+    h("dt", { text: "Anhänge" }),
+    h(
+      "dd",
+      null,
+      item.attachments && item.attachments.length
+        ? h(
+            "ul",
+            { class: "history-list" },
+            item.attachments.map((attachment) =>
+              h(
+                "li",
+                null,
+                `${attachment.name} (${attachment.size_bytes} Bytes${attachment.media_type ? `, ${attachment.media_type}` : ""}) `,
+                h("button", {
+                  class: "link",
+                  text: "Herunterladen",
+                  onClick: () => downloadAttachment(item, attachment),
+                }),
+                " ",
+                h("button", {
+                  class: "link danger",
+                  text: "Entfernen",
+                  onClick: () => removeAttachment(item, attachment),
+                }),
+              ),
+            ),
+          )
+        : h("span", { class: "muted small", text: "Keine Anhänge. " }),
+      " ",
+      h("button", {
+        text: "Anhang hinzufügen…",
+        onClick: () => addAttachment(item),
+      }),
+    ),
+  );
   rows.push(h("dt", { text: "Geändert" }), h("dd", { text: formatTime(item.updated_at) }));
   if (item.kind === "login" && item.password_history.length > 0) {
     rows.push(
@@ -1057,12 +1135,10 @@ function renderItemDetailOnly() {
     h(
       "div",
       { class: "row compact" },
-      item.kind === "login" || item.kind === "note"
-        ? h("button", {
-            text: "Bearbeiten",
-            onClick: () => openItemModal(item.kind, item),
-          })
-        : h("span", { class: "muted small", text: "Dieser Eintragstyp ist hier nur lesbar." }),
+      h("button", {
+        text: "Bearbeiten",
+        onClick: () => openItemModal(item.kind, item),
+      }),
       h("button", {
         class: "danger",
         text: "Löschen",
@@ -1108,39 +1184,117 @@ async function loadTotp(itemId) {
   }
 }
 
-function openFolderModal() {
+function openFolderManager() {
   const error = h("div", { class: "error-text" });
-  const name = h("input", { type: "text", placeholder: "Ordnername" });
-  const submit = h("button", { class: "primary", type: "submit", text: "Ordner anlegen" });
-  const form = h(
+  const list = h("div", { class: "folder-manager" });
+
+  const renderList = () => {
+    clear(list);
+    if (state.folders.length === 0) {
+      list.appendChild(h("p", { class: "muted", text: "Noch keine Ordner." }));
+    }
+    const sorted = state.folders
+      .map((folder) => ({ folder, path: folderPath(folder.id) || folder.name }))
+      .sort((a, b) => a.path.localeCompare(b.path, "de"));
+    for (const { folder } of sorted) {
+      const name = h("input", { type: "text", value: folder.name });
+      const parent = folderOptions("Kein übergeordneter Ordner", folder.parent_id);
+      for (const option of parent.options) {
+        if (option.value === folder.id) option.disabled = true;
+      }
+      const save = h("button", {
+        type: "button",
+        class: "primary",
+        text: "Speichern",
+        onClick: async () => {
+          error.textContent = "";
+          try {
+            await invoke("update_folder", {
+              id: folder.id,
+              name: name.value,
+              parentId: parent.value,
+            });
+            await refreshData();
+            renderList();
+            renderAll();
+            toast("Ordner gespeichert.");
+          } catch (err) {
+            error.textContent = errorMessage(err);
+          }
+        },
+      });
+      const remove = h("button", {
+        type: "button",
+        class: "danger",
+        text: "Löschen",
+        onClick: async () => {
+          error.textContent = "";
+          const hint = folder.item_count
+            ? ` ${folder.item_count} Eintrag/Einträge verlieren ihre Ordnerzuordnung.`
+            : "";
+          if (!window.confirm(`Ordner „${folder.name}“ löschen?${hint}`)) return;
+          try {
+            state.status = await invoke("delete_folder", { id: folder.id });
+            if (state.folderFilter === folder.id) state.folderFilter = "";
+            await refreshData();
+            renderList();
+            renderAll();
+            toast("Ordner gelöscht.");
+          } catch (err) {
+            error.textContent = errorMessage(err);
+          }
+        },
+      });
+      list.appendChild(
+        h(
+          "div",
+          { class: "folder-row" },
+          h("div", { class: "field" }, h("label", { text: "Name" }), name),
+          h("div", { class: "field" }, h("label", { text: "Übergeordnet" }), parent),
+          h("div", { class: "row compact" }, save, remove),
+        ),
+      );
+    }
+  };
+
+  const newName = h("input", { type: "text", placeholder: "Neuer Ordner" });
+  const newParent = folderOptions("Kein übergeordneter Ordner", "");
+  const addForm = h(
     "form",
     {
       onSubmit: async (event) => {
         event.preventDefault();
         error.textContent = "";
-        submit.disabled = true;
         try {
-          const folder = await invoke("add_folder", { name: name.value });
-          state.folders = await invoke("list_folders");
-          state.folderFilter = folder.id;
-          closeModal();
-          await refreshStatus();
-          toast(`Ordner „${folder.name}“ angelegt.`);
+          await invoke("add_folder", { name: newName.value, parentId: newParent.value });
+          newName.value = "";
+          await refreshData();
+          renderList();
+          renderAll();
+          toast("Ordner angelegt.");
         } catch (err) {
           error.textContent = errorMessage(err);
-        } finally {
-          submit.disabled = false;
         }
       },
     },
-    h("div", { class: "field" }, h("label", { text: "Name" }), name),
-    error,
-    h("div", { class: "modal-actions" },
-      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
-      submit,
+    h("h3", { text: "Neuen Ordner anlegen" }),
+    h("div", { class: "row" },
+      h("div", { class: "field" }, h("label", { text: "Name" }), newName),
+      h("div", { class: "field" }, h("label", { text: "Übergeordnet" }), newParent),
     ),
+    h("div", { class: "modal-actions" }, h("button", { class: "primary", type: "submit", text: "Anlegen" })),
   );
-  openModal("Neuer Ordner", form);
+
+  renderList();
+  const body = h(
+    "div",
+    null,
+    list,
+    error,
+    addForm,
+    h("div", { class: "modal-actions" }, h("button", { type: "button", text: "Schließen", onClick: closeModal })),
+  );
+  openModal("Ordner verwalten", body);
 }
 
 function openItemModal(kind, item) {
@@ -1148,17 +1302,29 @@ function openItemModal(kind, item) {
   const error = h("div", { class: "error-text" });
   const title = h("input", { type: "text", value: item ? item.title : "" });
   const notes = h("textarea", { value: item ? item.notes : "" });
-  const folderSelect = h(
-    "select",
-    null,
-    h("option", { value: "", text: "Kein Ordner" }),
-    state.folders.map((folder) => h("option", { value: folder.id, text: folder.name })),
+  const folderSelect = folderOptions(
+    "Kein Ordner",
+    item && item.folder_id ? item.folder_id : state.folderFilter || "",
   );
-  folderSelect.value = item && item.folder_id ? item.folder_id : state.folderFilter || "";
   let username = null;
   let password = null;
   let url = null;
   let totp = null;
+  let cardholder = null;
+  let cardNumber = null;
+  let expiryMonth = null;
+  let expiryYear = null;
+  let cvv = null;
+  let brand = null;
+  let firstName = null;
+  let lastName = null;
+  let email = null;
+  let phone = null;
+  let addressLine1 = null;
+  let addressLine2 = null;
+  let city = null;
+  let postalCode = null;
+  let country = null;
   if (kind === "login") {
     username = h("input", { type: "text", value: item ? item.username : "" });
     password = h("input", { type: "password", value: item ? item.password : "", autocomplete: "off" });
@@ -1169,6 +1335,34 @@ function openItemModal(kind, item) {
       placeholder: "otpauth://totp/... oder Base32-Secret (optional)",
       autocomplete: "off",
     });
+  } else if (kind === "card") {
+    cardholder = h("input", { type: "text", value: item && item.card ? item.card.cardholder_name : "" });
+    cardNumber = h("input", { type: "text", value: item && item.card ? item.card.number : "", autocomplete: "off" });
+    expiryMonth = h("input", {
+      type: "number",
+      min: 1,
+      max: 12,
+      value: item && item.card ? item.card.expiry_month : 12,
+    });
+    expiryYear = h("input", {
+      type: "number",
+      min: 1900,
+      max: 9999,
+      value: item && item.card ? item.card.expiry_year : new Date().getFullYear() + 3,
+    });
+    cvv = h("input", { type: "password", value: item && item.card ? item.card.cvv : "", autocomplete: "off" });
+    brand = h("input", { type: "text", value: item && item.card ? item.card.brand : "", placeholder: "z. B. Visa" });
+  } else if (kind === "identity") {
+    const data = item && item.identity ? item.identity : {};
+    firstName = h("input", { type: "text", value: data.first_name || "" });
+    lastName = h("input", { type: "text", value: data.last_name || "" });
+    email = h("input", { type: "email", value: data.email || "" });
+    phone = h("input", { type: "text", value: data.phone || "" });
+    addressLine1 = h("input", { type: "text", value: data.address_line1 || "" });
+    addressLine2 = h("input", { type: "text", value: data.address_line2 || "" });
+    city = h("input", { type: "text", value: data.city || "" });
+    postalCode = h("input", { type: "text", value: data.postal_code || "" });
+    country = h("input", { type: "text", value: data.country || "" });
   }
   const genBtn =
     kind === "login"
@@ -1191,6 +1385,13 @@ function openItemModal(kind, item) {
     type: "submit",
     text: isEdit ? "Speichern" : "Anlegen",
   });
+  const kindTitle = {
+    login: "Login",
+    note: "Notiz",
+    card: "Karte",
+    identity: "Identität",
+  }[kind] || kind;
+  const submitLabel = isEdit ? `Speichern` : `Anlegen`;
   const form = h(
     "form",
     {
@@ -1201,27 +1402,56 @@ function openItemModal(kind, item) {
         try {
           let result;
           if (kind === "login") {
+            const payload = {
+              title: title.value,
+              username: username.value,
+              password: password.value,
+              url: url.value,
+              notes: notes.value,
+              totpInput: totp.value,
+              folderId: folderSelect.value,
+            };
             if (isEdit) {
-              result = await invoke("update_login", {
-                id: item.id,
-                title: title.value,
-                username: username.value,
-                password: password.value,
-                url: url.value,
-                notes: notes.value,
-                totpInput: totp.value,
-                folderId: folderSelect.value,
-              });
+              result = await invoke("update_login", { id: item.id, ...payload });
             } else {
-              result = await invoke("add_login", {
-                title: title.value,
-                username: username.value,
-                password: password.value,
-                url: url.value,
-                notes: notes.value,
-                totpInput: totp.value,
-                folderId: folderSelect.value,
-              });
+              result = await invoke("add_login", payload);
+            }
+          } else if (kind === "card") {
+            const payload = {
+              title: title.value,
+              cardholderName: cardholder.value,
+              number: cardNumber.value,
+              expiryMonth: Number(expiryMonth.value),
+              expiryYear: Number(expiryYear.value),
+              cvv: cvv.value,
+              brand: brand.value,
+              notes: notes.value,
+              folderId: folderSelect.value,
+            };
+            if (isEdit) {
+              result = await invoke("update_card", { id: item.id, ...payload });
+            } else {
+              result = await invoke("add_card", payload);
+            }
+          } else if (kind === "identity") {
+            const payload = {
+              title: title.value,
+              firstName: firstName.value,
+              lastName: lastName.value,
+              email: email.value,
+              phone: phone.value,
+              addressLine1: addressLine1.value,
+              addressLine2: addressLine2.value,
+              city: city.value,
+              postalCode: postalCode.value,
+              country: country.value,
+              notes: notes.value,
+              folderId: folderSelect.value,
+            };
+            if (isEdit) {
+              result = await invoke("update_identity", { id: item.id, ...payload });
+            } else {
+              result = await invoke("add_identity", payload);
             }
           } else if (isEdit) {
             result = await invoke("update_note", {
@@ -1271,7 +1501,36 @@ function openItemModal(kind, item) {
             totp,
           ),
         ]
-      : null,
+      : kind === "card"
+        ? [
+            h("div", { class: "field" }, h("label", { text: "Karteninhaber" }), cardholder),
+            h("div", { class: "field" }, h("label", { text: "Kartennummer" }), cardNumber),
+            h("div", { class: "row" },
+              h("div", { class: "field" }, h("label", { text: "Ablaufmonat (1–12)" }), expiryMonth),
+              h("div", { class: "field" }, h("label", { text: "Ablaufjahr" }), expiryYear),
+            ),
+            h("div", { class: "field" }, h("label", { text: "CVV" }), cvv),
+            h("div", { class: "field" }, h("label", { text: "Marke (optional)" }), brand),
+          ]
+        : kind === "identity"
+          ? [
+              h("div", { class: "row" },
+                h("div", { class: "field" }, h("label", { text: "Vorname" }), firstName),
+                h("div", { class: "field" }, h("label", { text: "Nachname" }), lastName),
+              ),
+              h("div", { class: "row" },
+                h("div", { class: "field" }, h("label", { text: "E-Mail" }), email),
+                h("div", { class: "field" }, h("label", { text: "Telefon" }), phone),
+              ),
+              h("div", { class: "field" }, h("label", { text: "Adresse Zeile 1" }), addressLine1),
+              h("div", { class: "field" }, h("label", { text: "Adresse Zeile 2 (optional)" }), addressLine2),
+              h("div", { class: "row" },
+                h("div", { class: "field" }, h("label", { text: "PLZ" }), postalCode),
+                h("div", { class: "field" }, h("label", { text: "Stadt" }), city),
+              ),
+              h("div", { class: "field" }, h("label", { text: "Land" }), country),
+            ]
+          : null,
     h("div", { class: "field" }, h("label", { text: "Notizen" }), notes),
     error,
     h("div", { class: "modal-actions" },
@@ -1279,7 +1538,123 @@ function openItemModal(kind, item) {
       submit,
     ),
   );
-  openModal(isEdit ? (kind === "login" ? "Login bearbeiten" : "Notiz bearbeiten") : kind === "login" ? "Neuer Login" : "Neue Notiz", form);
+  if (submit.textContent === "Anlegen") submit.textContent = submitLabel;
+  openModal(isEdit ? `${kindTitle} bearbeiten` : `Neue(r) ${kindTitle}`, form);
+}
+
+async function addAttachment(item) {
+  const path = await chooseOpenPath("Anhang auswählen", "Alle Dateien", ["*"]);
+  if (!path) return;
+  try {
+    state.selected = await invoke("add_attachment", { itemId: item.id, path });
+    await refreshData();
+    renderItemListOnly();
+    renderItemDetailOnly();
+    toast("Anhang hinzugefügt.");
+  } catch (err) {
+    toast(errorMessage(err), true);
+  }
+}
+
+async function downloadAttachment(item, attachment) {
+  const path = await chooseSavePath(
+    "Anhang speichern",
+    attachment.name || "anhang",
+    "Alle Dateien",
+    ["*"],
+  );
+  if (!path) return;
+  try {
+    const bytes = await invoke("download_attachment", {
+      itemId: item.id,
+      attachmentId: attachment.id,
+      path,
+    });
+    toast(`Anhang gespeichert (${bytes} Bytes).`);
+  } catch (err) {
+    toast(errorMessage(err), true);
+  }
+}
+
+async function removeAttachment(item, attachment) {
+  if (!window.confirm(`Anhang „${attachment.name}“ wirklich entfernen?`)) return;
+  try {
+    state.selected = await invoke("remove_attachment", {
+      itemId: item.id,
+      attachmentId: attachment.id,
+    });
+    await refreshData();
+    renderItemListOnly();
+    renderItemDetailOnly();
+    toast("Anhang entfernt.");
+  } catch (err) {
+    toast(errorMessage(err), true);
+  }
+}
+
+function openPasskeyModal(item) {
+  const error = h("div", { class: "error-text" });
+  const rpId = h("input", { type: "text", placeholder: "z. B. example.com" });
+  const username = h("input", { type: "text", placeholder: "Optional: Benutzername" });
+  const credentialId = h("input", { type: "text", placeholder: "Credential-ID (Hex)" });
+  const privateKey = h("input", { type: "password", placeholder: "Private Key (Hex, z. B. COSE/PKCS#8)", autocomplete: "off" });
+  const userHandle = h("input", { type: "text", placeholder: "Optional: User Handle (Hex)" });
+  const algorithm = h("input", { type: "number", value: -7, title: "COSE-Algorithmus, z. B. -7 = ES256, -8 = EdDSA" });
+  const signCount = h("input", { type: "number", value: 0, min: 0 });
+  const transports = h("input", { type: "text", placeholder: "Optional: internal,hybrid,usb,nfc,ble" });
+  const submit = h("button", { class: "primary", type: "submit", text: "Passkey speichern" });
+  const form = h(
+    "form",
+    {
+      onSubmit: async (event) => {
+        event.preventDefault();
+        error.textContent = "";
+        submit.disabled = true;
+        try {
+          state.selected = await invoke("add_passkey", {
+            itemId: item.id,
+            rpId: rpId.value,
+            username: username.value,
+            credentialIdHex: credentialId.value,
+            privateKeyHex: privateKey.value,
+            userHandleHex: userHandle.value,
+            algorithm: Number(algorithm.value),
+            signCount: Number(signCount.value),
+            transports: transports.value,
+          });
+          closeModal();
+          await refreshData();
+          renderItemDetailOnly();
+          renderItemListOnly();
+          toast("Passkey gespeichert.");
+        } catch (err) {
+          error.textContent = errorMessage(err);
+        } finally {
+          submit.disabled = false;
+        }
+      },
+    },
+    h("p", {
+      class: "hint",
+      text: "Passkey-Metadaten und der opaque Private Key werden verschlüsselt im Login gespeichert. Die Hex-Eingabe entspricht dem Rohformat des jeweiligen Providers; die Provider-Anmeldung folgt mit M6.",
+    }),
+    h("div", { class: "field" }, h("label", { text: "Relying-Party-ID" }), rpId),
+    h("div", { class: "field" }, h("label", { text: "Benutzername" }), username),
+    h("div", { class: "field" }, h("label", { text: "Credential-ID (Hex)" }), credentialId),
+    h("div", { class: "field" }, h("label", { text: "Private Key (Hex)" }), privateKey),
+    h("div", { class: "field" }, h("label", { text: "User Handle (Hex, optional)" }), userHandle),
+    h("div", { class: "row" },
+      h("div", { class: "field" }, h("label", { text: "Algorithmus (COSE)" }), algorithm),
+      h("div", { class: "field" }, h("label", { text: "Sign-Counter" }), signCount),
+    ),
+    h("div", { class: "field" }, h("label", { text: "Transports (kommagetrennt, optional)" }), transports),
+    error,
+    h("div", { class: "modal-actions" },
+      h("button", { type: "button", text: "Abbrechen", onClick: closeModal }),
+      submit,
+    ),
+  );
+  openModal("Passkey hinzufügen", form);
 }
 
 function confirmDeleteItem(item) {
@@ -1540,7 +1915,15 @@ function buildInvitePanel() {
     if (invite.confirmed) {
       children.push(h("div", { class: "warning-box", text: "SAS bestätigt. Warte auf die Übernahme des Pairing-Bundles durch das neue Gerät…" }));
     } else {
+      const sasInput = h("input", {
+        type: "text",
+        inputMode: "numeric",
+        maxlength: 8,
+        placeholder: "8 Ziffern vom neuen Gerät",
+        autocomplete: "off",
+      });
       children.push(
+        h("div", { class: "field" }, h("label", { text: "SAS vom neuen Gerät" }), sasInput),
         h("div", { class: "row compact" },
           h("button", {
             class: "primary",
@@ -1550,7 +1933,7 @@ function buildInvitePanel() {
               state.inviteBusy = true;
               renderInvitePanelOnly();
               try {
-                const status = await invoke("confirm_invite", { sas: invite.pending.sas });
+                const status = await invoke("confirm_invite", { sas: sasInput.value.trim() });
                 state.status = status;
                 state.pairing = await invoke("get_pairing_state");
                 await refreshData();
@@ -1740,13 +2123,13 @@ function renderTransfersTab(screen) {
   const importFormat = h(
     "select",
     null,
-    h("option", { value: "bitwarden-json", text: "Bitwarden JSON (unverschlüsselt)" }),
+    h("option", { value: "bitwarden-json", text: "Bitwarden JSON (unverschlüsselt oder passwortgeschützt)" }),
     h("option", { value: "csv", text: "CSV (Chrome/Edge, LastPass, 1Password, generisch)" }),
     h("option", { value: "1pux", text: "1Password 1PUX" }),
     h("option", { value: "kdbx", text: "KeePass KDBX (Passwort/Keyfile)" }),
   );
   const keyfilePath = h("input", { type: "text", placeholder: "Optional: Keyfile für KDBX", readOnly: true });
-  const importPassword = h("input", { type: "password", placeholder: "Optional: KDBX-Passwort", autocomplete: "off" });
+  const importPassword = h("input", { type: "password", placeholder: "Passwort für KDBX / verschlüsseltes Bitwarden-JSON", autocomplete: "off" });
   const importResult = h("div");
   const importBtn = h("button", {
     class: "primary",
@@ -1772,7 +2155,7 @@ function renderTransfersTab(screen) {
             { class: "card flat" },
             h("h3", { text: "Importvorschau" }),
             h("p", {
-              text: `${preview.items_count} Einträge, ${preview.folders_count} Quellordner, ${preview.warnings.length} Warnung(en), ${preview.duplicate_hints} mögliche Dublette(n).`,
+              text: `${preview.items_count} Einträge, ${preview.folders_count} Quellordner, ${preview.attachments_count || 0} Anhänge, ${preview.warnings.length} Warnung(en), ${preview.duplicate_hints} mögliche Dublette(n).`,
             }),
             preview.sample_titles.length
               ? h("p", { class: "muted", text: `Beispiele: ${preview.sample_titles.join(", ")}` })
@@ -1812,7 +2195,7 @@ function renderTransfersTab(screen) {
                         { class: "card flat" },
                         h("h3", { text: "Import abgeschlossen" }),
                         h("p", {
-                          text: `${summary.imported} Einträge in den Ordner „${summary.folder_name}“ importiert.`,
+                          text: `${summary.imported} Einträge in den Ordner „${summary.folder_name}“ importiert${summary.attachments_imported ? ` (${summary.attachments_imported} Anhänge)` : ""}.`,
                         }),
                         summary.warnings.length
                           ? h(
@@ -1887,7 +2270,7 @@ function renderTransfersTab(screen) {
       ),
       h("div", { class: "row" },
         h("div", { class: "field" }, h("label", { text: "KDBX-Keyfile (optional)" }), h("div", { class: "row compact" }, keyfilePath, pickKeyfileBtn)),
-        h("div", { class: "field" }, h("label", { text: "KDBX-Passwort (optional)" }), importPassword),
+        h("div", { class: "field" }, h("label", { text: "Passwort (KDBX / verschlüsseltes Bitwarden-JSON)" }), importPassword),
       ),
       h("div", { class: "modal-actions" }, importBtn),
       importResult,

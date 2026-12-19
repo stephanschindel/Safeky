@@ -12,7 +12,8 @@
     "build:mac": "tauri build --target universal-apple-darwin",
     "build:mac:host": "tauri build",
     "build:win": "tauri build --bundles nsis",
-    "check:contrast": "node scripts/check-contrast.mjs"
+    "check:contrast": "node scripts/check-contrast.mjs",
+    "check:a11y": "node scripts/check-accessibility.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1"

@@ -5,9 +5,11 @@
 //! alive so that the tray agent can synchronize in the background and peers
 //! can reach this device at a stable endpoint id and listening address.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +18,8 @@ use safeky_crypto::kdf::Argon2Params;
 use safeky_crypto::random_array;
 use safeky_model::cbor::Value;
 use safeky_model::{
-    Folder, FolderId, Item, ItemId, ItemKind, LoginData, PasswordHistoryEntry, Totp,
+    AttachmentId, AttachmentRef, CardData, Folder, FolderId, IdentityData, Item, ItemId, ItemKind,
+    LoginData, Passkey, PasskeyTransport, PasswordHistoryEntry, Totp,
 };
 use safeky_p2p::{DeviceIdentity, DeviceStatus, P2pError, SyncNode};
 use safeky_p2p_iroh::{
@@ -30,6 +33,14 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+
+fn production_params() -> Argon2Params {
+    static PARAMS: OnceLock<Argon2Params> = OnceLock::new();
+    *PARAMS.get_or_init(Argon2Params::calibrated)
+}
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -204,19 +215,47 @@ fn atomic_write(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, bytes).map_err(|err| format!("{}: {err}", tmp.display()))?;
-    if path.exists() {
-        #[cfg(windows)]
-        fs::remove_file(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|err| format!("{}: {err}", tmp.display()))?;
+    // Restrict permissions before writing in case a stale temp file with wider
+    // permissions already existed (Unix).
+    restrict_file_permissions(&tmp)?;
+    file.write_all(bytes)
+        .map_err(|err| format!("{}: {err}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|err| format!("{}: {err}", tmp.display()))?;
+    drop(file);
+    // `fs::rename` replaces the destination atomically on Unix and Windows.
     fs::rename(&tmp, path).map_err(|err| format!("{}: {err}", path.display()))?;
     restrict_file_permissions(path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
 pub fn save_vault_file(path: &PathBuf, file: &VaultFile) -> Result<(), String> {
     let bytes = file.to_bytes().map_err(|err| err.to_string())?;
     atomic_write(path, &bytes)
+}
+
+fn persist_unlocked_file(path: &PathBuf, unlocked: &UnlockedVault) -> Result<(), String> {
+    let sealed = unlocked
+        .seal()
+        .map_err(|err| format!("Vault versiegeln: {err}"))?;
+    save_vault_file(path, &sealed)
 }
 
 fn load_vault_file(path: &PathBuf) -> Result<VaultFile, String> {
@@ -254,7 +293,7 @@ fn ensure_node(
     let keys = unlocked.sync_keys();
     if paths.db_path.exists() {
         let mut conn = open_db(&paths.db_path)?;
-        let node = SyncNode::load_sqlite(&mut conn, keys.root_key(), keys.vault_key())
+        let mut node = SyncNode::load_sqlite(&mut conn, keys.root_key(), keys.vault_key())
             .map_err(|err| format!("Sync-Store konnte nicht geladen werden: {err}"))?;
         if node.vault_id() != keys.vault_id().to_bytes() {
             return Err("Sync-Store gehört zu einem anderen Vault".into());
@@ -265,6 +304,19 @@ fn ensure_node(
                 keys.epoch(),
                 node.epoch()
             ));
+        }
+        // Seed folder metadata and attachment blobs that exist in the vault
+        // but not yet in an older sync store (schema migration).
+        for folder in unlocked.folders() {
+            if node.folder(&folder.id.to_bytes()).is_none() {
+                node.set_folder(folder).map_err(|err| err.to_string())?;
+            }
+        }
+        for (id, bytes) in unlocked.attachments() {
+            if node.attachment(&id.to_bytes()).is_none() {
+                node.set_attachment(id.to_bytes(), bytes.to_vec())
+                    .map_err(|err| err.to_string())?;
+            }
         }
         return Ok(node);
     }
@@ -280,6 +332,13 @@ fn ensure_node(
     .map_err(|err| err.to_string())?;
     for item in unlocked.items() {
         node.set_item(item).map_err(|err| err.to_string())?;
+    }
+    for folder in unlocked.folders() {
+        node.set_folder(folder).map_err(|err| err.to_string())?;
+    }
+    for (id, bytes) in unlocked.attachments() {
+        node.set_attachment(id.to_bytes(), bytes.to_vec())
+            .map_err(|err| err.to_string())?;
     }
     let mut conn = open_db(&paths.db_path)?;
     node.save_sqlite(&mut conn).map_err(|err| err.to_string())?;
@@ -434,6 +493,8 @@ pub struct CustomFieldView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PasskeyView {
+    pub index: usize,
+    pub credential_id: String,
     pub rp_id: String,
     pub username: String,
     pub algorithm: i64,
@@ -443,6 +504,7 @@ pub struct PasskeyView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AttachmentView {
+    pub id: String,
     pub name: String,
     pub size_bytes: u64,
     pub media_type: String,
@@ -471,7 +533,7 @@ pub struct IdentityView {
     pub country: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ItemDetail {
     pub id: String,
     pub title: String,
@@ -494,10 +556,34 @@ pub struct ItemDetail {
     pub updated_at: u64,
 }
 
+impl std::fmt::Debug for ItemDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ItemDetail")
+            .field("id", &self.id)
+            .field("title", &"[REDACTED]")
+            .field("kind", &self.kind)
+            .field("has_username", &!self.username.is_empty())
+            .field("has_password", &!self.password.is_empty())
+            .field("has_totp", &!self.totp_uri.is_empty())
+            .field("notes", &"[REDACTED]")
+            .field("favorite", &self.favorite)
+            .field("folder_id", &self.folder_id)
+            .field("password_history", &self.password_history.len())
+            .field("custom_fields", &self.custom_fields.len())
+            .field("passkeys", &self.passkeys.len())
+            .field("attachments", &self.attachments.len())
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FolderInfo {
     pub id: String,
     pub name: String,
+    pub parent_id: String,
+    pub item_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -603,6 +689,7 @@ pub struct ImportPreview {
     pub format: String,
     pub items_count: usize,
     pub folders_count: usize,
+    pub attachments_count: usize,
     pub warnings: Vec<String>,
     pub duplicate_hints: usize,
     pub sample_titles: Vec<String>,
@@ -611,6 +698,7 @@ pub struct ImportPreview {
 #[derive(Clone, Debug, Serialize)]
 pub struct ImportSummary {
     pub imported: usize,
+    pub attachments_imported: usize,
     pub warnings: Vec<String>,
     pub folder_name: String,
     pub status: AppStatus,
@@ -655,6 +743,28 @@ fn item_summary(item: &Item) -> ItemSummary {
     }
 }
 
+fn guess_media_type(name: &str) -> Option<String> {
+    let extension = name.rsplit('.').next()?.to_ascii_lowercase();
+    let media = match extension.as_str() {
+        "txt" | "md" | "log" | "csv" => "text/plain",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => return None,
+    };
+    Some(media.to_owned())
+}
+
 fn transport_label(transport: &safeky_model::PasskeyTransport) -> String {
     match transport {
         safeky_model::PasskeyTransport::Usb => "usb",
@@ -696,7 +806,10 @@ fn item_detail(item: &Item) -> ItemDetail {
             passkeys = login
                 .passkeys
                 .iter()
-                .map(|passkey| PasskeyView {
+                .enumerate()
+                .map(|(index, passkey)| PasskeyView {
+                    index,
+                    credential_id: hex_encode(&passkey.credential_id),
                     rp_id: passkey.rp_id.clone(),
                     username: passkey.username.clone().unwrap_or_default(),
                     algorithm: passkey.algorithm,
@@ -743,6 +856,7 @@ fn item_detail(item: &Item) -> ItemDetail {
         .attachments
         .iter()
         .map(|attachment| AttachmentView {
+            id: hex_encode(attachment.id.as_bytes()),
             name: attachment.name.clone(),
             size_bytes: attachment.size_bytes,
             media_type: attachment.media_type.clone().unwrap_or_default(),
@@ -779,9 +893,10 @@ fn value_to_display(value: &Value) -> String {
         Value::Null => "(nicht gesetzt)".to_owned(),
         Value::Bool(value) => value.to_string(),
         Value::Int(value) => value.to_string(),
-        Value::Text(value) => value.clone(),
-        Value::Bytes(bytes) => format!("[{} Bytes] {}", bytes.len(), hex_encode(bytes)),
-        Value::Array(_) | Value::Map(_) => format!("{value:?}"),
+        Value::Text(_) => "[Text redacted]".to_owned(),
+        Value::Bytes(bytes) => format!("[{} Bytes]", bytes.len()),
+        Value::Array(values) => format!("[{} Einträge]", values.len()),
+        Value::Map(entries) => format!("[Objekt mit {} Feldern]", entries.len()),
     }
 }
 
@@ -928,7 +1043,7 @@ fn conflicts_from_node(node: &SyncNode) -> Vec<ConflictSummary> {
             .item_model(&id)
             .ok()
             .flatten()
-            .map(|item| item.title)
+            .map(|item| item.title.clone())
             .unwrap_or_else(|| hex_encode(&id));
         let lifecycle_conflict = conflicts.iter().any(|name| name == "lifecycle");
         let mut fields = Vec::new();
@@ -975,8 +1090,37 @@ async fn conflicts_for_session(session: &Session) -> Result<Vec<ConflictSummary>
     Ok(conflicts)
 }
 
+fn sanitize_folder_tree(mut folders: Vec<Folder>) -> Vec<Folder> {
+    let ids: BTreeSet<FolderId> = folders.iter().map(|folder| folder.id).collect();
+    for folder in &mut folders {
+        if let Some(parent) = folder.parent_id
+            && !ids.contains(&parent)
+        {
+            folder.parent_id = None;
+        }
+    }
+    // Break any cycle introduced by concurrent re-parenting.
+    for index in 0..folders.len() {
+        let mut seen = BTreeSet::new();
+        let mut current = Some(folders[index].id);
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                if folders[index].id == id {
+                    folders[index].parent_id = None;
+                }
+                break;
+            }
+            current = folders
+                .iter()
+                .find(|folder| folder.id == id)
+                .and_then(|folder| folder.parent_id);
+        }
+    }
+    folders
+}
+
 async fn reconcile_vault_from_session(session: &mut Session) -> Result<(), String> {
-    let resolved = session
+    let (resolved, folders, attachments) = session
         .iroh
         .with_node(|node| {
             let mut out = Vec::new();
@@ -987,10 +1131,31 @@ async fn reconcile_vault_from_session(session: &mut Session) -> Result<(), Strin
                 }
                 out.push((id, node.item_model(&id)?));
             }
-            Ok(out)
+            let mut folders = Vec::new();
+            for id in node.folder_ids().copied().collect::<Vec<_>>() {
+                if !node.folder_conflicts(&id)?.is_empty() {
+                    continue;
+                }
+                if let Some(folder) = node.folder_model(&id)? {
+                    folders.push(folder);
+                }
+            }
+            let mut attachments = Vec::new();
+            for id in node.attachment_ids().copied().collect::<Vec<_>>() {
+                let bytes = node
+                    .attachment(&id)
+                    .ok_or_else(|| P2pError::Format("attachment disappeared".into()))?
+                    .to_vec();
+                attachments.push((AttachmentId::from_bytes(id), bytes));
+            }
+            Ok((out, folders, attachments))
         })
         .await
         .map_err(|err| format!("Sync-Zustand lesen: {err}"))?;
+    session
+        .unlocked
+        .replace_folders(sanitize_folder_tree(folders))
+        .map_err(|err| format!("Ordner aktualisieren: {err}"))?;
     for (id, item) in resolved {
         let item_id = ItemId::from_bytes(id);
         match item {
@@ -1012,6 +1177,10 @@ async fn reconcile_vault_from_session(session: &mut Session) -> Result<(), Strin
             }
         }
     }
+    session
+        .unlocked
+        .replace_attachments(attachments)
+        .map_err(|err| format!("Anhänge aktualisieren: {err}"))?;
     Ok(())
 }
 
@@ -1136,7 +1305,7 @@ impl AppState {
         }
         let mut settings = load_settings(&self.paths)?;
         let (file, recovery) =
-            VaultFile::create(passphrase.as_bytes(), vault_name, Argon2Params::default())
+            VaultFile::create(passphrase.as_bytes(), vault_name, production_params())
                 .map_err(|err| format!("Vault erstellen: {err}"))?;
         save_vault_file(&self.paths.vault_path, &file)?;
         let unlocked = file
@@ -1174,10 +1343,23 @@ impl AppState {
             }
         }
         let file = load_vault_file(&self.paths.vault_path)?;
-        let unlocked = file.unlock(passphrase.as_bytes()).map_err(|_| {
+        let mut unlocked = file.unlock(passphrase.as_bytes()).map_err(|_| {
             "Vault konnte nicht entsperrt werden (falsche Passphrase oder Datei beschädigt)."
                 .to_owned()
         })?;
+        // Transparently re-wrap vaults that use weaker KDF parameters than the
+        // calibrated production baseline.
+        let target = production_params();
+        let current = unlocked.kdf_params();
+        if current.m_cost_kib < target.m_cost_kib
+            || current.t_cost < target.t_cost
+            || current.p_cost < target.p_cost
+        {
+            unlocked
+                .change_passphrase(passphrase.as_bytes(), target)
+                .map_err(|err| format!("Vault-KDF aktualisieren: {err}"))?;
+            persist_unlocked_file(&self.paths.vault_path, &unlocked)?;
+        }
         let settings = load_settings(&self.paths)?;
         let session = self
             .open_session(
@@ -1434,22 +1616,547 @@ impl AppState {
         Ok(item_detail(&updated))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_card(
+        &self,
+        title: &str,
+        cardholder_name: &str,
+        number: &str,
+        expiry_month: u32,
+        expiry_year: u32,
+        cvv: &str,
+        brand: &str,
+        notes: &str,
+        folder_id: &str,
+    ) -> Result<ItemDetail, String> {
+        let title = validate_title(title)?;
+        let expiry_month =
+            u8::try_from(expiry_month).map_err(|_| "Ungültiger Ablaufmonat".to_owned())?;
+        let expiry_year =
+            u16::try_from(expiry_year).map_err(|_| "Ungültiges Ablaufjahr".to_owned())?;
+        if number.trim().is_empty() {
+            return Err("Kartennummer darf nicht leer sein".into());
+        }
+        let now = now_secs();
+        let id = ItemId::from_bytes(random_array::<16>().map_err(|err| err.to_string())?);
+        let brand = brand.trim();
+        let mut item = build_item(
+            id,
+            title,
+            String::new(),
+            String::new(),
+            String::new(),
+            notes.to_owned(),
+            ItemKind::Card(CardData {
+                cardholder_name: cardholder_name.trim().to_owned(),
+                number: number.trim().to_owned(),
+                expiry_month,
+                expiry_year,
+                cvv: cvv.trim().to_owned(),
+                brand: if brand.is_empty() {
+                    None
+                } else {
+                    Some(brand.to_owned())
+                },
+            }),
+            now,
+        );
+        self.mutate_item(|unlocked| {
+            item.folder_id = resolve_folder(unlocked, folder_id)?;
+            item.validate().map_err(|err| err.to_string())?;
+            unlocked.add_item(item).map_err(|err| err.to_string())?;
+            Ok(id)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_card(
+        &self,
+        id: &str,
+        title: &str,
+        cardholder_name: &str,
+        number: &str,
+        expiry_month: u32,
+        expiry_year: u32,
+        cvv: &str,
+        brand: &str,
+        notes: &str,
+        folder_id: &str,
+    ) -> Result<ItemDetail, String> {
+        let id = ItemId::from_bytes(hex_decode_16(id)?);
+        let title = validate_title(title)?;
+        let expiry_month =
+            u8::try_from(expiry_month).map_err(|_| "Ungültiger Ablaufmonat".to_owned())?;
+        let expiry_year =
+            u16::try_from(expiry_year).map_err(|_| "Ungültiges Ablaufjahr".to_owned())?;
+        if number.trim().is_empty() {
+            return Err("Kartennummer darf nicht leer sein".into());
+        }
+        let brand = brand.trim();
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let folder = resolve_folder(&session.unlocked, folder_id)?;
+        let current = session
+            .unlocked
+            .get_item(&id)
+            .ok_or("Eintrag nicht gefunden")?
+            .clone();
+        if !matches!(current.kind, ItemKind::Card(_)) {
+            return Err("Eintrag ist keine Karte".into());
+        }
+        let mut updated = current;
+        updated.title = title;
+        updated.notes = notes.to_owned();
+        updated.folder_id = folder;
+        updated.updated_at = now_secs();
+        updated.kind = ItemKind::Card(CardData {
+            cardholder_name: cardholder_name.trim().to_owned(),
+            number: number.trim().to_owned(),
+            expiry_month,
+            expiry_year,
+            cvv: cvv.trim().to_owned(),
+            brand: if brand.is_empty() {
+                None
+            } else {
+                Some(brand.to_owned())
+            },
+        });
+        updated.validate().map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .update_item(updated.clone())
+            .map_err(|err| err.to_string())?;
+        session
+            .iroh
+            .with_node(|node| node.set_item(&updated))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(item_detail(&updated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_identity(
+        &self,
+        title: &str,
+        first_name: &str,
+        last_name: &str,
+        email: &str,
+        phone: &str,
+        address_line1: &str,
+        address_line2: &str,
+        city: &str,
+        postal_code: &str,
+        country: &str,
+        notes: &str,
+        folder_id: &str,
+    ) -> Result<ItemDetail, String> {
+        let title = validate_title(title)?;
+        let now = now_secs();
+        let id = ItemId::from_bytes(random_array::<16>().map_err(|err| err.to_string())?);
+        let identity = IdentityData {
+            first_name: first_name.trim().to_owned(),
+            last_name: last_name.trim().to_owned(),
+            email: email.trim().to_owned(),
+            phone: phone.trim().to_owned(),
+            address_line1: address_line1.trim().to_owned(),
+            address_line2: if address_line2.trim().is_empty() {
+                None
+            } else {
+                Some(address_line2.trim().to_owned())
+            },
+            city: city.trim().to_owned(),
+            postal_code: postal_code.trim().to_owned(),
+            country: country.trim().to_owned(),
+        };
+        let mut item = build_item(
+            id,
+            title,
+            String::new(),
+            String::new(),
+            String::new(),
+            notes.to_owned(),
+            ItemKind::Identity(identity),
+            now,
+        );
+        self.mutate_item(|unlocked| {
+            item.folder_id = resolve_folder(unlocked, folder_id)?;
+            item.validate().map_err(|err| err.to_string())?;
+            unlocked.add_item(item).map_err(|err| err.to_string())?;
+            Ok(id)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_identity(
+        &self,
+        id: &str,
+        title: &str,
+        first_name: &str,
+        last_name: &str,
+        email: &str,
+        phone: &str,
+        address_line1: &str,
+        address_line2: &str,
+        city: &str,
+        postal_code: &str,
+        country: &str,
+        notes: &str,
+        folder_id: &str,
+    ) -> Result<ItemDetail, String> {
+        let id = ItemId::from_bytes(hex_decode_16(id)?);
+        let title = validate_title(title)?;
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let folder = resolve_folder(&session.unlocked, folder_id)?;
+        let current = session
+            .unlocked
+            .get_item(&id)
+            .ok_or("Eintrag nicht gefunden")?
+            .clone();
+        if !matches!(current.kind, ItemKind::Identity(_)) {
+            return Err("Eintrag ist keine Identität".into());
+        }
+        let mut updated = current;
+        updated.title = title;
+        updated.notes = notes.to_owned();
+        updated.folder_id = folder;
+        updated.updated_at = now_secs();
+        updated.kind = ItemKind::Identity(IdentityData {
+            first_name: first_name.trim().to_owned(),
+            last_name: last_name.trim().to_owned(),
+            email: email.trim().to_owned(),
+            phone: phone.trim().to_owned(),
+            address_line1: address_line1.trim().to_owned(),
+            address_line2: if address_line2.trim().is_empty() {
+                None
+            } else {
+                Some(address_line2.trim().to_owned())
+            },
+            city: city.trim().to_owned(),
+            postal_code: postal_code.trim().to_owned(),
+            country: country.trim().to_owned(),
+        });
+        updated.validate().map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .update_item(updated.clone())
+            .map_err(|err| err.to_string())?;
+        session
+            .iroh
+            .with_node(|node| node.set_item(&updated))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(item_detail(&updated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_passkey(
+        &self,
+        item_id: &str,
+        rp_id: &str,
+        username: &str,
+        credential_id_hex: &str,
+        private_key_hex: &str,
+        user_handle_hex: &str,
+        algorithm: i64,
+        sign_count: u32,
+        transports: &str,
+    ) -> Result<ItemDetail, String> {
+        let item_id = ItemId::from_bytes(hex_decode_16(item_id)?);
+        let rp_id = rp_id.trim();
+        if rp_id.is_empty() {
+            return Err("Relying-Party-ID darf nicht leer sein".into());
+        }
+        let credential_id = hex_decode(credential_id_hex)?;
+        if credential_id.is_empty() {
+            return Err("Credential-ID darf nicht leer sein".into());
+        }
+        let private_key = hex_decode(private_key_hex)?;
+        if private_key.is_empty() {
+            return Err("Private Key darf nicht leer sein".into());
+        }
+        let user_handle = {
+            let raw = user_handle_hex.trim();
+            if raw.is_empty() {
+                None
+            } else {
+                Some(hex_decode(raw)?)
+            }
+        };
+        let mut transports_parsed = Vec::new();
+        for raw in transports.split([',', ' ', ';']) {
+            let name = raw.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            let transport = match name.as_str() {
+                "usb" => PasskeyTransport::Usb,
+                "nfc" => PasskeyTransport::Nfc,
+                "ble" => PasskeyTransport::Ble,
+                "internal" => PasskeyTransport::Internal,
+                "hybrid" => PasskeyTransport::Hybrid,
+                other => return Err(format!("Unbekannter Passkey-Transport {other:?}")),
+            };
+            if !transports_parsed.contains(&transport) {
+                transports_parsed.push(transport);
+            }
+        }
+        let passkey = Passkey {
+            credential_id,
+            rp_id: rp_id.to_owned(),
+            user_handle,
+            username: if username.trim().is_empty() {
+                None
+            } else {
+                Some(username.trim().to_owned())
+            },
+            user_display_name: None,
+            private_key,
+            algorithm,
+            sign_count,
+            transports: transports_parsed,
+            aaguid: None,
+            backup_eligible: false,
+            backup_state: false,
+            created_at: Some(now_secs()),
+        };
+        passkey.validate().map_err(|err| err.to_string())?;
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let current = session
+            .unlocked
+            .get_item(&item_id)
+            .ok_or("Eintrag nicht gefunden")?
+            .clone();
+        let mut updated = current;
+        let ItemKind::Login(login) = &mut updated.kind else {
+            return Err("Passkeys können nur bei Logins gespeichert werden".into());
+        };
+        login.passkeys.push(passkey);
+        updated.updated_at = now_secs();
+        updated.validate().map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .update_item(updated.clone())
+            .map_err(|err| err.to_string())?;
+        session
+            .iroh
+            .with_node(|node| node.set_item(&updated))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(item_detail(&updated))
+    }
+
+    pub async fn remove_passkey(&self, item_id: &str, index: usize) -> Result<ItemDetail, String> {
+        let item_id = ItemId::from_bytes(hex_decode_16(item_id)?);
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let current = session
+            .unlocked
+            .get_item(&item_id)
+            .ok_or("Eintrag nicht gefunden")?
+            .clone();
+        let mut updated = current;
+        let ItemKind::Login(login) = &mut updated.kind else {
+            return Err("Passkeys können nur bei Logins gespeichert werden".into());
+        };
+        if index >= login.passkeys.len() {
+            return Err("Passkey nicht gefunden".into());
+        }
+        login.passkeys.remove(index);
+        updated.updated_at = now_secs();
+        updated.validate().map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .update_item(updated.clone())
+            .map_err(|err| err.to_string())?;
+        session
+            .iroh
+            .with_node(|node| node.set_item(&updated))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(item_detail(&updated))
+    }
+
+    pub async fn add_attachment(
+        &self,
+        item_id: &str,
+        source_path: &str,
+    ) -> Result<ItemDetail, String> {
+        let item_id = ItemId::from_bytes(hex_decode_16(item_id)?);
+        let path = PathBuf::from(source_path);
+        let metadata = fs::metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if !metadata.is_file() {
+            return Err("Anhang muss eine Datei sein".into());
+        }
+        if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+            return Err("Anhang ist zu groß (max. 16 MiB pro Datei)".into());
+        }
+        let bytes = fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err("Anhang ist zu groß (max. 16 MiB pro Datei)".into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .trim()
+            .to_owned();
+        if name.is_empty() || name.len() > 1024 {
+            return Err("Dateiname ist ungültig (max. 1024 Bytes)".into());
+        }
+        let media_type = guess_media_type(&name);
+        let attachment_id =
+            AttachmentId::from_bytes(random_array::<16>().map_err(|err| err.to_string())?);
+        let reference = AttachmentRef {
+            id: attachment_id,
+            name,
+            size_bytes: bytes.len() as u64,
+            media_type,
+        };
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let existing_total: usize = session
+            .unlocked
+            .attachments()
+            .map(|(_, blob)| blob.len())
+            .sum();
+        if existing_total.saturating_add(bytes.len()) > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err(
+                "Gesamtanhangsgröße überschreitet 64 MiB; bitte zuerst Anhänge entfernen.".into(),
+            );
+        }
+        let current = session
+            .unlocked
+            .get_item(&item_id)
+            .ok_or("Eintrag nicht gefunden")?
+            .clone();
+        let mut updated = current;
+        updated.attachments.push(reference);
+        updated.updated_at = now_secs();
+        updated.validate().map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .update_item(updated.clone())
+            .map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .put_attachment(attachment_id, bytes.clone());
+        let item_for_node = updated.clone();
+        session
+            .iroh
+            .with_node(move |node| {
+                node.set_attachment(attachment_id.to_bytes(), bytes)?;
+                node.set_item(&item_for_node)
+            })
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(item_detail(&updated))
+    }
+
+    pub async fn remove_attachment(
+        &self,
+        item_id: &str,
+        attachment_id: &str,
+    ) -> Result<ItemDetail, String> {
+        let item_id = ItemId::from_bytes(hex_decode_16(item_id)?);
+        let attachment_id = AttachmentId::from_bytes(hex_decode_16(attachment_id)?);
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let current = session
+            .unlocked
+            .get_item(&item_id)
+            .ok_or("Eintrag nicht gefunden")?
+            .clone();
+        let mut updated = current;
+        let before = updated.attachments.len();
+        updated
+            .attachments
+            .retain(|attachment| attachment.id != attachment_id);
+        if updated.attachments.len() == before {
+            return Err("Anhang nicht gefunden".into());
+        }
+        updated.updated_at = now_secs();
+        updated.validate().map_err(|err| err.to_string())?;
+        session
+            .unlocked
+            .update_item(updated.clone())
+            .map_err(|err| err.to_string())?;
+        session.unlocked.remove_attachment(&attachment_id);
+        session
+            .iroh
+            .with_node(|node| {
+                node.remove_attachment(&attachment_id.to_bytes());
+                node.set_item(&updated)
+            })
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(item_detail(&updated))
+    }
+
+    pub async fn download_attachment(
+        &self,
+        item_id: &str,
+        attachment_id: &str,
+        target_path: &str,
+    ) -> Result<u64, String> {
+        let item_id = ItemId::from_bytes(hex_decode_16(item_id)?);
+        let attachment_id = AttachmentId::from_bytes(hex_decode_16(attachment_id)?);
+        let inner = self.inner.lock().await;
+        let session = inner.session.as_ref().ok_or("Vault ist gesperrt")?;
+        let item = session
+            .unlocked
+            .get_item(&item_id)
+            .ok_or("Eintrag nicht gefunden")?;
+        if !item
+            .attachments
+            .iter()
+            .any(|attachment| attachment.id == attachment_id)
+        {
+            return Err("Anhang nicht gefunden".into());
+        }
+        let bytes = session
+            .unlocked
+            .attachment(&attachment_id)
+            .ok_or("Anhang ist lokal nicht gespeichert (bitte synchronisieren)")?;
+        let target = PathBuf::from(target_path);
+        atomic_write(&target, bytes)?;
+        Ok(bytes.len() as u64)
+    }
+
     pub async fn list_folders(&self) -> Result<Vec<FolderInfo>, String> {
         let inner = self.inner.lock().await;
         let session = inner.session.as_ref().ok_or("Vault ist gesperrt")?;
+        let items: Vec<&Item> = session.unlocked.items().collect();
         let mut folders: Vec<FolderInfo> = session
             .unlocked
             .folders()
             .map(|folder| FolderInfo {
                 id: hex_encode(folder.id.as_bytes()),
                 name: folder.name.clone(),
+                parent_id: folder
+                    .parent_id
+                    .map(|id| hex_encode(id.as_bytes()))
+                    .unwrap_or_default(),
+                item_count: items
+                    .iter()
+                    .filter(|item| item.folder_id == Some(folder.id))
+                    .count(),
             })
             .collect();
         folders.sort_by_key(|folder| folder.name.to_lowercase());
         Ok(folders)
     }
 
-    pub async fn add_folder(&self, name: &str) -> Result<FolderInfo, String> {
+    pub async fn add_folder(&self, name: &str, parent_id: &str) -> Result<FolderInfo, String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("Ordnername darf nicht leer sein".into());
@@ -1459,20 +2166,132 @@ impl AppState {
         }
         let mut inner = self.inner.lock().await;
         let session = Self::require_session_mut(&mut inner)?;
+        let parent = resolve_folder(&session.unlocked, parent_id)?;
         let folder = Folder {
             id: FolderId::from_bytes(random_array::<16>().map_err(|e| e.to_string())?),
             name: name.to_owned(),
-            parent_id: None,
+            parent_id: parent,
         };
         session
             .unlocked
             .add_folder(folder.clone())
             .map_err(|err| err.to_string())?;
+        session
+            .iroh
+            .with_node(|node| node.set_folder(&folder))
+            .await
+            .map_err(p2p_err)?;
         persist_session(&self.paths, session).await?;
         Ok(FolderInfo {
             id: hex_encode(folder.id.as_bytes()),
             name: folder.name,
+            parent_id: folder
+                .parent_id
+                .map(|id| hex_encode(id.as_bytes()))
+                .unwrap_or_default(),
+            item_count: 0,
         })
+    }
+
+    pub async fn update_folder(
+        &self,
+        id: &str,
+        name: &str,
+        parent_id: &str,
+    ) -> Result<FolderInfo, String> {
+        let id = FolderId::from_bytes(hex_decode_16(id)?);
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Ordnername darf nicht leer sein".into());
+        }
+        if name.len() > 1024 {
+            return Err("Ordnername ist zu lang".into());
+        }
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner)?;
+        let parent = resolve_folder(&session.unlocked, parent_id)?;
+        let existing = session
+            .unlocked
+            .get_folder(&id)
+            .cloned()
+            .ok_or("Ordner nicht gefunden")?;
+        let folder = Folder {
+            id,
+            name: name.to_owned(),
+            parent_id: parent,
+        };
+        session
+            .unlocked
+            .update_folder(folder.clone())
+            .map_err(|err| err.to_string())?;
+        session
+            .iroh
+            .with_node(|node| node.set_folder(&folder))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        let item_count = session
+            .unlocked
+            .items()
+            .filter(|item| item.folder_id == Some(existing.id))
+            .count();
+        Ok(FolderInfo {
+            id: hex_encode(folder.id.as_bytes()),
+            name: folder.name,
+            parent_id: folder
+                .parent_id
+                .map(|id| hex_encode(id.as_bytes()))
+                .unwrap_or_default(),
+            item_count,
+        })
+    }
+
+    pub async fn delete_folder(&self, id: &str) -> Result<AppStatus, String> {
+        let id = FolderId::from_bytes(hex_decode_16(id)?);
+        {
+            let mut inner = self.inner.lock().await;
+            let session = Self::require_session_mut(&mut inner)?;
+            if session
+                .unlocked
+                .folders()
+                .any(|folder| folder.parent_id == Some(id))
+            {
+                return Err(
+                    "Ordner enthält noch Unterordner; bitte zuerst verschieben oder löschen."
+                        .into(),
+                );
+            }
+            let mut updated_items = Vec::new();
+            for item in session.unlocked.items().cloned().collect::<Vec<_>>() {
+                if item.folder_id == Some(id) {
+                    let mut changed = item;
+                    changed.folder_id = None;
+                    changed.updated_at = now_secs();
+                    changed.validate().map_err(|err| err.to_string())?;
+                    session
+                        .unlocked
+                        .update_item(changed.clone())
+                        .map_err(|err| err.to_string())?;
+                    updated_items.push(changed);
+                }
+            }
+            session
+                .unlocked
+                .remove_folder(&id)
+                .map_err(|err| err.to_string())?;
+            session
+                .iroh
+                .with_node(move |node| {
+                    for item in &updated_items {
+                        node.set_item(item)?;
+                    }
+                    node.delete_folder(&id.to_bytes())
+                })
+                .await
+                .map_err(p2p_err)?;
+            persist_session(&self.paths, session).await?;
+        }
+        self.build_status().await
     }
 
     pub async fn totp_now(&self, id: &str) -> Result<TotpView, String> {
@@ -1630,7 +2449,7 @@ impl AppState {
                     new_vault,
                     passphrase.as_bytes(),
                     &recovery,
-                    Argon2Params::default(),
+                    production_params(),
                 )
                 .map_err(|err| err.to_string())?;
             persist_session(&self.paths, session).await?;
@@ -1921,22 +2740,47 @@ impl AppState {
         })
     }
 
-    pub async fn join_confirm(&self) -> Result<JoinFinishResult, String> {
+    pub async fn join_confirm(&self, sas: &str) -> Result<JoinFinishResult, String> {
         let mut flow = {
             let mut inner = self.inner.lock().await;
             inner.join.take().ok_or("Kein Pairing-Join aktiv.")?
         };
         let pending = flow.pending.take().ok_or("Pairing-Join ist nicht bereit")?;
+        if sas.trim() != pending.sas() {
+            flow.pending = Some(pending);
+            let mut inner = self.inner.lock().await;
+            inner.join = Some(flow);
+            return Err(
+                "SAS stimmt nicht überein. Bitte die 8 Ziffern vom Bestandsgerät eingeben.".into(),
+            );
+        }
         let joined = pending
             .finish_waiting(Duration::from_secs(120))
             .await
             .map_err(|err| format!("Pairing konnte nicht abgeschlossen werden: {err}"))?;
-        let items = joined
+        let (items, folders, attachments) = joined
             .node
-            .with_node(|node| node.resolved_items())
+            .with_node(|node| {
+                let mut folders = Vec::new();
+                for id in node.folder_ids().copied().collect::<Vec<_>>() {
+                    if !node.folder_conflicts(&id)?.is_empty() {
+                        continue;
+                    }
+                    if let Some(folder) = node.folder_model(&id)? {
+                        folders.push(folder);
+                    }
+                }
+                let mut attachments = Vec::new();
+                for id in node.attachment_ids().copied().collect::<Vec<_>>() {
+                    if let Some(bytes) = node.attachment(&id) {
+                        attachments.push((AttachmentId::from_bytes(id), bytes.to_vec()));
+                    }
+                }
+                Ok((node.resolved_items()?, folders, attachments))
+            })
             .await
             .map_err(|err| format!("Snapshot konnte nicht gelesen werden: {err}"))?;
-        let (file, recovery) = VaultFile::from_paired(
+        let (file, recovery) = VaultFile::from_paired_with_attachments(
             flow.passphrase.as_bytes(),
             &flow.vault_name,
             VaultId::from_bytes(joined.material.vault_id),
@@ -1944,10 +2788,21 @@ impl AppState {
             joined.material.root_key.clone(),
             joined.material.vault_key.clone(),
             items,
-            Argon2Params::default(),
+            attachments,
+            production_params(),
         )
         .map_err(|err| format!("Lokalen Vault erstellen: {err}"))?;
         save_vault_file(&self.paths.vault_path, &file)?;
+        // Folders are stored in vault metadata rather than passed to
+        // `from_paired_with_attachments`; apply them to the unlocked vault
+        // immediately after verifying the fresh container.
+        let mut unlocked = file
+            .unlock(flow.passphrase.as_bytes())
+            .map_err(|err| format!("Neuen Vault entsperren: {err}"))?;
+        unlocked
+            .replace_folders(sanitize_folder_tree(folders))
+            .map_err(|err| format!("Ordner übernehmen: {err}"))?;
+        persist_unlocked_file(&self.paths.vault_path, &unlocked)?;
         {
             let mut conn = open_db(&self.paths.db_path)?;
             joined
@@ -1956,9 +2811,6 @@ impl AppState {
                 .await
                 .map_err(|err| format!("Sync-Store speichern: {err}"))?;
         }
-        let unlocked = file
-            .unlock(flow.passphrase.as_bytes())
-            .map_err(|err| format!("Neuen Vault entsperren: {err}"))?;
         let mut settings = load_settings(&self.paths)?;
         settings.device_name = flow.device_name.clone();
         settings
@@ -2118,6 +2970,13 @@ impl AppState {
                 for item in backup_unlocked.items() {
                     node.set_item(item).map_err(|err| err.to_string())?;
                 }
+                for folder in backup_unlocked.folders() {
+                    node.set_folder(folder).map_err(|err| err.to_string())?;
+                }
+                for (id, bytes) in backup_unlocked.attachments() {
+                    node.set_attachment(id.to_bytes(), bytes.to_vec())
+                        .map_err(|err| err.to_string())?;
+                }
                 let mut conn = open_db(&self.paths.db_path)?;
                 node.save_sqlite(&mut conn).map_err(|err| err.to_string())?;
                 node
@@ -2158,6 +3017,7 @@ impl AppState {
             let mut inner = self.inner.lock().await;
             let session = Self::require_session_mut(&mut inner)?;
             let mut warnings = Vec::new();
+            let mut added_folders: Vec<Folder> = Vec::new();
             let mut pending_folders: Vec<Folder> = backup.folders().cloned().collect();
             while !pending_folders.is_empty() {
                 let mut progress = false;
@@ -2174,8 +3034,11 @@ impl AppState {
                         .parent_id
                         .is_none_or(|parent| session.unlocked.folders().any(|f| f.id == parent));
                     if parent_exists {
-                        match session.unlocked.add_folder(folder) {
-                            Ok(()) => progress = true,
+                        match session.unlocked.add_folder(folder.clone()) {
+                            Ok(()) => {
+                                added_folders.push(folder);
+                                progress = true;
+                            }
                             Err(err) => warnings.push(format!("Ordner übersprungen: {err}")),
                         }
                     } else {
@@ -2186,11 +3049,14 @@ impl AppState {
                     for folder in next {
                         let mut flattened = folder;
                         flattened.parent_id = None;
-                        match session.unlocked.add_folder(flattened) {
-                            Ok(()) => warnings.push(
-                                "Ordner ohne auflösbaren Elternordner wurde flach übernommen."
-                                    .to_owned(),
-                            ),
+                        match session.unlocked.add_folder(flattened.clone()) {
+                            Ok(()) => {
+                                added_folders.push(flattened);
+                                warnings.push(
+                                    "Ordner ohne auflösbaren Elternordner wurde flach übernommen."
+                                        .to_owned(),
+                                );
+                            }
                             Err(err) => warnings.push(format!("Ordner übersprungen: {err}")),
                         }
                     }
@@ -2229,10 +3095,41 @@ impl AppState {
                     }
                 }
             }
-            if !to_push.is_empty() {
+            let mut attachment_blobs: Vec<(AttachmentId, Vec<u8>)> = Vec::new();
+            for item in session.unlocked.items().cloned().collect::<Vec<_>>() {
+                for reference in &item.attachments {
+                    let Some(bytes) = backup.attachment(&reference.id) else {
+                        warnings.push(format!(
+                            "Anhang „{}“ fehlt im Backup und wurde übersprungen.",
+                            reference.name
+                        ));
+                        continue;
+                    };
+                    match session.unlocked.attachment(&reference.id) {
+                        None => {
+                            session
+                                .unlocked
+                                .put_attachment(reference.id, bytes.to_vec());
+                            attachment_blobs.push((reference.id, bytes.to_vec()));
+                        }
+                        Some(existing) if existing != bytes => warnings.push(format!(
+                            "Anhang „{}“ unterscheidet sich vom lokalen Anhang; lokal behalten.",
+                            reference.name
+                        )),
+                        Some(_) => {}
+                    }
+                }
+            }
+            if !to_push.is_empty() || !added_folders.is_empty() || !attachment_blobs.is_empty() {
                 session
                     .iroh
                     .with_node(move |node| {
+                        for folder in &added_folders {
+                            node.set_folder(folder)?;
+                        }
+                        for (id, bytes) in &attachment_blobs {
+                            node.set_attachment(id.to_bytes(), bytes.to_vec())?;
+                        }
                         for item in &to_push {
                             node.set_item(item)?;
                         }
@@ -2287,6 +3184,7 @@ impl AppState {
             format: format.to_owned(),
             items_count: result.items.len(),
             folders_count: result.folders.len(),
+            attachments_count: result.attachments.len(),
             warnings: result.warnings,
             duplicate_hints,
             sample_titles,
@@ -2307,9 +3205,26 @@ impl AppState {
             format_label(format),
             safeky_export::unix_to_iso8601(now)
         );
-        let (imported, warnings) = {
+        let (imported, attachments_imported, warnings) = {
             let mut inner = self.inner.lock().await;
             let session = Self::require_session_mut(&mut inner)?;
+            let existing_attachments: usize = session
+                .unlocked
+                .attachments()
+                .map(|(_, blob)| blob.len())
+                .sum();
+            let imported_attachments: usize = result
+                .attachments
+                .iter()
+                .map(|attachment| attachment.bytes.len())
+                .sum();
+            if existing_attachments.saturating_add(imported_attachments)
+                > MAX_TOTAL_ATTACHMENT_BYTES
+            {
+                return Err(
+                    "Import würde das Gesamtlimit von 64 MiB für Anhänge überschreiten.".into(),
+                );
+            }
             let folder_id = FolderId::from_bytes(random_array::<16>().map_err(|e| e.to_string())?);
             let folder = Folder {
                 id: folder_id,
@@ -2318,15 +3233,86 @@ impl AppState {
             };
             session
                 .unlocked
-                .add_folder(folder)
+                .add_folder(folder.clone())
                 .map_err(|err| format!("Import-Ordner anlegen: {err}"))?;
+            let mut created_folders = vec![folder];
             let mut warnings = result.warnings;
-            if !result.folders.is_empty() {
-                warnings.push(format!(
-                    "{} Quellordner wurden flach in den Import-Ordner übernommen.",
-                    result.folders.len()
-                ));
+            let source_folder_ids: BTreeSet<FolderId> =
+                result.folders.iter().map(|source| source.id).collect();
+            let mut folder_map: BTreeMap<FolderId, FolderId> = BTreeMap::new();
+            let mut pending = result.folders;
+            while !pending.is_empty() {
+                let mut next = Vec::new();
+                let mut created_any = false;
+                for source in pending {
+                    let parent = match source.parent_id {
+                        None => Some(folder_id),
+                        Some(parent) => {
+                            if let Some(mapped) = folder_map.get(&parent) {
+                                Some(*mapped)
+                            } else if !source_folder_ids.contains(&parent) {
+                                warnings.push(format!(
+                                    "Quellordner „{}“: Elternordner fehlt, direkt unter Import-Ordner einsortiert.",
+                                    source.name
+                                ));
+                                Some(folder_id)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let Some(parent) = parent else {
+                        next.push(source);
+                        continue;
+                    };
+                    let new_id =
+                        FolderId::from_bytes(random_array::<16>().map_err(|e| e.to_string())?);
+                    let new_folder = Folder {
+                        id: new_id,
+                        name: source.name,
+                        parent_id: Some(parent),
+                    };
+                    match session.unlocked.add_folder(new_folder.clone()) {
+                        Ok(()) => {
+                            folder_map.insert(source.id, new_id);
+                            created_folders.push(new_folder);
+                            created_any = true;
+                        }
+                        Err(err) => warnings.push(format!("Quellordner übersprungen: {err}")),
+                    }
+                }
+                if !created_any && !next.is_empty() {
+                    for source in next {
+                        let new_id =
+                            FolderId::from_bytes(random_array::<16>().map_err(|e| e.to_string())?);
+                        let new_folder = Folder {
+                            id: new_id,
+                            name: source.name,
+                            parent_id: Some(folder_id),
+                        };
+                        match session.unlocked.add_folder(new_folder.clone()) {
+                            Ok(()) => {
+                                warnings.push(format!(
+                                    "Quellordner „{}“ flach unter Import-Ordner einsortiert.",
+                                    new_folder.name
+                                ));
+                                created_folders.push(new_folder);
+                            }
+                            Err(err) => warnings.push(format!("Quellordner übersprungen: {err}")),
+                        }
+                    }
+                    pending = Vec::new();
+                } else {
+                    pending = next;
+                }
             }
+
+            let attachment_blobs: BTreeMap<AttachmentId, Vec<u8>> = result
+                .attachments
+                .into_iter()
+                .map(|attachment| (attachment.id, attachment.bytes))
+                .collect();
+            let mut used_attachments: BTreeMap<AttachmentId, Vec<u8>> = BTreeMap::new();
             let mut to_push = Vec::new();
             for mut item in result.items {
                 if session.unlocked.get_item(&item.id).is_some() {
@@ -2336,32 +3322,50 @@ impl AppState {
                     ));
                     continue;
                 }
-                item.folder_id = Some(folder_id);
+                item.folder_id = Some(
+                    item.folder_id
+                        .and_then(|source| folder_map.get(&source).copied())
+                        .unwrap_or(folder_id),
+                );
+                for reference in &item.attachments {
+                    if let Some(bytes) = attachment_blobs.get(&reference.id) {
+                        used_attachments.insert(reference.id, bytes.clone());
+                    }
+                }
                 session
                     .unlocked
                     .add_item(item.clone())
                     .map_err(|err| format!("Eintrag importieren: {err}"))?;
                 to_push.push(item);
             }
-            let imported = to_push.len();
-            if !to_push.is_empty() {
-                session
-                    .iroh
-                    .with_node(move |node| {
-                        for item in &to_push {
-                            node.set_item(item)?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(p2p_err)?;
+            for (id, bytes) in &used_attachments {
+                session.unlocked.put_attachment(*id, bytes.clone());
             }
+            let attachments_imported = used_attachments.len();
+            let imported = to_push.len();
+            session
+                .iroh
+                .with_node(move |node| {
+                    for folder in &created_folders {
+                        node.set_folder(folder)?;
+                    }
+                    for (id, bytes) in &used_attachments {
+                        node.set_attachment(id.to_bytes(), bytes.to_vec())?;
+                    }
+                    for item in &to_push {
+                        node.set_item(item)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(p2p_err)?;
             persist_session(&self.paths, session).await?;
-            (imported, warnings)
+            (imported, attachments_imported, warnings)
         };
         let status = self.build_status().await?;
         Ok(ImportSummary {
             imported,
+            attachments_imported,
             warnings,
             folder_name,
             status,
@@ -2426,7 +3430,7 @@ impl AppState {
                     vault_key,
                     session.passphrase.as_bytes(),
                     &recovery,
-                    Argon2Params::default(),
+                    production_params(),
                 )
                 .map_err(|err| err.to_string())?;
             session.recovery = Some(recovery);
@@ -2547,16 +3551,33 @@ fn parse_import_file(
     keyfile_path: &str,
     password: &str,
 ) -> Result<safeky_import::ImportResult, String> {
+    const MAX_IMPORT_FILE_BYTES: u64 = 320 * 1024 * 1024;
+    let metadata = fs::metadata(path).map_err(|err| format!("{path}: {err}"))?;
+    if metadata.len() > MAX_IMPORT_FILE_BYTES {
+        return Err("Importdatei ist zu groß (max. 320 MiB)".into());
+    }
     let bytes = fs::read(path).map_err(|err| format!("{path}: {err}"))?;
     let now = now_secs();
     let result = match format {
-        "bitwarden-json" => safeky_import::import_bitwarden_json(&bytes, now),
+        "bitwarden-json" => {
+            let password = if password.is_empty() {
+                None
+            } else {
+                Some(password)
+            };
+            safeky_import::import_bitwarden_json_with_password(&bytes, password, now)
+        }
         "csv" => safeky_import::import_csv(&bytes, now),
         "1pux" => safeky_import::import_onepux(&bytes, now),
         "kdbx" => {
             let keyfile = if keyfile_path.trim().is_empty() {
                 None
             } else {
+                let metadata =
+                    fs::metadata(keyfile_path).map_err(|err| format!("{keyfile_path}: {err}"))?;
+                if metadata.len() > 320 * 1024 * 1024 {
+                    return Err("Keyfile ist zu groß".into());
+                }
                 Some(fs::read(keyfile_path).map_err(|err| format!("{keyfile_path}: {err}"))?)
             };
             let password = if password.is_empty() {
@@ -2670,7 +3691,7 @@ async fn sync_inner(state: &AppState) -> Result<SyncStatusInfo, String> {
                     vault_key,
                     session.passphrase.as_bytes(),
                     &recovery,
-                    Argon2Params::default(),
+                    production_params(),
                 )
                 .map_err(|err| format!("Lokale Schlüsselrotation: {err}"))?;
         } else {
@@ -2818,7 +3839,7 @@ mod tests {
         assert_eq!(totp.code.len(), 6);
         let generated = generate_password(20, true).unwrap();
         assert_eq!(generated.len(), 20);
-        let folder = state.add_folder("Work").await.unwrap();
+        let folder = state.add_folder("Work", "").await.unwrap();
         assert_eq!(folder.name, "Work");
         assert_eq!(state.list_folders().await.unwrap().len(), 1);
         let note = state.add_note("Note", "hello", &folder.id).await.unwrap();
@@ -3183,8 +4204,10 @@ mod tests {
                 .sas,
             join_start.sas
         );
-        let (confirm_result, join_result) =
-            tokio::join!(alice.confirm_invite(&join_start.sas), bob.join_confirm());
+        let (confirm_result, join_result) = tokio::join!(
+            alice.confirm_invite(&join_start.sas),
+            bob.join_confirm(&join_start.sas)
+        );
         let alice_status = confirm_result.unwrap();
         let bob_join = join_result.unwrap();
         let bob_status = bob_join.status;
@@ -3226,14 +4249,84 @@ mod tests {
         assert!(bob_items.iter().any(|item| item.id == bob_note.id));
         assert!(alice.list_items().await.unwrap().len() == 3);
 
+        // Folder hierarchy, passkeys and attachment blobs sync to peers.
+        let shared_folder = alice.add_folder("Shared Folder", "").await.unwrap();
+        let shared_child = alice
+            .add_folder("Synced Child", &shared_folder.id)
+            .await
+            .unwrap();
+        let source_file = dir_a.join("synced-attachment.txt");
+        fs::write(&source_file, b"synced attachment bytes").unwrap();
+        let synced_item = alice
+            .add_login(
+                "Synced Item",
+                "bob",
+                "pw-sync",
+                "https://sync.example",
+                "",
+                "",
+                &shared_child.id,
+            )
+            .await
+            .unwrap();
+        let synced_item = alice
+            .add_attachment(&synced_item.id, source_file.to_str().unwrap())
+            .await
+            .unwrap();
+        let synced_item = alice
+            .add_passkey(
+                &synced_item.id,
+                "sync.example",
+                "bob",
+                "0a0b0c",
+                "ddeeff",
+                "",
+                -7,
+                1,
+                "internal",
+            )
+            .await
+            .unwrap();
+        let synced_attachment_id = synced_item.attachments[0].id.clone();
+        let alice_sync = alice.sync_now().await.unwrap();
+        assert!(alice_sync.last_sync.as_ref().unwrap().ok);
+        let bob_sync = bob.sync_now().await.unwrap();
+        assert!(bob_sync.last_sync.as_ref().unwrap().ok);
+        let bob_folders = bob.list_folders().await.unwrap();
+        let bob_parent = bob_folders
+            .iter()
+            .find(|folder| folder.name == "Shared Folder")
+            .expect("synced parent folder");
+        let bob_child = bob_folders
+            .iter()
+            .find(|folder| folder.name == "Synced Child")
+            .expect("synced child folder");
+        assert_eq!(bob_child.parent_id, bob_parent.id);
+        let bob_synced = bob.get_item(&synced_item.id).await.unwrap();
+        assert_eq!(bob_synced.folder_id, bob_child.id);
+        assert_eq!(bob_synced.passkeys.len(), 1);
+        assert_eq!(bob_synced.passkeys[0].rp_id, "sync.example");
+        assert_eq!(bob_synced.attachments.len(), 1);
+        let bob_download = dir_b.join("synced-download.txt");
+        bob.download_attachment(
+            &synced_item.id,
+            &synced_attachment_id,
+            bob_download.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&bob_download).unwrap(), b"synced attachment bytes");
+
         // Pair Carol as a third device, then revoke Carol from Alice.
         let invite2 = alice.create_invite().await.unwrap();
         let join_c = carol
             .join_start(&invite2.invite_text, "Shared", "Carol", "carol-passphrase")
             .await
             .unwrap();
-        let (confirm_c, join_c_result) =
-            tokio::join!(alice.confirm_invite(&join_c.sas), carol.join_confirm());
+        let (confirm_c, join_c_result) = tokio::join!(
+            alice.confirm_invite(&join_c.sas),
+            carol.join_confirm(&join_c.sas)
+        );
         confirm_c.unwrap();
         let carol_join = join_c_result.unwrap();
         let carol_device_id = carol_join.status.device_id.clone().unwrap();
@@ -3282,5 +4375,378 @@ mod tests {
         let _ = fs::remove_dir_all(dir_a);
         let _ = fs::remove_dir_all(dir_b);
         let _ = fs::remove_dir_all(dir_c);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_drill_with_folders_attachments_and_merge() {
+        let dir_alice = temp_dir("drill-alice");
+        let dir_bob = temp_dir("drill-bob");
+        let dir_carol = temp_dir("drill-carol");
+        let dir_dave = temp_dir("drill-dave");
+        let alice = AppState::new(AppPaths::new(dir_alice.clone()).unwrap()).unwrap();
+        let created = alice
+            .create_vault("drill-passphrase-123", "Drill Vault", "Alice")
+            .await
+            .unwrap();
+
+        let work = alice.add_folder("Work", "").await.unwrap();
+        let child = alice.add_folder("Child", &work.id).await.unwrap();
+        let login = alice
+            .add_login(
+                "Drill Login",
+                "alice",
+                "drill-password",
+                "https://drill.example",
+                "drill note",
+                "JBSWY3DPEHPK3PXP",
+                &child.id,
+            )
+            .await
+            .unwrap();
+        let login = alice
+            .add_passkey(
+                &login.id,
+                "drill.example",
+                "alice",
+                "0a0b0c0d",
+                "11223344",
+                "",
+                -7,
+                3,
+                "internal,hybrid",
+            )
+            .await
+            .unwrap();
+        let source = dir_alice.join("drill-recovery.txt");
+        let blob = b"drill attachment bytes \x00\x01\x02";
+        fs::write(&source, blob).unwrap();
+        let login = alice
+            .add_attachment(&login.id, source.to_str().unwrap())
+            .await
+            .unwrap();
+        let attachment_id = login.attachments[0].id.clone();
+
+        let backup_path = dir_alice.join("drill.safeky");
+        let info = alice
+            .export_backup_to(backup_path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(info.item_count, 1);
+        assert_eq!(info.folder_count, 2);
+        assert!(info.bytes > 100);
+
+        // 1) Restore into a fresh device using the backup passphrase.
+        let bob = AppState::new(AppPaths::new(dir_bob.clone()).unwrap()).unwrap();
+        let bob_status = bob
+            .restore_backup(backup_path.to_str().unwrap(), "drill-passphrase-123", "")
+            .await
+            .unwrap();
+        assert!(bob_status.unlocked);
+        assert_eq!(bob_status.items_count, 1);
+        let bob_folders = bob.list_folders().await.unwrap();
+        assert_eq!(bob_folders.len(), 2);
+        let bob_work = bob_folders.iter().find(|f| f.name == "Work").unwrap();
+        let bob_child = bob_folders.iter().find(|f| f.name == "Child").unwrap();
+        assert!(bob_work.parent_id.is_empty());
+        assert_eq!(bob_child.parent_id, bob_work.id);
+        let bob_item = bob.get_item(&login.id).await.unwrap();
+        assert_eq!(bob_item.title, "Drill Login");
+        assert_eq!(bob_item.folder_id, bob_child.id);
+        assert_eq!(bob_item.username, "alice");
+        assert_eq!(bob_item.password, "drill-password");
+        assert!(bob_item.totp_uri.contains("otpauth://"));
+        assert_eq!(bob_item.passkeys.len(), 1);
+        assert_eq!(bob_item.passkeys[0].rp_id, "drill.example");
+        assert_eq!(bob_item.attachments.len(), 1);
+        assert_eq!(bob_item.attachments[0].id, attachment_id);
+        let bob_target = dir_bob.join("restored-attachment.bin");
+        let bytes = bob
+            .download_attachment(&login.id, &attachment_id, bob_target.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bytes, blob.len() as u64);
+        assert_eq!(fs::read(&bob_target).unwrap(), blob);
+
+        // 2) Restore into another fresh device using the recovery code.
+        let carol = AppState::new(AppPaths::new(dir_carol.clone()).unwrap()).unwrap();
+        let carol_status = carol
+            .restore_backup(backup_path.to_str().unwrap(), "", &created.recovery_code)
+            .await
+            .unwrap();
+        assert!(carol_status.unlocked);
+        let carol_item = carol.get_item(&login.id).await.unwrap();
+        assert_eq!(carol_item.folder_id, child.id);
+        let carol_target = dir_carol.join("carol-attachment.bin");
+        carol
+            .download_attachment(&login.id, &attachment_id, carol_target.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&carol_target).unwrap(), blob);
+
+        // 3) Merge the backup into an existing unrelated vault: folder
+        // hierarchy, item, passkey and referenced attachment are imported.
+        let dave = AppState::new(AppPaths::new(dir_dave.clone()).unwrap()).unwrap();
+        dave.create_vault("dave-passphrase-123", "Dave Vault", "Dave")
+            .await
+            .unwrap();
+        let merged = dave
+            .merge_backup(
+                backup_path.to_str().unwrap(),
+                "drill-passphrase-123",
+                "",
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged.added, 1);
+        assert!(merged.conflicts.is_empty());
+        let dave_folders = dave.list_folders().await.unwrap();
+        assert!(
+            dave_folders
+                .iter()
+                .any(|f| f.id == work.id && f.parent_id.is_empty())
+        );
+        assert!(
+            dave_folders
+                .iter()
+                .any(|f| f.id == child.id && f.parent_id == work.id)
+        );
+        let dave_item = dave.get_item(&login.id).await.unwrap();
+        assert_eq!(dave_item.folder_id, child.id);
+        assert_eq!(dave_item.passkeys.len(), 1);
+        let dave_target = dir_dave.join("merged-attachment.bin");
+        dave.download_attachment(&login.id, &attachment_id, dave_target.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dave_target).unwrap(), blob);
+
+        bob.lock_session().await.unwrap();
+        carol.lock_session().await.unwrap();
+        dave.lock_session().await.unwrap();
+        alice.lock_session().await.unwrap();
+        let _ = fs::remove_dir_all(dir_alice);
+        let _ = fs::remove_dir_all(dir_bob);
+        let _ = fs::remove_dir_all(dir_carol);
+        let _ = fs::remove_dir_all(dir_dave);
+    }
+
+    #[tokio::test]
+    async fn folders_cards_identities_passkeys_and_attachments_roundtrip() {
+        let dir = temp_dir("m2-gaps");
+        let state = AppState::new(AppPaths::new(dir.clone()).unwrap()).unwrap();
+        state
+            .create_vault("correct-horse-battery", "Gap Vault", "Alice")
+            .await
+            .unwrap();
+
+        // Folder hierarchy: create, nest, rename/move, list with parents.
+        let work = state.add_folder("Work", "").await.unwrap();
+        let child = state.add_folder("Sub", &work.id).await.unwrap();
+        assert_eq!(child.parent_id, work.id);
+        let renamed = state
+            .update_folder(&child.id, "Sub2", &work.id)
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "Sub2");
+        let folders = state.list_folders().await.unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(
+            folders.iter().find(|f| f.id == child.id).unwrap().parent_id,
+            work.id
+        );
+        assert!(
+            state
+                .update_folder(&work.id, "Work", &child.id)
+                .await
+                .is_err()
+        );
+
+        // Card CRUD.
+        let card = state
+            .add_card(
+                "Visa",
+                "Alice Example",
+                "4111111111111111",
+                12,
+                2030,
+                "123",
+                "Visa",
+                "n",
+                &work.id,
+            )
+            .await
+            .unwrap();
+        assert!(card.card.is_some());
+        let card = state
+            .update_card(
+                &card.id,
+                "Visa 2",
+                "Alice Example",
+                "4111111111111111",
+                11,
+                2031,
+                "456",
+                "Mastercard",
+                "n2",
+                &child.id,
+            )
+            .await
+            .unwrap();
+        let card_view = card.card.unwrap();
+        assert_eq!(card_view.expiry_month, 11);
+        assert_eq!(card_view.expiry_year, 2031);
+        assert_eq!(card_view.brand, "Mastercard");
+        assert_eq!(card.folder_id, child.id);
+
+        // Identity CRUD.
+        let identity = state
+            .add_identity(
+                "Alice ID",
+                "Alice",
+                "Example",
+                "alice@example.com",
+                "+49 123",
+                "Main Street 1",
+                "Apt 2",
+                "Berlin",
+                "10115",
+                "DE",
+                "notes",
+                &work.id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity.identity.as_ref().unwrap().city, "Berlin");
+        let identity = state
+            .update_identity(
+                &identity.id,
+                "Alice ID 2",
+                "Alicia",
+                "Example",
+                "alicia@example.com",
+                "+49 456",
+                "Main Street 2",
+                "",
+                "Hamburg",
+                "20095",
+                "DE",
+                "notes2",
+                &child.id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity.identity.as_ref().unwrap().first_name, "Alicia");
+        assert_eq!(identity.folder_id, child.id);
+
+        // Login with passkey add/remove.
+        let login = state
+            .add_login(
+                "Example",
+                "alice",
+                "secret-pw",
+                "https://example.com",
+                "",
+                "",
+                &child.id,
+            )
+            .await
+            .unwrap();
+        let login = state
+            .add_passkey(
+                &login.id,
+                "example.com",
+                "alice",
+                "01020304",
+                "aabbccdd",
+                "",
+                -7,
+                0,
+                "internal,hybrid",
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.passkeys.len(), 1);
+        assert_eq!(login.passkeys[0].rp_id, "example.com");
+        assert_eq!(login.passkeys[0].transports, vec!["internal", "hybrid"]);
+        assert!(!format!("{login:?}").contains("aabbccdd"));
+        let login = state.remove_passkey(&login.id, 0).await.unwrap();
+        assert!(login.passkeys.is_empty());
+
+        // Attachment upload, download, persistence across lock/unlock, removal.
+        let source = dir.join("recovery codes.txt");
+        fs::write(&source, b"one-time codes").unwrap();
+        let with_attachment = state
+            .add_attachment(&login.id, source.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(with_attachment.attachments.len(), 1);
+        assert_eq!(with_attachment.attachments[0].name, "recovery codes.txt");
+        let attachment_id = with_attachment.attachments[0].id.clone();
+        state.lock_session().await.unwrap();
+        state.unlock_vault("correct-horse-battery").await.unwrap();
+        let persisted = state.get_item(&login.id).await.unwrap();
+        assert_eq!(persisted.attachments.len(), 1);
+        let target = dir.join("downloaded.txt");
+        let bytes = state
+            .download_attachment(&login.id, &attachment_id, target.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bytes, 14);
+        assert_eq!(fs::read(&target).unwrap(), b"one-time codes");
+
+        // Deleting a folder detaches its items but keeps them.
+        let status = state.delete_folder(&child.id).await.unwrap();
+        assert_eq!(status.items_count, 3);
+        let detached = state.get_item(&login.id).await.unwrap();
+        assert!(detached.folder_id.is_empty());
+
+        let removed = state
+            .remove_attachment(&login.id, &attachment_id)
+            .await
+            .unwrap();
+        assert!(removed.attachments.is_empty());
+        assert!(
+            state
+                .download_attachment(&login.id, &attachment_id, target.to_str().unwrap())
+                .await
+                .is_err()
+        );
+
+        // Imported source folders are nested below the import root folder.
+        let csv_path = dir.join("grouped.csv");
+        fs::write(
+            &csv_path,
+            "name,url,username,password,note,group\nGrouped,https://grouped.example,user,pw,note,Team\n",
+        )
+        .unwrap();
+        let summary = state
+            .import_file(csv_path.to_str().unwrap(), "csv", "", "")
+            .await
+            .unwrap();
+        assert_eq!(summary.imported, 1);
+        let folders = state.list_folders().await.unwrap();
+        let root_folder = folders
+            .iter()
+            .find(|folder| folder.name == summary.folder_name)
+            .expect("import root folder");
+        let team_folder = folders
+            .iter()
+            .find(|folder| folder.name == "Team")
+            .expect("imported Team folder");
+        assert_eq!(team_folder.parent_id, root_folder.id);
+        let grouped = state
+            .list_items()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.title == "Grouped")
+            .unwrap();
+        assert_eq!(
+            state.get_item(&grouped.id).await.unwrap().folder_id,
+            team_folder.id
+        );
+
+        state.lock_session().await.unwrap();
+        let _ = fs::remove_dir_all(dir);
     }
 }

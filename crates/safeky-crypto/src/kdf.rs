@@ -5,6 +5,9 @@
 //! baseline is 64 MiB, 3 iterations, 1 lane; production code should calibrate
 //! and may raise these values.
 
+use std::sync::OnceLock;
+use std::time::Instant;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha512;
@@ -33,6 +36,33 @@ impl Default for Argon2Params {
 }
 
 impl Argon2Params {
+    /// Calibrate time cost on this device against a 64 MiB baseline targeting
+    /// roughly 0.5–1.5 seconds (probe target 750 ms), bounded to safe limits.
+    /// The result is cached for the lifetime of the process.
+    pub fn calibrated() -> Self {
+        static CALIBRATED: OnceLock<Argon2Params> = OnceLock::new();
+        *CALIBRATED.get_or_init(|| {
+            let memory_kib = 64 * 1024;
+            let probe = Self {
+                m_cost_kib: memory_kib,
+                t_cost: 1,
+                p_cost: 1,
+            };
+            let salt = [0x5au8; SALT_LEN];
+            let start = Instant::now();
+            if derive_key_from_passphrase(b"safeky/v1/calibration-probe", &salt, &probe).is_err() {
+                return Self::default();
+            }
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            let t_cost = ((0.75 / elapsed).ceil() as u32).clamp(3, 16);
+            Self {
+                m_cost_kib: memory_kib,
+                t_cost,
+                p_cost: 1,
+            }
+        })
+    }
+
     pub fn new(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<Self, Error> {
         let params = Self {
             m_cost_kib,
@@ -158,6 +188,10 @@ mod tests {
         assert!(Argon2Params::new(4, 1, 1).is_err());
         assert!(Argon2Params::new(8, 1, 1).is_ok());
         assert!(Argon2Params::default().validate().is_ok());
+        let calibrated = Argon2Params::calibrated();
+        assert!(calibrated.validate().is_ok());
+        assert_eq!(calibrated.m_cost_kib, 64 * 1024);
+        assert!((3..=16).contains(&calibrated.t_cost));
     }
 
     #[test]

@@ -129,7 +129,7 @@ Minimales Secure-Note-Item (`id = 0x11 * 16`, `title = "Note"`, `notes = "hello"
 ab6269645011111111111111111111111111111111646b696e646b7365637572655f6e6f7465647461677380656e6f7465736568656c6c6f657469746c65644e6f746566736368656d6101686661766f72697465f46a637265617465645f6174016a757064617465645f6174026b6174746163686d656e7473806d637573746f6d5f6669656c647380
 ```
 
-Der Test `minimal_secure_note_golden_bytes` in [`crates/safeky-model/src/model.rs`](../crates/safeky-model/src/model.rs) friert diese Bytes ein. Eine Änderung erfordert eine Schema-Version-Erhöhung.
+Der Test `minimal_secure_note_golden_bytes` in [`crates/safeky-model/src/model.rs`](../crates/safeky-model/src/model.rs) friert diese Bytes ein. Eine Änderung erfordert eine Schema-Version-Erhöhung. Zusätzlich friert `folder_roundtrip_and_self_parent_rejected` die kanonische Codierung eines Ordner-Payloads mit Elternreferenz ein. Property-/Mutationsrobustheitstests liegen in [`crates/safeky-model/tests/parser_robustness.rs`](../crates/safeky-model/tests/parser_robustness.rs).
 
 ## 6. Vault-Container (`safeky-vault-v1`)
 
@@ -147,8 +147,10 @@ Der Test `minimal_secure_note_golden_bytes` in [`crates/safeky-model/src/model.r
 | `wrapped_vault_key` | bytes | mit dem RootKey gewrappter VaultKey |
 | `meta` | bytes | verschlüsselte Vault-Metadaten (Name, Ordnerliste) |
 | `items` | array<bytes> | kanonische CBOR-Item-Records, nach Item-ID sortiert |
+| `attachments` | array<bytes> | kanonische CBOR-Attachment-Records, nach Attachment-ID sortiert (Pflichtfeld) |
+| `manifest` | bytes | AEAD-geschütztes Manifest mit SHA-512-Digest über den gesamten Container-Inhalt ohne `manifest` |
 
-`kdf`-Map: `algorithm` (`"argon2id"`), `salt` (bytes 16), `m_cost_kib`, `t_cost`, `p_cost`. Beim Anlegen wird `Argon2Params::default()` (64 MiB, t=3, p=1) verwendet; Tests nutzen kleinere Parameter. Beim Parsen werden Obergrenzen erzwungen (`m_cost_kib` ≤ 1.048.576, `t_cost` ≤ 32, `p_cost` ≤ 16), damit eine manipulierte Datei keine unbegrenzten KDF-Ressourcen anfordern kann.
+`kdf`-Map: `algorithm` (`"argon2id"`), `salt` (bytes 16), `m_cost_kib`, `t_cost`, `p_cost`. Beim Anlegen wird `Argon2Params::calibrated()` (64 MiB Basis, Zeitkosten 3..16, ca. 0,75 s Ziel) verwendet; Tests nutzen kleinere Parameter. Beim Parsen werden Obergrenzen erzwungen (`m_cost_kib` ≤ 524.288, `t_cost` ≤ 16, `p_cost` ≤ 8, `m_cost_kib * t_cost` ≤ 4.194.304), damit eine manipulierte Datei keine unbegrenzten KDF-Ressourcen anfordern kann.
 
 Meta-Klartext (innerhalb von `meta`): `{ "name": text, "folders": [ <Folder-Payload>, ... ] }`. Beim Entsperren werden doppelte Ordner-IDs, fehlende Eltern und Zyklen abgelehnt.
 
@@ -167,6 +169,29 @@ Jeder Eintrag in `items` ist ein kanonisch kodierter Record:
 
 Beim Öffnen wird der ItemKey entpackt, der Payload entschlüsselt, als striktes kanonisches CBOR dekodiert und mit `Item::from_value` validiert. Die Item-ID im Record muss mit `item.id` im entschlüsselten Payload übereinstimmen; doppelte Item-IDs werden abgelehnt.
 
+### 6.1a Attachment-Record
+
+Anhangs-Blobs liegen außerhalb des Item-Payloads in `attachments` als kanonisch kodierte Records:
+
+| Feld | Typ | Bedeutung |
+|---|---|---|
+| `format` | text | `"safeky-attachment-v1"` |
+| `vault_id` | bytes(16) | muss zur Vault-ID passen |
+| `epoch` | uint | muss zur Epoche passen |
+| `attachment_id` | bytes(16) | Attachment-ID |
+| `wrapped_attachment_key` | bytes | mit dem VaultKey-Wrapping-Subkey gewrappter AttachmentKey |
+| `payload` | bytes | mit dem AttachmentKey versiegelter Blob (`nonce || ciphertext || tag`) |
+
+Jeder Anhang erhält bei jedem `seal()` einen frischen zufälligen AttachmentKey; der Blob wird mit XChaCha20-Poly1305 und `purpose="attachment-payload"` versiegelt. `UnlockedVault::attachment`/`put_attachment`/`remove_attachment` verwalten die entschlüsselten Blobs im Speicher. Importeure liefern extrahierte Blobs in `ImportResult.attachments`; die Desktop-App speichert sie im Vault und im Sync-Store.
+
+### 6.1c Manifest
+
+`manifest` ist ein mit `HKDF(VaultKey, purpose="vault-manifest")` und XChaCha20-Poly1305 versiegelter CBOR-Map `{ "format": "safeky-manifest-v1", "digest": bytes(64) }`. Der Digest ist `SHA-512("safeky/v1/vault-manifest-digest" || cbor({format, suite, vault_id, kdf, wrapped_root_key, recovery, epoch, wrapped_vault_key, meta, items, attachments}))`. Beim Entsperren wird das Manifest vor den übrigen Records geprüft; jede nachträgliche Änderung, Löschung oder Ergänzung von Records, `meta`, `attachments` oder Header-Feldern lässt die Prüfung fehlschlagen. Die AAD des Manifests ist `{format="safeky-manifest-v1", purpose="vault-manifest", vault_id, epoch}`. Container ohne `manifest` oder ohne `attachments` werden abgelehnt (Formatstand nach interne Review-Fixes; Alpha-Container davor müssen neu erzeugt werden).
+
+### 6.1b Golden Vectors und Parser-Robustheit
+
+Die Tests `container_record_and_aad_golden_vectors` und `container_parser_is_canonical_and_never_panics_on_mutations` in [`crates/safeky-vault/src/vault.rs`](../crates/safeky-vault/src/vault.rs) frieren kanonische Bytes für `VaultFile`-Container, Item-/Attachment-Records, Meta-Klartext und die AAD-Maps ein und prüfen, dass akzeptierte Mutationen kanonisch bleiben. In [`crates/safeky-p2p/src/tests.rs`](../crates/safeky-p2p/src/tests.rs) friert `item_doc_and_folder_fields_golden_vectors` die ItemDoc-/Ordner-Feldcodierung ein; `sync_parsers_stay_canonical_and_never_panic_on_mutations` mutiert ItemDocs, Bundles und Pairing-Angebote deterministisch. Die Importer haben entsprechende Mutations-/Truncation-Tests für JSON, CSV, KDBX und 1PUX.
+
 ### 6.2 Verschlüsselung und AAD
 
 Alle AEAD-Operationen nutzen XChaCha20-Poly1305 mit zufälliger 24-Byte-Nonce. Die AAD ist jeweils ein kanonisch kodiertes CBOR-Map-Fragment:
@@ -179,6 +204,9 @@ Alle AEAD-Operationen nutzen XChaCha20-Poly1305 mit zufälliger 24-Byte-Nonce. D
 | `vault-meta` | `format="safeky-meta-v1"`, `purpose="vault-meta"`, `vault_id`, `epoch` |
 | `wrap-item` | `format="safeky-item-v1"`, `purpose="wrap-item"`, `vault_id`, `epoch`, `item_id` |
 | `item-payload` | `format="safeky-item-v1"`, `purpose="item-payload"`, `vault_id`, `epoch`, `item_id` |
+| `wrap-attachment` | `format="safeky-attachment-v1"`, `purpose="wrap-attachment"`, `vault_id`, `epoch`, `attachment_id` |
+| `attachment-payload` | `format="safeky-attachment-v1"`, `purpose="attachment-payload"`, `vault_id`, `epoch`, `attachment_id` |
+| `vault-manifest` | `format="safeky-manifest-v1"`, `purpose="vault-manifest"`, `vault_id`, `epoch` |
 
 Schlüsselableitung (alle HKDF-SHA-512 über `safeky_crypto::kdf::derive_subkey`, Domain `"safeky/v1/<purpose>|" || context`):
 
@@ -186,11 +214,11 @@ Schlüsselableitung (alle HKDF-SHA-512 über `safeky_crypto::kdf::derive_subkey`
 2. `wrap-root`-Key = HKDF(KEK, Kontext `vault_id`); damit wird der zufällige RootKey gewrappt.
 3. Recovery: `recovery_KEK = Argon2id(recovery_secret, recovery_kdf.salt, recovery_kdf.params)`; `wrap-root-recovery`-Key = HKDF(recovery_KEK, Kontext `vault_id`).
 4. `wrap-vault`-Key = HKDF(RootKey, Kontext `vault_id || epoch_be(8)`); damit wird der zufällige VaultKey gewrappt.
-5. `vault-meta`-Key und `wrap-item`-Key = HKDF(VaultKey, Kontext `vault_id || epoch_be(8)`) mit getrennten Zwecken. ItemKeys werden zufällig pro Item erzeugt; Item-Payloads werden direkt mit dem ItemKey versiegelt.
+5. `vault-meta`-Key, `wrap-item`-Key und `wrap-attachment`-Key = HKDF(VaultKey, Kontext `vault_id || epoch_be(8)`) mit getrennten Zwecken. ItemKeys und AttachmentKeys werden zufällig pro Record erzeugt; Payloads/Blobs werden direkt mit dem jeweiligen Record-Key versiegelt.
 
-Der RootKey und der Recovery-Wrap bleiben bei einem normalen `seal()` unverändert. Jedes `seal()` erzeugt frische Nonces, frische ItemKeys und wrappt den VaultKey neu; dadurch werden alle Records neu verschlüsselt. `change_passphrase` erzeugt ein neues Salt und neue Argon2id-Parameter und wrappt nur den RootKey neu; der Recovery-Code bleibt gültig.
+Der RootKey und der Recovery-Wrap bleiben bei einem normalen `seal()` unverändert. Jedes `seal()` erzeugt frische Nonces, frische Item-/Attachment-Keys und wrappt den VaultKey neu; dadurch werden alle Recorde neu verschlüsselt. `change_passphrase` erzeugt ein neues Salt und neue Argon2id-Parameter und wrappt nur den RootKey neu; der Recovery-Code bleibt gültig.
 
-**Noch nicht enthalten:** Device-Signaturen, Sync-Metadaten (Version Vectors), Gerätewiderruf/Epochenrotation und Anhangs-Blobs. Der Container ist das lokale/backup-Format, nicht das finale Multi-Device-Sync-Format.
+**Noch nicht enthalten:** Device-Signaturen, Sync-Metadaten (Version Vectors) und Gerätewiderruf/Epochenrotation im Container. Anhangs-Blobs und das authentisierte Vollständigkeits-Manifest sind seit den Review-Fixes enthalten. Der Container ist das lokale/Backup-Format, nicht das finale Multi-Device-Sync-Format.
 
 ## 7. Recovery-Code
 
@@ -218,10 +246,10 @@ Passphrasen und das Login-Passwort werden verdeckt über `rpassword` abgefragt. 
 ## 9. Offene Punkte
 
 1. **Schema-Evolution:** Regeln für additive Felder in v1.x (beispielsweise optionale Felder mit Default) versus Pflicht-Bump auf `schema: 2`.
-2. **Vault-Metadaten:** Mehrere Vaults, Ordnerumbenennung in der CLI und Konfliktbehandlung mit Sync-Metadaten.
-3. **Attachments:** Zuordnung von Attachment-Key-Wraps und Blob-IDs zum Record-Format.
+2. **Vault-Metadaten:** Mehrere Vaults; Ordner-Metadaten werden über den Sync-Kern als kausale Dokumente synchronisiert (Desktop), Konfliktbehandlung in der UI ist basisch (Konflikte werden erkannt, aber noch nicht als eigener Konfliktdialog aufgelöst).
+3. **Attachment-Sync-Optimierung:** Blobs werden aktuell vollständig in jedem Sync-Bundle übertragen; Chunking/Delta und Tombstones für gelöschte Blobs sind offen.
 4. **Passkey-Key-Format:** Festlegung, ob `private_key` COSE-Key (CBOR) oder ein anderes Format enthält; providerspezifische Konvertierung.
-5. **Import-Mapping:** Mapping-Tabellen der Importer auf diese Felder (siehe geplantes `import-export.md`).
+5. **Redigierte Debug-Ausgaben:** Modelltypen redigieren Geheimnisse in `Debug`; Review aller neuen Typen bei Erweiterungen erforderlich.
 6. **Größere Ganzzahlen:** Falls `u64`-Werte über `i64::MAX` nötig werden, muss das CBOR-Profil erweitert und versioniert werden.
 7. **Persistenz:** Der Single-File-Container wird beim Speichern komplett neu verschlüsselt. Für große Vaults und Sync folgt ein inkrementeller Record-Store (SQLite) mit Item-Historie und Auto-Lock.
-8. **Format-Freeze:** Container- und Record-Format werden nach Krypto-Review und M1-Exit eingefroren; Golden Vectors für Container-Records folgen.
+8. **Format-Freeze:** Golden Vectors für Container-, Attachment- und Sync-Records sowie deterministische Mutations-/Property-Tests sind vorhanden; der Freeze selbst erfolgt nach unabhängigem Krypto-Review und M1-Exit.

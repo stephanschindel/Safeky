@@ -8,9 +8,17 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+aes = "0.9.4"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+cbc = { version = "0.2.1", features = ["alloc", "block-padding"] }
+chrono = "0.4.46"
 csv = "1.4.0"
+hkdf = "0.13.0"
+hmac = "0.13.0"
 keepass = { version = "0.18.9", features = ["save_kdbx4"] }
 safeky-crypto = { path = "../safeky-crypto" }
 safeky-model = { path = "../safeky-model" }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+zeroize = "1.9"
