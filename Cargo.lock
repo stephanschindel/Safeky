@@ -2949,173 +2949,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "safeky-bridge"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "safeky-cli"
-version = "0.1.0"
-dependencies = [
- "safeky-crypto",
- "safeky-export",
- "safeky-import",
- "safeky-model",
- "safeky-otp",
- "safeky-p2p",
- "safeky-p2p-iroh",
- "safeky-vault",
- "rpassword",
- "rusqlite",
- "tokio",
-]
-
-[[package]]
-name = "safeky-crypto"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "chacha20poly1305",
- "ed25519-dalek",
- "getrandom 0.4.4",
- "hkdf",
- "ml-dsa",
- "ml-kem",
- "sha2 0.11.3",
- "subtle",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "safeky-export"
-version = "0.1.0"
-dependencies = [
- "csv",
- "safeky-import",
- "safeky-model",
- "serde_json",
-]
-
-[[package]]
-name = "safeky-ffi"
-version = "0.1.0"
-dependencies = [
- "safeky-crypto",
- "safeky-export",
- "safeky-import",
- "safeky-model",
- "safeky-otp",
- "safeky-p2p",
- "safeky-p2p-iroh",
- "safeky-vault",
- "qrcode",
- "rusqlite",
- "tokio",
- "uniffi",
-]
-
-[[package]]
-name = "safeky-import"
-version = "0.1.0"
-dependencies = [
- "aes",
- "argon2",
- "cbc",
- "chrono",
- "csv",
- "hkdf",
- "hmac 0.13.0",
- "keepass",
- "safeky-crypto",
- "safeky-model",
- "serde_json",
- "sha2 0.11.3",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "safeky-model"
-version = "0.1.0"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
-name = "safeky-otp"
-version = "0.1.0"
-dependencies = [
- "hmac 0.13.0",
- "safeky-model",
- "sha1",
- "sha2 0.11.3",
-]
-
-[[package]]
-name = "safeky-p2p"
-version = "0.1.0"
-dependencies = [
- "safeky-crypto",
- "safeky-model",
- "safeky-sync",
- "rusqlite",
- "sha2 0.11.3",
- "zeroize",
-]
-
-[[package]]
-name = "safeky-p2p-iroh"
-version = "0.1.0"
-dependencies = [
- "iroh",
- "iroh-mdns-address-lookup",
- "n0-error",
- "safeky-crypto",
- "safeky-model",
- "safeky-p2p",
- "tokio",
-]
-
-[[package]]
-name = "safeky-sync"
-version = "0.1.0"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
-name = "safeky-vault"
-version = "0.1.0"
-dependencies = [
- "safeky-crypto",
- "safeky-model",
- "sha2 0.11.3",
- "zeroize",
-]
-
-[[package]]
-name = "safeky-wasm"
-version = "0.1.0"
-dependencies = [
- "p256",
- "safeky-crypto",
- "safeky-model",
- "safeky-otp",
- "safeky-vault",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "url",
- "wasm-bindgen",
- "zeroize",
-]
-
-[[package]]
 name = "password-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3760,6 +3593,173 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "safeky-bridge"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "safeky-cli"
+version = "0.1.0"
+dependencies = [
+ "rpassword",
+ "rusqlite",
+ "safeky-crypto",
+ "safeky-export",
+ "safeky-import",
+ "safeky-model",
+ "safeky-otp",
+ "safeky-p2p",
+ "safeky-p2p-iroh",
+ "safeky-vault",
+ "tokio",
+]
+
+[[package]]
+name = "safeky-crypto"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hkdf",
+ "ml-dsa",
+ "ml-kem",
+ "sha2 0.11.3",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "safeky-export"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "safeky-import",
+ "safeky-model",
+ "serde_json",
+]
+
+[[package]]
+name = "safeky-ffi"
+version = "0.1.0"
+dependencies = [
+ "qrcode",
+ "rusqlite",
+ "safeky-crypto",
+ "safeky-export",
+ "safeky-import",
+ "safeky-model",
+ "safeky-otp",
+ "safeky-p2p",
+ "safeky-p2p-iroh",
+ "safeky-vault",
+ "tokio",
+ "uniffi",
+]
+
+[[package]]
+name = "safeky-import"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "argon2",
+ "cbc",
+ "chrono",
+ "csv",
+ "hkdf",
+ "hmac 0.13.0",
+ "keepass",
+ "safeky-crypto",
+ "safeky-model",
+ "serde_json",
+ "sha2 0.11.3",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "safeky-model"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "safeky-otp"
+version = "0.1.0"
+dependencies = [
+ "hmac 0.13.0",
+ "safeky-model",
+ "sha1",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "safeky-p2p"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "safeky-crypto",
+ "safeky-model",
+ "safeky-sync",
+ "sha2 0.11.3",
+ "zeroize",
+]
+
+[[package]]
+name = "safeky-p2p-iroh"
+version = "0.1.0"
+dependencies = [
+ "iroh",
+ "iroh-mdns-address-lookup",
+ "n0-error",
+ "safeky-crypto",
+ "safeky-model",
+ "safeky-p2p",
+ "tokio",
+]
+
+[[package]]
+name = "safeky-sync"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "safeky-vault"
+version = "0.1.0"
+dependencies = [
+ "safeky-crypto",
+ "safeky-model",
+ "sha2 0.11.3",
+ "zeroize",
+]
+
+[[package]]
+name = "safeky-wasm"
+version = "0.1.0"
+dependencies = [
+ "p256",
+ "safeky-crypto",
+ "safeky-model",
+ "safeky-otp",
+ "safeky-vault",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "url",
+ "wasm-bindgen",
+ "zeroize",
+]
 
 [[package]]
 name = "salsa20"

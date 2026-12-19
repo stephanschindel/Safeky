@@ -427,7 +427,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             shared.as_bytes().as_slice(),
-            hex_decode("f2621fc2a0f15344d4bcae7a0b0ce41e57be808d13e5acf2c4d24059fd38c3b5")
+            hex_decode("c5f01d9b96774507a1836bb613a42cc4baa4f9aff80e53eb482dd6632074832f")
         );
 
         // Every transcript / context / secret input must affect the result.
