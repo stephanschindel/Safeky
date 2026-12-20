@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   RUST_BACKTRACE: "1"
 
 jobs:
@@ -133,17 +133,49 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | tee clippy.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            matches="$(grep -nE 'error(\[|:)' clippy.log | head -n 30 || true)"
-            if [ -z "$matches" ]; then
-              matches="$(tail -n 30 clippy.log)"
-            fi
-            printf '%s\n' "$matches" | while IFS= read -r line; do
-              echo "::error::${line//%/%25}"
-            done
-          fi
+          cargo clippy --all-targets --message-format=json -- -D warnings > clippy.json 2> clippy.err
+          status=$?
+          python3 - <<'PY'
+          import json
+          emitted = 0
+          try:
+              for line in open("clippy.json", encoding="utf-8", errors="replace"):
+                  line = line.strip()
+                  if not line.startswith("{"):
+                      continue
+                  try:
+                      obj = json.loads(line)
+                  except Exception:
+                      continue
+                  if obj.get("reason") != "compiler-message":
+                      continue
+                  msg = obj.get("message") or {}
+                  if msg.get("level") not in ("error", "warning"):
+                      continue
+                  text = (msg.get("message") or "").splitlines()[0][:500]
+                  code = (msg.get("code") or {}).get("code") or ""
+                  spans = msg.get("spans") or [{}]
+                  sp = next((s for s in spans if s.get("is_primary")), spans[0]) if spans else {}
+                  file_name = sp.get("file_name", "")
+                  line_no = sp.get("line_start", 1)
+                  col_no = sp.get("column_start", 1)
+                  title = f"Clippy {code}".strip()
+                  safe = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+                  print(f"::error file={file_name},line={line_no},col={col_no},title={title}::{safe}")
+                  emitted += 1
+                  if emitted >= 20:
+                      break
+          except FileNotFoundError:
+              pass
+          if emitted == 0:
+              try:
+                  tail = open("clippy.err", encoding="utf-8", errors="replace").read().splitlines()[-20:]
+              except FileNotFoundError:
+                  tail = []
+              for line in tail:
+                  safe = line.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+                  print(f"::error::{safe}")
+          PY
           exit "$status"
       - name: Contrast check
         working-directory: apps/desktop
