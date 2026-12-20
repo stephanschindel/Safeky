@@ -19,11 +19,13 @@ import org.safeky.android.crypto.BiometricUnlock
 import uniffi.safeky_ffi.ApplySyncSummary
 import uniffi.safeky_ffi.DeviceEntryRecord
 import uniffi.safeky_ffi.ExportOutputRecord
+import uniffi.safeky_ffi.FolderConflictRecord
 import uniffi.safeky_ffi.FolderRecord
 import uniffi.safeky_ffi.ImportApplySummary
 import uniffi.safeky_ffi.ImportPreviewRecord
 import uniffi.safeky_ffi.InviteRecord
 import uniffi.safeky_ffi.IrohSession
+import uniffi.safeky_ffi.ItemConflictRecord
 import uniffi.safeky_ffi.ItemKindRecord
 import uniffi.safeky_ffi.ItemRecord
 import uniffi.safeky_ffi.ItemSummary
@@ -61,6 +63,12 @@ data class AutofillLogin(
     val username: String,
     val password: String,
 )
+
+/** A sync peer rotated the vault to a newer epoch; local keys must follow. */
+class EpochUpdateRequiredException(val epoch: Long) :
+    IllegalStateException(
+        "Neue Epoche $epoch vom Peer erhalten: Passphrase und Recovery-Code zur lokalen Schlüsselrotation eingeben.",
+    )
 
 /**
  * Owns the unlocked FFI sessions and the encrypted local container.
@@ -475,9 +483,126 @@ class VaultRepository(
     suspend fun syncWithPeer(deviceName: String, peer: SyncPeer): ApplySyncSummary = lockedIo {
         val active = requireSessionLocked()
         val sync = ensureIrohSessionLocked(deviceName)
-        val summary = sync.syncWithPeer(active, peer.endpointId, peer.addresses)
+        try {
+            val summary = sync.syncWithPeer(active, peer.endpointId, peer.addresses)
+            persistLocked(active)
+            summary
+        } catch (error: Throwable) {
+            val nodeEpoch = runCatching { sync.epoch() }.getOrNull()
+            val vaultEpoch = active.summary().epoch
+            if (nodeEpoch != null && nodeEpoch > vaultEpoch) {
+                throw EpochUpdateRequiredException(nodeEpoch)
+            }
+            throw error
+        }
+    }
+
+    /** New epoch delivered by a peer that still has to be adopted locally. */
+    suspend fun syncPendingEpoch(deviceName: String): Long? = lockedIo {
+        val active = session ?: return@lockedIo null
+        val sync = runCatching { ensureIrohSessionLocked(deviceName) }.getOrNull()
+            ?: return@lockedIo null
+        val nodeEpoch = runCatching { sync.epoch() }.getOrNull() ?: return@lockedIo null
+        if (nodeEpoch > active.summary().epoch) nodeEpoch else null
+    }
+
+    suspend fun syncItemConflicts(deviceName: String): List<ItemConflictRecord> = lockedIo {
+        ensureIrohSessionLocked(deviceName).itemConflicts()
+    }
+
+    suspend fun syncFolderConflicts(deviceName: String): List<FolderConflictRecord> = lockedIo {
+        ensureIrohSessionLocked(deviceName).folderConflicts()
+    }
+
+    private fun finishConflictResolutionLocked(
+        sync: IrohSession,
+        active: VaultSession,
+    ): ApplySyncSummary? {
+        sync.save()
+        if (sync.itemConflicts().isNotEmpty() || sync.folderConflicts().isNotEmpty()) {
+            return null
+        }
+        val summary = sync.applyToVault(active)
         persistLocked(active)
-        summary
+        return summary
+    }
+
+    suspend fun syncResolveItemField(
+        deviceName: String,
+        itemId: String,
+        field: String,
+        optionIndex: Int,
+    ): ApplySyncSummary? = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.resolveItemConflictField(itemId, field, optionIndex.toUInt())
+        finishConflictResolutionLocked(sync, active)
+    }
+
+    suspend fun syncResolveItemLifecycle(
+        deviceName: String,
+        itemId: String,
+        keep: Boolean,
+    ): ApplySyncSummary? = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.resolveItemConflictLifecycle(itemId, keep)
+        finishConflictResolutionLocked(sync, active)
+    }
+
+    suspend fun syncResolveFolderField(
+        deviceName: String,
+        folderId: String,
+        field: String,
+        optionIndex: Int,
+    ): ApplySyncSummary? = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.resolveFolderConflictField(folderId, field, optionIndex.toUInt())
+        finishConflictResolutionLocked(sync, active)
+    }
+
+    suspend fun syncResolveFolderLifecycle(
+        deviceName: String,
+        folderId: String,
+        keep: Boolean,
+    ): ApplySyncSummary? = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.resolveFolderConflictLifecycle(folderId, keep)
+        finishConflictResolutionLocked(sync, active)
+    }
+
+    suspend fun revokeDevice(
+        deviceName: String,
+        targetDeviceId: String,
+        passphrase: String,
+        recoveryCode: String,
+    ) = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        sync.revokeDevice(active, targetDeviceId, passphrase, recoveryCode, null)
+        persistLocked(active)
+        settings.removePeer(targetDeviceId)
+    }
+
+    suspend fun completeEpochRotation(
+        deviceName: String,
+        passphrase: String,
+        recoveryCode: String,
+    ): ApplySyncSummary = lockedIo {
+        val active = requireSessionLocked()
+        val sync = ensureIrohSessionLocked(deviceName)
+        val oldEpoch = active.summary().epoch
+        try {
+            val summary = sync.completeEpochRotation(active, passphrase, recoveryCode, null)
+            persistLocked(active)
+            summary
+        } catch (error: Throwable) {
+            val rotated = runCatching { active.summary().epoch > oldEpoch }.getOrDefault(false)
+            if (rotated) runCatching { persistLocked(active) }
+            throw error
+        }
     }
 
     suspend fun pairingJoinStart(inviteText: String, deviceName: String): JoinStartRecord = lockedIo {

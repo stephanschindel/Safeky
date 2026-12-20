@@ -90,9 +90,16 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   SAS-basiert bestätigen (`IrohSession`), Pairing als neues Gerät per
   Einladungstext im Onboarding (`PairingJoin`, inkl. neuem Vault und
   Recovery-Code), Peers mit gelerntem Endpoint/Adresshinweisen speichern und
-  bidirektional synchronisieren (`sync_with_peer`), optional eigene Relay-URLs
-  konfigurieren; manueller Sync-Bundle-Export/-Import bleibt als Fallback.
-  `INTERNET`/`ACCESS_NETWORK_STATE` sind dafür im Manifest gesetzt.
+  bidirektional synchronisieren (`sync_with_peer`), Gerätewiderruf mit
+  Schlüsselrotation (Passphrase + Recovery-Code erforderlich; entfernt den
+  Peer lokal), Übernahme einer vom Peer gelieferten neuen Epoche
+  (`complete_epoch_rotation` mit Passphrase + Recovery-Code) sowie
+  Konfliktlöse-UI für Item-/Ordner-Feldkonflikte und Lösch-/Bearbeiten-Konflikte
+  (Kandidatenwerte auswählen bzw. Eintrag/Ordner behalten oder endgültig
+  löschen; Übernahme in den Vault, sobald keine Konflikte mehr offen sind),
+  optional eigene Relay-URLs konfigurieren; manueller Sync-Bundle-Export/-Import
+  bleibt als Fallback. `INTERNET`/`ACCESS_NETWORK_STATE` sind dafür im Manifest
+  gesetzt.
 - **Darstellung:** Vier lokale Farbschemata (Hell, Dunkel, System, Hoher
   Kontrast) über gemeinsame Compose-Farbrollen.
 
@@ -103,9 +110,6 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   Android-UI überträgt ihn daher als kopierbaren Text. `qr_matrix` in der
   FFI-Schicht kann kurze Texte als Matrix liefern, Kamera-Scanning ist nicht
   angebunden.
-- **Gerätewiderruf/Epochenrotation und Konfliktlöse-UI** sind auf Android noch
-  nicht ausgebaut (FFI-seitig existiert bislang keine High-Level-Revokation;
-  Konflikte melden den Fehler, ohne Auflösungsdialog).
 - **Kein CredentialProviderService/Passkey-Provider:** Android-14-Credential-
   Manager, Passkey-Erstellung/-Anmeldung (ES256) und Passkey-Verwaltungs-UI
   fehlen; die FFI-Schicht hat derzeit keine WebAuthn-/Signier-Bindings.
@@ -131,7 +135,7 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
 - **Kein externes Audit:** Alpha-Entwurf; Restrisiken siehe
   [`docs/reviews/2026-12-19-internal-deep-review.md`](../../docs/reviews/2026-12-19-internal-deep-review.md).
 
-## Verifikation (Windows 11, 19. Dezember 2026)
+## Verifikation (Windows 11, 19./20. Dezember 2026)
 
 - `scripts/generate-bindings.ps1` → Kotlin-Bindings erzeugt (UniFFI 0.33,
   `java_8_compatible` über [`crates/safeky-ffi/uniffi.toml`](../../crates/safeky-ffi/uniffi.toml)
@@ -156,7 +160,14 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   `AndroidRuntime`-Fehler.
 - **Transport-Stand (FFI):** `cargo test --workspace` (inkl. `transport_flow`:
   QR-Matrix, SAS-Pairing mit falschem/korrektem Code, Erstsnapshot,
-  Peer-Lernen, bidirektionaler iroh-Sync, stabile Endpoint-ID) grün.
+  Peer-Lernen, bidirektionaler iroh-Sync, stabile Endpoint-ID) grün; neuer
+  Test `conflict_resolution_revocation_and_epoch_update` deckt Drei-Geräte-
+  Paarung, Offline-Feldkonflikt mit Kandidaten/Auflösung, Widerruf mit
+  falscher/richtiger Passphrase, Epochenrotation sowie abgelehnten Widerruf
+  des widerrufenen Geräts ab.
+- **Android-Build (20. Dezember 2026):** Bindings neu generiert,
+  `.\gradlew.bat compileDebugKotlin` mit Android SDK 36 erfolgreich (ohne
+  native `jniLibs`).
 - **Offen:** Zwei-Geräte-/Mehrgeräte-Paarung und Sync zwischen echtem
   Android-Gerät und Desktop (Cross-NAT/CGNAT), UI-/Autofill-/Biometrie-Smoke-
   Tests, Instrumentationstests, Release-Signierung.

@@ -12,17 +12,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use safeky_crypto::random_array;
+use safeky_crypto::SymmetricKey;
 use safeky_model::Folder;
 use safeky_p2p::DeviceIdentity;
 use safeky_p2p_iroh::{
     DiscoveryMode, EndpointConfig, IrohSyncNode, PairingInvite, PendingJoiner,
     endpoint_addr_from_hints, endpoint_addr_hints,
 };
-use safeky_vault::{VaultFile, VaultId};
+use safeky_vault::{RecoveryCode, VaultFile, VaultId};
 use rusqlite::Connection;
 use tokio::runtime::Runtime;
 
-use crate::convert::{decode_hex_16, hex_encode, i64_to_u64, kdf_params, now_secs, u64_to_i64};
+use crate::convert::{
+    decode_hex_16, hex_encode, i64_to_u64, kdf_params, now_secs, u64_to_i64,
+};
 use crate::error::FfiError;
 use crate::records::{
     ApplySyncSummary, DeviceEntryRecord, FolderConflictRecord, InviteRecord, ItemConflictRecord,
@@ -30,7 +33,9 @@ use crate::records::{
     TransportDiscovery,
 };
 use crate::sync::{
-    apply_data_to_vault, collect_node_data, open_node_store, publish_data_to_node, vault_sync_data,
+    apply_data_to_vault, collect_node_data, folder_conflicts_from_node, item_conflicts_from_node,
+    open_node_store, publish_data_to_node, resolve_folder_field_on_node,
+    resolve_item_field_on_node, vault_sync_data,
 };
 use crate::vault::VaultSession;
 
@@ -182,6 +187,14 @@ pub fn open_iroh_session(
         conn: Mutex::new(conn),
         node: Mutex::new(Some(node)),
     }))
+}
+
+fn verify_vault_passphrase(vault: &Arc<VaultSession>, passphrase: &str) -> Result<(), FfiError> {
+    let sealed = vault.lock()?.seal()?.to_bytes()?;
+    let file = VaultFile::from_bytes(&sealed)?;
+    file.unlock(passphrase.as_bytes())
+        .map_err(|_| FfiError::vault("passphrase is incorrect"))?;
+    Ok(())
 }
 
 /// iroh-backed sync node bound to a persistent endpoint.
@@ -461,20 +474,7 @@ impl IrohSession {
             .as_ref()
             .ok_or_else(|| FfiError::sync("transport session is closed"))?;
         self.runtime
-            .block_on(node.with_node(|inner| {
-                let mut out = Vec::new();
-                let ids: Vec<[u8; 16]> = inner.item_ids().copied().collect();
-                for id in ids {
-                    let fields = inner.item_conflicts(&id)?;
-                    if !fields.is_empty() {
-                        out.push(ItemConflictRecord {
-                            item_id: hex_encode(&id),
-                            fields,
-                        });
-                    }
-                }
-                Ok(out)
-            }))
+            .block_on(node.with_node(|inner| item_conflicts_from_node(inner)))
             .map_err(transport_err)
     }
 
@@ -484,19 +484,91 @@ impl IrohSession {
             .as_ref()
             .ok_or_else(|| FfiError::sync("transport session is closed"))?;
         self.runtime
+            .block_on(node.with_node(|inner| folder_conflicts_from_node(inner)))
+            .map_err(transport_err)
+    }
+
+    /// Resolve an item field conflict by selecting one candidate value. Call
+    /// `save` afterwards and `apply_to_vault` once no conflicts remain.
+    pub fn resolve_item_conflict_field(
+        &self,
+        item_id: String,
+        field: String,
+        option_index: u32,
+    ) -> Result<(), FfiError> {
+        let id = decode_hex_16(&item_id, "item id")?;
+        let guard = self.lock_node()?;
+        let node = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::sync("transport session is closed"))?;
+        self.runtime
             .block_on(node.with_node(|inner| {
-                let mut out = Vec::new();
-                let ids: Vec<[u8; 16]> = inner.folder_ids().copied().collect();
-                for id in ids {
-                    let fields = inner.folder_conflicts(&id)?;
-                    if !fields.is_empty() {
-                        out.push(FolderConflictRecord {
-                            folder_id: hex_encode(&id),
-                            fields,
-                        });
-                    }
+                resolve_item_field_on_node(inner, &id, &field, option_index)
+                    .map_err(|err| safeky_p2p::P2pError::Format(err.to_string()))
+            }))
+            .map_err(transport_err)
+    }
+
+    /// Resolve an item delete/edit conflict (`keep == true` restores).
+    pub fn resolve_item_conflict_lifecycle(
+        &self,
+        item_id: String,
+        keep: bool,
+    ) -> Result<(), FfiError> {
+        let id = decode_hex_16(&item_id, "item id")?;
+        let guard = self.lock_node()?;
+        let node = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::sync("transport session is closed"))?;
+        self.runtime
+            .block_on(node.with_node(|inner| {
+                if keep {
+                    inner.restore_item(&id)
+                } else {
+                    inner.delete_item(&id)
                 }
-                Ok(out)
+            }))
+            .map_err(transport_err)
+    }
+
+    /// Resolve a folder field conflict by selecting one candidate value.
+    pub fn resolve_folder_conflict_field(
+        &self,
+        folder_id: String,
+        field: String,
+        option_index: u32,
+    ) -> Result<(), FfiError> {
+        let id = decode_hex_16(&folder_id, "folder id")?;
+        let guard = self.lock_node()?;
+        let node = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::sync("transport session is closed"))?;
+        self.runtime
+            .block_on(node.with_node(|inner| {
+                resolve_folder_field_on_node(inner, &id, &field, option_index)
+                    .map_err(|err| safeky_p2p::P2pError::Format(err.to_string()))
+            }))
+            .map_err(transport_err)
+    }
+
+    /// Resolve a folder delete/edit conflict (`keep == true` restores).
+    pub fn resolve_folder_conflict_lifecycle(
+        &self,
+        folder_id: String,
+        keep: bool,
+    ) -> Result<(), FfiError> {
+        let id = decode_hex_16(&folder_id, "folder id")?;
+        let guard = self.lock_node()?;
+        let node = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::sync("transport session is closed"))?;
+        self.runtime
+            .block_on(node.with_node(|inner| {
+                if keep {
+                    inner.restore_folder(&id)
+                } else {
+                    inner.delete_folder(&id)
+                }
             }))
             .map_err(transport_err)
     }
@@ -545,7 +617,9 @@ impl IrohSession {
 
     /// Publish the vault, sync with the given peer, apply the merged result to
     /// the vault and persist the sync store. Conflicts are returned as an
-    /// error while the synced state remains in the node.
+    /// error while the synced state remains saved in the node. If the peer
+    /// delivered a newer epoch, the node is not persisted yet; the caller must
+    /// run `complete_epoch_rotation` with passphrase and recovery code.
     pub fn sync_with_peer(
         &self,
         vault: Arc<VaultSession>,
@@ -553,12 +627,13 @@ impl IrohSession {
         address_hints: Vec<String>,
     ) -> Result<ApplySyncSummary, FfiError> {
         let data = vault_sync_data(&vault)?;
+        let vault_epoch = vault.sync_keys_snapshot()?.epoch();
         let addr = endpoint_addr_from_hints(&endpoint_id, &address_hints).map_err(transport_err)?;
         let guard = self.lock_node()?;
         let node = guard
             .as_ref()
             .ok_or_else(|| FfiError::sync("transport session is closed"))?;
-        let snapshot = self.runtime.block_on(async {
+        let outcome = self.runtime.block_on(async {
             node.with_node(|inner| publish_data_to_node(inner, &data))
                 .await
                 .map_err(transport_err)?;
@@ -566,12 +641,120 @@ impl IrohSession {
                 Ok(result) => result.map_err(transport_err)?,
                 Err(_) => return Err(FfiError::sync("sync timed out")),
             }
-            node.with_node(|inner| collect_node_data(inner))
+            if node.epoch().await > vault_epoch {
+                return Ok(Err(FfiError::sync(
+                    "EPOCH_UPDATE_REQUIRED: der Peer hat eine neue Epoche geliefert; \
+                     Passphrase und Recovery-Code zur lokalen Schlüsselrotation eingeben",
+                )));
+            }
+            let collected = node
+                .with_node(|inner| collect_node_data(inner))
                 .await
-                .map_err(transport_err)
+                .map_err(transport_err);
+            Ok(collected)
         })?;
+        match outcome {
+            Ok(snapshot) => {
+                self.save_with_node(node)?;
+                drop(guard);
+                apply_data_to_vault(&snapshot, &vault)
+            }
+            Err(error) => {
+                // Keep synced state (including conflicts) in the encrypted
+                // store so the user can resolve it after a restart.
+                self.save_with_node(node)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Revoke another active device and rotate RootKey, VaultKey and epoch.
+    /// Requires the current passphrase and the recovery code; both wraps are
+    /// replaced with fresh salts. Persist the vault backup afterwards.
+    pub fn revoke_device(
+        &self,
+        vault: Arc<VaultSession>,
+        target_device_id: String,
+        passphrase: String,
+        recovery_code: String,
+        kdf: Option<crate::records::KdfConfig>,
+    ) -> Result<(), FfiError> {
+        let target = decode_hex_16(&target_device_id, "device id")?;
+        let recovery = RecoveryCode::parse(&recovery_code)?;
+        let params = kdf_params(kdf)?;
+        verify_vault_passphrase(&vault, &passphrase)?;
+        let new_root = SymmetricKey::generate()?;
+        let new_vault = SymmetricKey::generate()?;
+        let guard = self.lock_node()?;
+        let node = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::sync("transport session is closed"))?;
+        let new_epoch = self.runtime.block_on(node.epoch()) + 1;
+        self.runtime
+            .block_on(node.revoke_device(target, new_root.clone(), new_vault.clone()))
+            .map_err(transport_err)?;
+        {
+            let mut unlocked = vault.lock()?;
+            unlocked.rotate_keys(
+                new_epoch,
+                new_root,
+                new_vault,
+                passphrase.as_bytes(),
+                &recovery,
+                params,
+            )?;
+        }
+        self.save_with_node(node)?;
+        Ok(())
+    }
+
+    /// Adopt a newer epoch delivered by a sync peer into the local vault.
+    /// Rotates the local keys using the supplied passphrase and recovery code,
+    /// replaces the vault state with the new-epoch snapshot and persists the
+    /// sync store. Persist the vault backup afterwards.
+    pub fn complete_epoch_rotation(
+        &self,
+        vault: Arc<VaultSession>,
+        passphrase: String,
+        recovery_code: String,
+        kdf: Option<crate::records::KdfConfig>,
+    ) -> Result<ApplySyncSummary, FfiError> {
+        let recovery = RecoveryCode::parse(&recovery_code)?;
+        let params = kdf_params(kdf)?;
+        verify_vault_passphrase(&vault, &passphrase)?;
+        let vault_epoch = vault.sync_keys_snapshot()?.epoch();
+        let guard = self.lock_node()?;
+        let node = guard
+            .as_ref()
+            .ok_or_else(|| FfiError::sync("transport session is closed"))?;
+        let (node_epoch, root_key, vault_key, snapshot) = self
+            .runtime
+            .block_on(node.with_node(|inner| {
+                let epoch = inner.epoch();
+                if epoch <= vault_epoch {
+                    return Err(safeky_p2p::P2pError::Format(
+                        "no newer epoch to adopt".into(),
+                    ));
+                }
+                let (root_key, vault_key) = inner.epoch_keys();
+                let snapshot = collect_node_data(inner);
+                Ok((epoch, root_key, vault_key, snapshot))
+            }))
+            .map_err(transport_err)?;
+        {
+            let mut unlocked = vault.lock()?;
+            unlocked.rotate_keys(
+                node_epoch,
+                root_key,
+                vault_key,
+                passphrase.as_bytes(),
+                &recovery,
+                params,
+            )?;
+        }
         self.save_with_node(node)?;
         drop(guard);
+        let snapshot = snapshot?;
         apply_data_to_vault(&snapshot, &vault)
     }
 

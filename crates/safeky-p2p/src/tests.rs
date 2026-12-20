@@ -934,8 +934,10 @@ fn folders_and_attachments_sync_with_conflict_resolution() {
     assert_eq!(conflicts, vec!["name".to_owned()]);
     assert!(alice.folder_model(&work_id.to_bytes()).is_err());
 
-    // Choosing one value through a new edit resolves the conflict on both nodes.
-    alice.set_folder(&renamed_alice).unwrap();
+    // Choosing one value resolves the conflict on both nodes.
+    alice
+        .resolve_folder_field(&work_id.to_bytes(), "name", Value::text("Arbeit"))
+        .unwrap();
     alice.sync_with(&mut bob).unwrap();
     assert_eq!(
         bob.folder_model(&work_id.to_bytes()).unwrap(),

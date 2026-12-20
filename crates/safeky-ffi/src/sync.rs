@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use safeky_model::AttachmentId;
+use safeky_model::{AttachmentId, Value};
 use safeky_p2p::{
     DeviceIdentity, DeviceStatus, PairingOffer, SyncNode, pairing_offer_commitment, pairing_sas,
 };
@@ -23,8 +23,8 @@ use crate::convert::{
 };
 use crate::error::FfiError;
 use crate::records::{
-    ApplySyncSummary, DeviceEntryRecord, FolderConflictRecord, FolderRecord, ItemConflictRecord,
-    ItemRecord, PairingOfferInfo,
+    ApplySyncSummary, ConflictFieldRecord, DeviceEntryRecord, FolderConflictRecord, FolderRecord,
+    ItemConflictRecord, ItemRecord, PairingOfferInfo,
 };
 use crate::vault::VaultSession;
 
@@ -141,6 +141,160 @@ pub(crate) fn collect_node_data(node: &SyncNode) -> Result<NodeVaultData, safeky
         folders,
         attachments,
     })
+}
+
+/// Display-safe rendering of a conflict candidate (mirrors the desktop UI:
+/// text values are redacted, structured values show only their size).
+fn value_to_display(value: &Value) -> String {
+    match value {
+        Value::Null => "(nicht gesetzt)".to_owned(),
+        Value::Bool(value) => value.to_string(),
+        Value::Int(value) => value.to_string(),
+        Value::Text(_) => "[Text redacted]".to_owned(),
+        Value::Bytes(bytes) => format!("[{} Bytes]", bytes.len()),
+        Value::Array(values) => format!("[{} Einträge]", values.len()),
+        Value::Map(entries) => format!("[Objekt mit {} Feldern]", entries.len()),
+    }
+}
+
+pub(crate) fn item_conflicts_from_node(
+    node: &SyncNode,
+) -> Result<Vec<ItemConflictRecord>, safeky_p2p::P2pError> {
+    let mut out = Vec::new();
+    for id in node.item_ids().copied().collect::<Vec<_>>() {
+        let conflicts = node.item_conflicts(&id)?;
+        if conflicts.is_empty() {
+            continue;
+        }
+        let doc = node
+            .item(&id)
+            .ok_or_else(|| safeky_p2p::P2pError::Format("item disappeared".into()))?;
+        let title = node
+            .item_model(&id)
+            .ok()
+            .flatten()
+            .map(|item| item.title.clone())
+            .or_else(|| match doc.field_values("title").as_slice() {
+                [Value::Text(title)] => Some(title.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| hex_encode(&id));
+        let lifecycle_conflict = conflicts.iter().any(|name| name == "lifecycle");
+        let mut fields = Vec::new();
+        for name in doc.field_names() {
+            if name == "lifecycle" || name == "updated_at" {
+                continue;
+            }
+            if doc.has_field_conflict(name) {
+                fields.push(ConflictFieldRecord {
+                    name: name.clone(),
+                    values: doc
+                        .field_values(name)
+                        .into_iter()
+                        .map(value_to_display)
+                        .collect(),
+                });
+            }
+        }
+        out.push(ItemConflictRecord {
+            item_id: hex_encode(&id),
+            title,
+            lifecycle_conflict,
+            fields,
+        });
+    }
+    out.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.item_id.cmp(&b.item_id)));
+    Ok(out)
+}
+
+pub(crate) fn folder_conflicts_from_node(
+    node: &SyncNode,
+) -> Result<Vec<FolderConflictRecord>, safeky_p2p::P2pError> {
+    let mut out = Vec::new();
+    for id in node.folder_ids().copied().collect::<Vec<_>>() {
+        let conflicts = node.folder_conflicts(&id)?;
+        if conflicts.is_empty() {
+            continue;
+        }
+        let doc = node
+            .folder(&id)
+            .ok_or_else(|| safeky_p2p::P2pError::Format("folder disappeared".into()))?;
+        let name = node
+            .folder_model(&id)
+            .ok()
+            .flatten()
+            .map(|folder| folder.name.clone())
+            .or_else(|| match doc.field_values("name").as_slice() {
+                [Value::Text(name)] => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| hex_encode(&id));
+        let lifecycle_conflict = conflicts.iter().any(|name| name == "lifecycle");
+        let mut fields = Vec::new();
+        for field in doc.field_names() {
+            if field == "lifecycle" {
+                continue;
+            }
+            if doc.has_field_conflict(field) {
+                fields.push(ConflictFieldRecord {
+                    name: field.clone(),
+                    values: doc
+                        .field_values(field)
+                        .into_iter()
+                        .map(value_to_display)
+                        .collect(),
+                });
+            }
+        }
+        out.push(FolderConflictRecord {
+            folder_id: hex_encode(&id),
+            name,
+            lifecycle_conflict,
+            fields,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.folder_id.cmp(&b.folder_id)));
+    Ok(out)
+}
+
+pub(crate) fn resolve_item_field_on_node(
+    node: &mut SyncNode,
+    item_id: &[u8; 16],
+    field: &str,
+    option_index: u32,
+) -> Result<(), FfiError> {
+    let doc = node
+        .item(item_id)
+        .ok_or_else(|| FfiError::not_found("item not found"))?;
+    let index = usize::try_from(option_index)
+        .map_err(|_| FfiError::invalid("conflict option index is out of range"))?;
+    let value = (*doc
+        .field_values(field)
+        .get(index)
+        .ok_or_else(|| FfiError::invalid("conflict option index is out of range"))?)
+    .clone();
+    node.resolve_field(item_id, field, value)?;
+    Ok(())
+}
+
+pub(crate) fn resolve_folder_field_on_node(
+    node: &mut SyncNode,
+    folder_id: &[u8; 16],
+    field: &str,
+    option_index: u32,
+) -> Result<(), FfiError> {
+    let doc = node
+        .folder(folder_id)
+        .ok_or_else(|| FfiError::not_found("folder not found"))?;
+    let index = usize::try_from(option_index)
+        .map_err(|_| FfiError::invalid("conflict option index is out of range"))?;
+    let value = (*doc
+        .field_values(field)
+        .get(index)
+        .ok_or_else(|| FfiError::invalid("conflict option index is out of range"))?)
+    .clone();
+    node.resolve_folder_field(folder_id, field, value)?;
+    Ok(())
 }
 
 pub(crate) fn apply_data_to_vault(
@@ -392,38 +546,76 @@ impl SyncSession {
         Ok(folders.iter().map(folder_to_record).collect())
     }
 
-    /// Unresolved item field/lifecycle conflicts.
+    /// Unresolved item field/lifecycle conflicts with their candidate values.
     pub fn item_conflicts(&self) -> Result<Vec<ItemConflictRecord>, FfiError> {
         let state = self.lock()?;
-        let ids: Vec<[u8; 16]> = state.node.item_ids().copied().collect();
-        let mut out = Vec::new();
-        for id in ids {
-            let fields = state.node.item_conflicts(&id)?;
-            if !fields.is_empty() {
-                out.push(ItemConflictRecord {
-                    item_id: hex_encode(&id),
-                    fields,
-                });
-            }
-        }
-        Ok(out)
+        Ok(item_conflicts_from_node(&state.node)?)
     }
 
-    /// Unresolved folder conflicts.
+    /// Unresolved folder conflicts with their candidate values.
     pub fn folder_conflicts(&self) -> Result<Vec<FolderConflictRecord>, FfiError> {
         let state = self.lock()?;
-        let ids: Vec<[u8; 16]> = state.node.folder_ids().copied().collect();
-        let mut out = Vec::new();
-        for id in ids {
-            let fields = state.node.folder_conflicts(&id)?;
-            if !fields.is_empty() {
-                out.push(FolderConflictRecord {
-                    folder_id: hex_encode(&id),
-                    fields,
-                });
-            }
+        Ok(folder_conflicts_from_node(&state.node)?)
+    }
+
+    /// Resolve an item field conflict by selecting one of the candidate
+    /// values (index into the `values` list returned by `item_conflicts`).
+    /// Call `apply_to_vault` once no conflicts remain.
+    pub fn resolve_item_conflict_field(
+        &self,
+        item_id: String,
+        field: String,
+        option_index: u32,
+    ) -> Result<(), FfiError> {
+        let id = parse_item_id(&item_id)?.to_bytes();
+        let mut state = self.lock()?;
+        resolve_item_field_on_node(&mut state.node, &id, &field, option_index)
+    }
+
+    /// Resolve an item delete/edit conflict: `keep == true` restores the
+    /// item, `keep == false` finalizes the deletion.
+    pub fn resolve_item_conflict_lifecycle(
+        &self,
+        item_id: String,
+        keep: bool,
+    ) -> Result<(), FfiError> {
+        let id = parse_item_id(&item_id)?.to_bytes();
+        let mut state = self.lock()?;
+        if keep {
+            state.node.restore_item(&id)?;
+        } else {
+            state.node.delete_item(&id)?;
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Resolve a folder field conflict by selecting one candidate value.
+    pub fn resolve_folder_conflict_field(
+        &self,
+        folder_id: String,
+        field: String,
+        option_index: u32,
+    ) -> Result<(), FfiError> {
+        let id = parse_folder_id(&folder_id)?.to_bytes();
+        let mut state = self.lock()?;
+        resolve_folder_field_on_node(&mut state.node, &id, &field, option_index)
+    }
+
+    /// Resolve a folder delete/edit conflict: `keep == true` restores the
+    /// folder, `keep == false` finalizes the deletion.
+    pub fn resolve_folder_conflict_lifecycle(
+        &self,
+        folder_id: String,
+        keep: bool,
+    ) -> Result<(), FfiError> {
+        let id = parse_folder_id(&folder_id)?.to_bytes();
+        let mut state = self.lock()?;
+        if keep {
+            state.node.restore_folder(&id)?;
+        } else {
+            state.node.delete_folder(&id)?;
+        }
+        Ok(())
     }
 
     /// Copy the unlocked vault's current items, folders and attachment blobs

@@ -45,15 +45,21 @@ Bindings und bauen die nativen Bibliotheken für
   `otpauth`-Parsing über die Import-Crate.
 - **Sync-Kern (`SyncSession`):** Geräteidentität und signierte Geräteliste,
   verschlüsselte SQLite-Persistenz (`open_sync_session`), kausale Item-/
-  Ordner-Dokumente inkl. Tombstones, Konfliktabfrage, signierte/verschlüsselte
-  Sync-Bundles (`export_bundle`/`import_bundle`), `publish_vault`/
-  `apply_to_vault`, Pairing-Angebot, Commitment, SAS und `accept_joiner`.
+  Ordner-Dokumente inkl. Tombstones, Konfliktabfrage mit Kandidatenwerten
+  (`item_conflicts`/`folder_conflicts`) und Auflösung
+  (`resolve_item_conflict_*`, `resolve_folder_conflict_*`),
+  signierte/verschlüsselte Sync-Bundles (`export_bundle`/`import_bundle`),
+  `publish_vault`/`apply_to_vault`, Pairing-Angebot, Commitment, SAS und
+  `accept_joiner`.
 - **iroh-Transport (`IrohSession`, `PairingJoin`):** `open_iroh_session` bindet
   einen langlebigen iroh-Endpunkt mit stabilem 32-Byte-Transportschlüssel
   (`generate_transport_key`), optionalen Custom-Relays und mDNS
   (`TransportDiscovery`), ohne n0-Preset. `create_invite`, `pending_pairing`,
-  `confirm_pairing`, `wait_for_peer`/`learned_peer`, `cancel_pairing` und
-  `sync_with_peer` decken den Inviter-Flow und bidirektionalen Sync ab;
+  `confirm_pairing`, `wait_for_peer`/`learned_peer`, `cancel_pairing`,
+  `sync_with_peer`, Konfliktlösung, `revoke_device` (Gerätewiderruf mit
+  RootKey-/VaultKey-/Epochenrotation; prüft Passphrase und Recovery-Code) und
+  `complete_epoch_rotation` (übernimmt eine per Key-Grant gelieferte neue
+  Epoche lokal) decken den Inviter-Flow und bidirektionalen Sync ab;
   `start_pairing_join` + `PairingJoin::confirm` liefern einen frisch
   verschlüsselten Vault samt Recovery-Code und gebundenem Sync-Store.
   `qr_matrix` liefert QR-Matrizen für kurze Texte (der hybride PQ-signierte
@@ -64,10 +70,6 @@ Bindings und bauen die nativen Bibliotheken für
 
 ## Nicht enthalten / offene Anschlüsse
 
-- **Keine High-Level-Revokation/Epochenrotation:** `IrohSession`/`SyncSession`
-  prüfen beim Öffnen, dass Vault- und Store-Epoche übereinstimmen; die
-  Koordination von Gerätewiderruf, Schlüsselrotation, erneutem Öffnen und
-  UI-Konfliktlösung folgt mit der Android-Orchestrierung.
 - **Kein QR-Scanner:** Die FFI-Schicht rendert QR-Matrizen (`qr_matrix`), aber
   scannen/Kamera ist Sache des Clients (Android nutzt derzeit den
   Einladungstext). Volle Einladungen überschreiten die QR-Kapazität.
@@ -106,4 +108,8 @@ Sync-Session mit SQLite-Persistenz, Bundle-Import, Tombstones und
 Pairing-Helfern. `tests/transport_flow.rs` testet den iroh-Transport über die
 FFI-API: Einladung/QR-Matrix, QR-/SAS-Pairing mit falschem und korrektem SAS,
 Erstsnapshot, gelernten Peer, bidirektionalen Sync (`sync_with_peer`) und
-stabile Endpoint-ID beim Wiederöffnen mit demselben Transportschlüssel.
+stabile Endpoint-ID beim Wiederöffnen mit demselben Transportschlüssel; der
+zweite Test deckt Offline-Konflikte mit Kandidaten/Auflösung,
+Gerätewiderruf mit Passphrase-/Recovery-Prüfung und Epochenrotation sowie die
+Übernahme der neuen Epoche durch ein aktives Altgerät und die Ablehnung des
+widerrufenen Geräts ab.

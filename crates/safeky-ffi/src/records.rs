@@ -250,20 +250,36 @@ pub struct PairingOfferInfo {
     pub relay_hints: Vec<String>,
 }
 
+/// Conflicting field with display-safe candidate values. Text values are
+/// redacted; callers choose an option by index (never by parsing the label).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ConflictFieldRecord {
+    pub name: String,
+    pub values: Vec<String>,
+}
+
 /// Unresolved item conflict from a sync node.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ItemConflictRecord {
     pub item_id: String,
-    /// Conflicting field names, or `"lifecycle"` for a delete/edit conflict.
-    pub fields: Vec<String>,
+    /// Best-effort display title, or the hex item id when the item itself has
+    /// an unresolved conflict.
+    pub title: String,
+    pub lifecycle_conflict: bool,
+    /// Conflicting fields with their candidate values.
+    pub fields: Vec<ConflictFieldRecord>,
 }
 
 /// Unresolved folder conflict from a sync node.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FolderConflictRecord {
     pub folder_id: String,
-    /// Conflicting field names, or `"lifecycle"` for a delete/edit conflict.
-    pub fields: Vec<String>,
+    /// Best-effort display name, or the hex folder id when the folder itself
+    /// has an unresolved conflict.
+    pub name: String,
+    pub lifecycle_conflict: bool,
+    /// Conflicting fields with their candidate values.
+    pub fields: Vec<ConflictFieldRecord>,
 }
 
 /// Summary returned after applying sync results to a vault.

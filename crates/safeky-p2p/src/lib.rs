@@ -1942,6 +1942,22 @@ impl SyncNode {
         Ok(())
     }
 
+    /// Resolve a folder field conflict by choosing or entering one value.
+    pub fn resolve_folder_field(
+        &mut self,
+        folder_id: &[u8; 16],
+        field: &str,
+        value: Value,
+    ) -> Result<(), P2pError> {
+        let device = self.identity.device_id();
+        let doc = self
+            .folders
+            .get_mut(folder_id)
+            .ok_or_else(|| P2pError::Format("folder not found".into()))?;
+        doc.update_field(device, field, value);
+        Ok(())
+    }
+
     pub fn delete_folder(&mut self, folder_id: &[u8; 16]) -> Result<(), P2pError> {
         let device = self.identity.device_id();
         let doc = self
