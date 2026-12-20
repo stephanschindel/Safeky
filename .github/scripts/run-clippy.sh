@@ -4,7 +4,8 @@
 set +e
 cargo clippy --all-targets --message-format=json -- -D warnings > clippy.json 2> clippy.err
 status=$?
-python3 - <<'PY'
+if [ "$status" -ne 0 ]; then
+  python3 - <<'PY'
 import json
 
 emitted = 0
@@ -45,8 +46,8 @@ if emitted == 0:
             tail = handle.read().splitlines()[-20:]
     except FileNotFoundError:
         tail = []
-    for line in tail:
-        safe = line.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
-        print(f"::error::{safe}")
+    safe = "%0A".join(line.replace("%", "%25").replace("\r", "") for line in tail)
+    print(f"::error::{safe}")
 PY
+fi
 exit "$status"
