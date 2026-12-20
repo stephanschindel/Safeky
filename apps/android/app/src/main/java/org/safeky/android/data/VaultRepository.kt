@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.safeky.android.crypto.BiometricUnlock
 import uniffi.safeky_ffi.ApplySyncSummary
+import uniffi.safeky_ffi.AttachmentRefRecord
 import uniffi.safeky_ffi.DeviceEntryRecord
 import uniffi.safeky_ffi.ExportOutputRecord
 import uniffi.safeky_ffi.FolderConflictRecord
@@ -268,9 +269,39 @@ class VaultRepository(
         folder
     }
 
+    suspend fun updateFolder(folder: FolderRecord): FolderRecord = lockedIo {
+        val active = requireSessionLocked()
+        val updated = active.updateFolder(folder)
+        persistLocked(active)
+        updated
+    }
+
     suspend fun deleteFolder(folderId: String): Boolean = lockedIo {
         val active = requireSessionLocked()
         val removed = active.deleteFolder(folderId)
+        if (removed) persistLocked(active)
+        removed
+    }
+
+    suspend fun addAttachment(
+        itemId: String,
+        name: String,
+        mediaType: String?,
+        bytes: ByteArray,
+    ): AttachmentRefRecord = lockedIo {
+        val active = requireSessionLocked()
+        val added = active.addAttachment(itemId, name, mediaType, bytes)
+        persistLocked(active)
+        added
+    }
+
+    suspend fun attachmentBytes(attachmentId: String): ByteArray? = lockedIo {
+        requireSessionLocked().attachmentBytes(attachmentId)
+    }
+
+    suspend fun removeAttachment(itemId: String, attachmentId: String): Boolean = lockedIo {
+        val active = requireSessionLocked()
+        val removed = active.removeAttachment(itemId, attachmentId)
         if (removed) persistLocked(active)
         removed
     }
@@ -326,13 +357,14 @@ class VaultRepository(
         format: ImportFormat,
         bytes: ByteArray,
         password: String?,
+        keyfile: ByteArray? = null,
     ): ImportPreviewRecord = lockedIo {
         val now = System.currentTimeMillis() / 1000
         val passwordOrNull = password?.takeIf { it.isNotEmpty() }
         when (format) {
             ImportFormat.BITWARDEN_JSON -> importBitwardenJson(bytes, passwordOrNull, now)
             ImportFormat.CSV -> importCsvFile(bytes, now)
-            ImportFormat.KDBX -> importKdbxFile(bytes, passwordOrNull, null, now)
+            ImportFormat.KDBX -> importKdbxFile(bytes, passwordOrNull, keyfile, now)
             ImportFormat.ONEPUX -> importOnepuxFile(bytes, now)
         }
     }

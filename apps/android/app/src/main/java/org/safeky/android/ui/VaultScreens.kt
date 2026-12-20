@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package org.safeky.android.ui
 
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -60,11 +63,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.safeky.android.SafekyApplication
-import kotlinx.coroutines.delay
+import uniffi.safeky_ffi.AttachmentRefRecord
+import uniffi.safeky_ffi.CardDataRecord
 import uniffi.safeky_ffi.FolderRecord
+import uniffi.safeky_ffi.IdentityDataRecord
 import uniffi.safeky_ffi.ItemKindRecord
 import uniffi.safeky_ffi.ItemRecord
 import uniffi.safeky_ffi.ItemSummary
@@ -74,6 +81,25 @@ import uniffi.safeky_ffi.TotpCode
 import uniffi.safeky_ffi.VaultSummary
 import uniffi.safeky_ffi.formatTotpUri
 import uniffi.safeky_ffi.parseTotpValue
+
+private suspend fun android.content.Context.readVaultUriBytes(uri: Uri): ByteArray =
+    withContext(Dispatchers.IO) {
+        contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("Datei konnte nicht gelesen werden.")
+    }
+
+private suspend fun android.content.Context.writeVaultUriBytes(uri: Uri, bytes: ByteArray) {
+    withContext(Dispatchers.IO) {
+        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            ?: error("Datei konnte nicht geschrieben werden.")
+    }
+}
+
+private fun formatBytes(size: Long): String = when {
+    size >= 1024L * 1024L -> "%.1f MiB".format(size / (1024.0 * 1024.0))
+    size >= 1024L -> "%.1f KiB".format(size / 1024.0)
+    else -> "$size B"
+}
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultListScreen(
@@ -95,8 +121,17 @@ fun VaultListScreen(
     var showFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
     var folderError by remember { mutableStateOf<String?>(null) }
+    var dataVersion by remember { mutableStateOf(0) }
+    var showFolderManager by remember { mutableStateOf(false) }
+    var folderManagerError by remember { mutableStateOf<String?>(null) }
+    var folderEditTarget by remember { mutableStateOf<FolderRecord?>(null) }
+    var folderEditName by remember { mutableStateOf("") }
+    var folderEditParentId by remember { mutableStateOf<String?>(null) }
+    var folderEditMenuExpanded by remember { mutableStateOf(false) }
+    var folderEditError by remember { mutableStateOf<String?>(null) }
+    var folderDeleteTarget by remember { mutableStateOf<FolderRecord?>(null) }
 
-    LaunchedEffect(query, refreshKey, summary.itemCount, summary.folderCount) {
+    LaunchedEffect(query, refreshKey, summary.itemCount, summary.folderCount, dataVersion) {
         loading = true
         error = null
         runCatching {
@@ -280,10 +315,32 @@ fun VaultListScreen(
                     TextButton(
                         onClick = {
                             showAddDialog = false
+                            onAddItem("card")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Karte") }
+                    TextButton(
+                        onClick = {
+                            showAddDialog = false
+                            onAddItem("identity")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Identität") }
+                    TextButton(
+                        onClick = {
+                            showAddDialog = false
                             showFolderDialog = true
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Ordner anlegen") }
+                    TextButton(
+                        onClick = {
+                            showAddDialog = false
+                            folderManagerError = null
+                            showFolderManager = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Ordner verwalten") }
                 }
             },
             confirmButton = {
@@ -324,6 +381,7 @@ fun VaultListScreen(
                                     newFolderName = ""
                                     folderError = null
                                     showFolderDialog = false
+                                    dataVersion += 1
                                 }
                                 .onFailure { folderError = it.userMessage() }
                         }
@@ -334,6 +392,181 @@ fun VaultListScreen(
                 TextButton(onClick = {
                     showFolderDialog = false
                     folderError = null
+                }) { Text("Abbrechen") }
+            },
+        )
+    }
+
+    if (showFolderManager) {
+        AlertDialog(
+            onDismissRequest = { if (!loading) showFolderManager = false },
+            title = { Text("Ordner verwalten") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (folders.isEmpty()) {
+                        Text("Noch keine Ordner vorhanden.")
+                    }
+                    folders.forEach { folder ->
+                        val parentName = folder.parentId?.let { parentId ->
+                            folders.firstOrNull { it.id == parentId }?.name
+                        }
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(10.dp)) {
+                                Text(folder.name, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    parentName?.let { "Übergeordnet: $it" } ?: "Oberste Ebene",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            folderEditTarget = folder
+                                            folderEditName = folder.name
+                                            folderEditParentId = folder.parentId
+                                            folderEditError = null
+                                            folderEditMenuExpanded = false
+                                        },
+                                    ) { Text("Bearbeiten") }
+                                    TextButton(
+                                        onClick = {
+                                            folderManagerError = null
+                                            folderDeleteTarget = folder
+                                        },
+                                    ) { Text("Löschen") }
+                                }
+                            }
+                        }
+                    }
+                    folderManagerError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFolderManager = false }) { Text("Schließen") }
+            },
+        )
+    }
+
+    folderDeleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { folderDeleteTarget = null },
+            title = { Text("Ordner löschen?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "„${target.name}“ wird gelöscht. Ordner mit Unterordnern oder zugeordneten " +
+                            "Einträgen werden abgelehnt – bitte zuerst umhängen.",
+                    )
+                    folderManagerError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            runCatching { app.repository.deleteFolder(target.id) }
+                                .onSuccess { removed ->
+                                    if (removed) {
+                                        folderDeleteTarget = null
+                                        folderManagerError = null
+                                        dataVersion += 1
+                                    } else {
+                                        folderManagerError = "Ordner nicht gefunden."
+                                    }
+                                }
+                                .onFailure { folderManagerError = it.userMessage() }
+                        }
+                    },
+                ) { Text("Löschen") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    folderDeleteTarget = null
+                    folderManagerError = null
+                }) { Text("Abbrechen") }
+            },
+        )
+    }
+
+    folderEditTarget?.let { target ->
+        val parentOptions = folders.filter { it.id != target.id }
+        AlertDialog(
+            onDismissRequest = { folderEditTarget = null },
+            title = { Text("Ordner bearbeiten") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = folderEditName,
+                        onValueChange = { folderEditName = it },
+                        label = { Text("Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Column {
+                        OutlinedButton(
+                            onClick = { folderEditMenuExpanded = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                parentOptions.firstOrNull { it.id == folderEditParentId }?.name
+                                    ?: "Kein übergeordneter Ordner",
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = folderEditMenuExpanded,
+                            onDismissRequest = { folderEditMenuExpanded = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Kein übergeordneter Ordner") },
+                                onClick = {
+                                    folderEditParentId = null
+                                    folderEditMenuExpanded = false
+                                },
+                            )
+                            parentOptions.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option.name) },
+                                    onClick = {
+                                        folderEditParentId = option.id
+                                        folderEditMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    folderEditError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = folderEditName.trim()
+                        if (name.isEmpty()) {
+                            folderEditError = "Bitte Namen eingeben."
+                            return@TextButton
+                        }
+                        scope.launch {
+                            runCatching {
+                                app.repository.updateFolder(
+                                    target.copy(name = name, parentId = folderEditParentId),
+                                )
+                            }.onSuccess {
+                                folderEditTarget = null
+                                folderEditError = null
+                                dataVersion += 1
+                            }.onFailure { folderEditError = it.userMessage() }
+                        }
+                    },
+                ) { Text("Speichern") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    folderEditTarget = null
+                    folderEditError = null
                 }) { Text("Abbrechen") }
             },
         )
@@ -357,9 +590,12 @@ fun ItemDetailScreen(
     var totp by remember { mutableStateOf<TotpCode?>(null) }
     var showPassword by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var reloadTick by remember { mutableStateOf(0) }
+    var pendingDownload by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
+    var removeAttachmentTarget by remember { mutableStateOf<AttachmentRefRecord?>(null) }
 
-    LaunchedEffect(itemId) {
-        loading = true
+    LaunchedEffect(itemId, reloadTick) {
+        loading = item == null
         error = null
         runCatching { app.repository.getItem(itemId) }
             .onSuccess { loaded ->
@@ -371,7 +607,41 @@ fun ItemDetailScreen(
     }
 
     val loginData = (item?.kind as? ItemKindRecord.Login)?.v1
+    val cardData = (item?.kind as? ItemKindRecord.Card)?.v1
+    val identityData = (item?.kind as? ItemKindRecord.Identity)?.v1
     val hasTotp = loginData?.totp != null
+
+    val addAttachmentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                error = null
+                runCatching {
+                    val bytes = context.readVaultUriBytes(uri)
+                    val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "Anhang"
+                    val mediaType = context.contentResolver.getType(uri)
+                    app.repository.addAttachment(itemId, name, mediaType, bytes)
+                }.onSuccess {
+                    reloadTick += 1
+                }.onFailure { error = it.userMessage() }
+            }
+        }
+    }
+
+    val downloadAttachmentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val pending = pendingDownload
+        pendingDownload = null
+        if (uri != null && pending != null) {
+            scope.launch {
+                runCatching { context.writeVaultUriBytes(uri, pending.second) }
+                    .onSuccess { Toast.makeText(context, "Anhang gespeichert.", Toast.LENGTH_SHORT).show() }
+                    .onFailure { error = it.userMessage() }
+            }
+        }
+    }
 
     LaunchedEffect(itemId, hasTotp) {
         if (!hasTotp) {
@@ -399,7 +669,7 @@ fun ItemDetailScreen(
                     }
                 },
                 actions = {
-                    if (item != null && (item?.kind is ItemKindRecord.Login || item?.kind is ItemKindRecord.SecureNote)) {
+                    if (item != null) {
                         IconButton(onClick = onEdit) {
                             Icon(Icons.Default.Edit, contentDescription = "Bearbeiten")
                         }
@@ -500,6 +770,83 @@ fun ItemDetailScreen(
                             )
                         }
                     }
+                } else if (cardData != null) {
+                    DetailRow(
+                        label = "Karteninhaber",
+                        value = cardData.cardholderName.ifEmpty { "(leer)" },
+                        onCopy = cardData.cardholderName.takeIf { it.isNotEmpty() }?.let {
+                            { copyValue("Karteninhaber", it) }
+                        },
+                    )
+                    cardData.brand?.takeIf { it.isNotBlank() }?.let { brand ->
+                        Text("Marke: $brand", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Column {
+                        Text("Kartennummer", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            if (showPassword) {
+                                cardData.number.ifEmpty { "(leer)" }
+                            } else {
+                                val digits = cardData.number.filter(Char::isDigit)
+                                if (digits.length >= 4) "•••• •••• •••• ${digits.takeLast(4)}" else "••••••••••••"
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                    Text(
+                        "Gültig bis: %02d/%d".format(cardData.expiryMonth.toInt(), cardData.expiryYear.toInt()),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Column {
+                        Text("CVV", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            if (showPassword) cardData.cvv.ifEmpty { "(leer)" } else "•••",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { showPassword = !showPassword }) {
+                            Text(if (showPassword) "Kartendetails verbergen" else "Kartendetails anzeigen")
+                        }
+                        TextButton(
+                            onClick = { copyValue("Kartennummer", cardData.number) },
+                            enabled = cardData.number.isNotEmpty(),
+                        ) { Text("Nummer kopieren") }
+                        TextButton(
+                            onClick = { copyValue("CVV", cardData.cvv) },
+                            enabled = cardData.cvv.isNotEmpty(),
+                        ) { Text("CVV kopieren") }
+                    }
+                } else if (identityData != null) {
+                    DetailRow(
+                        label = "Name",
+                        value = listOf(identityData.firstName, identityData.lastName)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                            .ifEmpty { "(leer)" },
+                        onCopy = listOf(identityData.firstName, identityData.lastName)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                            .takeIf { it.isNotEmpty() }
+                            ?.let { fullName -> { copyValue("Name", fullName) } },
+                    )
+                    listOf(
+                        "E-Mail" to identityData.email,
+                        "Telefon" to identityData.phone,
+                        "Adresse" to identityData.addressLine1,
+                        "Adresszusatz" to identityData.addressLine2.orEmpty(),
+                        "Stadt" to identityData.city,
+                        "PLZ" to identityData.postalCode,
+                        "Land" to identityData.country,
+                    ).forEach { (label, value) ->
+                        DetailRow(
+                            label = label,
+                            value = value.ifEmpty { "(leer)" },
+                            onCopy = value.takeIf { it.isNotEmpty() }?.let {
+                                { copyValue(label, it) }
+                            },
+                        )
+                    }
                 } else {
                     DetailRow(
                         label = "Notiz",
@@ -509,7 +856,7 @@ fun ItemDetailScreen(
                         },
                     )
                 }
-                if (loaded.notes.isNotEmpty() && loginData != null) {
+                if (loaded.notes.isNotEmpty() && (loginData != null || cardData != null || identityData != null)) {
                     DetailRow(
                         label = "Notizen",
                         value = loaded.notes,
@@ -519,12 +866,57 @@ fun ItemDetailScreen(
                 if (loaded.tags.isNotEmpty()) {
                     Text("Tags: ${loaded.tags.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
                 }
-                if (loaded.attachments.isNotEmpty()) {
+                Text("Anhänge", style = MaterialTheme.typography.titleSmall)
+                if (loaded.attachments.isEmpty()) {
                     Text(
-                        "Anhänge: ${loaded.attachments.size} (Download in der Android-Alpha noch nicht ausgebaut)",
+                        "Keine Anhänge.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                loaded.attachments.forEach { attachment ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(attachment.name, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    formatBytes(attachment.sizeBytes) +
+                                        (attachment.mediaType?.let { " · $it" } ?: ""),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    error = null
+                                    scope.launch {
+                                        runCatching {
+                                            app.repository.attachmentBytes(attachment.id)
+                                                ?: error("Anhang nicht gefunden.")
+                                        }.onSuccess { bytes ->
+                                            pendingDownload = attachment.name to bytes
+                                            downloadAttachmentLauncher.launch(attachment.name)
+                                        }.onFailure { error = it.userMessage() }
+                                    }
+                                },
+                            ) { Text("Herunterladen") }
+                            TextButton(onClick = { removeAttachmentTarget = attachment }) {
+                                Text("Entfernen")
+                            }
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = { addAttachmentLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Anhang hinzufügen (max. 16 MiB)")
                 }
                 error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error)
@@ -559,6 +951,40 @@ fun ItemDetailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") }
+            },
+        )
+    }
+
+    removeAttachmentTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { removeAttachmentTarget = null },
+            title = { Text("Anhang entfernen?") },
+            text = {
+                Text(
+                    "„${target.name}“ wird aus dem Eintrag entfernt und der verschlüsselte Blob " +
+                        "lokal gelöscht. Andere Geräte erfahren die Änderung beim nächsten Sync.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            runCatching { app.repository.removeAttachment(itemId, target.id) }
+                                .onSuccess { removed ->
+                                    removeAttachmentTarget = null
+                                    if (removed) {
+                                        reloadTick += 1
+                                    } else {
+                                        error = "Anhang nicht gefunden."
+                                    }
+                                }
+                                .onFailure { error = it.userMessage() }
+                        }
+                    },
+                ) { Text("Entfernen") }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeAttachmentTarget = null }) { Text("Abbrechen") }
             },
         )
     }
@@ -615,6 +1041,22 @@ fun ItemEditorScreen(
     var folderMenuExpanded by remember { mutableStateOf(false) }
     var showPassword by remember { mutableStateOf(false) }
 
+    var cardholderName by remember { mutableStateOf("") }
+    var cardNumber by remember { mutableStateOf("") }
+    var expiryMonth by remember { mutableStateOf("1") }
+    var expiryYear by remember { mutableStateOf("2030") }
+    var cvv by remember { mutableStateOf("") }
+    var brand by remember { mutableStateOf("") }
+    var firstName by remember { mutableStateOf("") }
+    var lastName by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    var addressLine1 by remember { mutableStateOf("") }
+    var addressLine2 by remember { mutableStateOf("") }
+    var city by remember { mutableStateOf("") }
+    var postalCode by remember { mutableStateOf("") }
+    var country by remember { mutableStateOf("") }
+
     LaunchedEffect(Unit) {
         folders = runCatching { app.repository.listFolders() }.getOrDefault(emptyList())
     }
@@ -644,9 +1086,26 @@ fun ItemEditorScreen(
                             totpText = kind.v1.totp?.let { runCatching { formatTotpUri(it) }.getOrNull() }.orEmpty()
                         }
                         ItemKindRecord.SecureNote -> kindName = "secure_note"
-                        else -> {
-                            supported = false
-                            error = "Karten und Identitäten können in dieser Alpha noch nicht bearbeitet werden."
+                        is ItemKindRecord.Card -> {
+                            kindName = "card"
+                            cardholderName = kind.v1.cardholderName
+                            cardNumber = kind.v1.number
+                            expiryMonth = kind.v1.expiryMonth.toString()
+                            expiryYear = kind.v1.expiryYear.toString()
+                            cvv = kind.v1.cvv
+                            brand = kind.v1.brand.orEmpty()
+                        }
+                        is ItemKindRecord.Identity -> {
+                            kindName = "identity"
+                            firstName = kind.v1.firstName
+                            lastName = kind.v1.lastName
+                            email = kind.v1.email
+                            phone = kind.v1.phone
+                            addressLine1 = kind.v1.addressLine1
+                            addressLine2 = kind.v1.addressLine2.orEmpty()
+                            city = kind.v1.city
+                            postalCode = kind.v1.postalCode
+                            country = kind.v1.country
                         }
                     }
                 }
@@ -696,7 +1155,12 @@ fun ItemEditorScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                if (kindName == "login") "Login" else "Sichere Notiz",
+                when (kindName) {
+                    "login" -> "Login"
+                    "card" -> "Karte"
+                    "identity" -> "Identität"
+                    else -> "Sichere Notiz"
+                },
                 style = MaterialTheme.typography.titleMedium,
             )
             OutlinedTextField(
@@ -779,6 +1243,136 @@ fun ItemEditorScreen(
                     enabled = !busy,
                 )
             }
+            if (kindName == "card") {
+                OutlinedTextField(
+                    value = cardholderName,
+                    onValueChange = { cardholderName = it },
+                    label = { Text("Karteninhaber") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                OutlinedTextField(
+                    value = cardNumber,
+                    onValueChange = { cardNumber = it },
+                    label = { Text("Kartennummer") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = expiryMonth,
+                        onValueChange = { expiryMonth = it.filter(Char::isDigit).take(2) },
+                        label = { Text("Monat (1–12)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                    )
+                    OutlinedTextField(
+                        value = expiryYear,
+                        onValueChange = { expiryYear = it.filter(Char::isDigit).take(4) },
+                        label = { Text("Jahr (JJJJ)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                    )
+                }
+                OutlinedTextField(
+                    value = cvv,
+                    onValueChange = { cvv = it },
+                    label = { Text("CVV") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                OutlinedTextField(
+                    value = brand,
+                    onValueChange = { brand = it },
+                    label = { Text("Marke (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+            }
+            if (kindName == "identity") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = firstName,
+                        onValueChange = { firstName = it },
+                        label = { Text("Vorname") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                    )
+                    OutlinedTextField(
+                        value = lastName,
+                        onValueChange = { lastName = it },
+                        label = { Text("Nachname") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                    )
+                }
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("E-Mail") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = { Text("Telefon") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                OutlinedTextField(
+                    value = addressLine1,
+                    onValueChange = { addressLine1 = it },
+                    label = { Text("Adresse") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                OutlinedTextField(
+                    value = addressLine2,
+                    onValueChange = { addressLine2 = it },
+                    label = { Text("Adresszusatz (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = postalCode,
+                        onValueChange = { postalCode = it },
+                        label = { Text("PLZ") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                    )
+                    OutlinedTextField(
+                        value = city,
+                        onValueChange = { city = it },
+                        label = { Text("Stadt") },
+                        singleLine = true,
+                        modifier = Modifier.weight(2f),
+                        enabled = !busy,
+                    )
+                }
+                OutlinedTextField(
+                    value = country,
+                    onValueChange = { country = it },
+                    label = { Text("Land") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                )
+            }
             OutlinedTextField(
                 value = tagsText,
                 onValueChange = { tagsText = it },
@@ -816,28 +1410,64 @@ fun ItemEditorScreen(
                     val now = System.currentTimeMillis() / 1000
                     val old = savedItem
                     val oldLogin = (old?.kind as? ItemKindRecord.Login)?.v1
-                    val kind: ItemKindRecord = if (kindName == "login") {
-                        val urls = urlText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                        val history = oldLogin?.passwordHistory?.toMutableList() ?: mutableListOf()
-                        if (oldLogin != null &&
-                            oldLogin.password.isNotEmpty() &&
-                            oldLogin.password != password
-                        ) {
-                            history.add(0, PasswordHistoryEntryData(oldLogin.password, now))
-                            while (history.size > 20) history.removeAt(history.lastIndex)
+                    val kind: ItemKindRecord = when (kindName) {
+                        "login" -> {
+                            val urls = urlText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                            val history = oldLogin?.passwordHistory?.toMutableList() ?: mutableListOf()
+                            if (oldLogin != null &&
+                                oldLogin.password.isNotEmpty() &&
+                                oldLogin.password != password
+                            ) {
+                                history.add(0, PasswordHistoryEntryData(oldLogin.password, now))
+                                while (history.size > 20) history.removeAt(history.lastIndex)
+                            }
+                            ItemKindRecord.Login(
+                                LoginDataRecord(
+                                    username = username,
+                                    password = password,
+                                    urls = urls,
+                                    totp = totp,
+                                    passkeys = oldLogin?.passkeys ?: emptyList(),
+                                    passwordHistory = history,
+                                ),
+                            )
                         }
-                        ItemKindRecord.Login(
-                            LoginDataRecord(
-                                username = username,
-                                password = password,
-                                urls = urls,
-                                totp = totp,
-                                passkeys = oldLogin?.passkeys ?: emptyList(),
-                                passwordHistory = history,
+                        "card" -> {
+                            val month = expiryMonth.trim().toUIntOrNull()
+                            if (month == null || month !in 1u..12u) {
+                                error = "Bitte einen gültigen Ablaufmonat (1–12) eingeben."
+                                return@Button
+                            }
+                            val year = expiryYear.trim().toUIntOrNull()
+                            if (year == null || year !in 1900u..9999u) {
+                                error = "Bitte ein gültiges Ablaufjahr (1900–9999) eingeben."
+                                return@Button
+                            }
+                            ItemKindRecord.Card(
+                                CardDataRecord(
+                                    cardholderName = cardholderName.trim(),
+                                    number = cardNumber.trim(),
+                                    expiryMonth = month,
+                                    expiryYear = year,
+                                    cvv = cvv.trim(),
+                                    brand = brand.trim().ifEmpty { null },
+                                ),
+                            )
+                        }
+                        "identity" -> ItemKindRecord.Identity(
+                            IdentityDataRecord(
+                                firstName = firstName.trim(),
+                                lastName = lastName.trim(),
+                                email = email.trim(),
+                                phone = phone.trim(),
+                                addressLine1 = addressLine1.trim(),
+                                addressLine2 = addressLine2.trim().ifEmpty { null },
+                                city = city.trim(),
+                                postalCode = postalCode.trim(),
+                                country = country.trim(),
                             ),
                         )
-                    } else {
-                        ItemKindRecord.SecureNote
+                        else -> ItemKindRecord.SecureNote
                     }
                     val tags = tagsText
                         .split(',')

@@ -622,6 +622,8 @@ fun ImportScreen(
     var password by remember { mutableStateOf("") }
     var pickedName by remember { mutableStateOf<String?>(null) }
     var pickedBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var keyfileName by remember { mutableStateOf<String?>(null) }
+    var keyfileBytes by remember { mutableStateOf<ByteArray?>(null) }
     var preview by remember { mutableStateOf<ImportPreviewRecord?>(null) }
     var importFolderName by remember { mutableStateOf("Import") }
     var busy by remember { mutableStateOf(false) }
@@ -640,6 +642,26 @@ fun ImportScreen(
                     .onSuccess {
                         pickedBytes = it
                         pickedName = uri.lastPathSegment ?: "Datei"
+                        preview = null
+                    }
+                    .onFailure { error = it.userMessage() }
+                busy = false
+            }
+        }
+    }
+
+    val openKeyfileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                busy = true
+                error = null
+                status = null
+                runCatching { context.readUriBytes(uri) }
+                    .onSuccess {
+                        keyfileBytes = it
+                        keyfileName = uri.lastPathSegment ?: "Keyfile"
                         preview = null
                     }
                     .onFailure { error = it.userMessage() }
@@ -700,7 +722,7 @@ fun ImportScreen(
             )
             Text(
                 if (format == ImportFormat.KDBX) {
-                    "KeePass KDBX: Passwort und/oder Keyfile (Keyfile-Unterstützung in der Android-Alpha noch nicht angebunden)."
+                    "KeePass KDBX: Passwort und/oder Keyfile. Das Keyfile bleibt flüchtig im Speicher."
                 } else {
                     "Die Datei wird ausschließlich lokal verarbeitet; nichts wird hochgeladen."
                 },
@@ -713,6 +735,26 @@ fun ImportScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (pickedName == null) "Datei auswählen" else "Andere Datei auswählen") }
             pickedName?.let { Text("Ausgewählt: $it", style = MaterialTheme.typography.bodyMedium) }
+            if (format == ImportFormat.KDBX) {
+                OutlinedButton(
+                    onClick = { openKeyfileLauncher.launch(arrayOf("*/*")) },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (keyfileName == null) "Keyfile auswählen (optional)" else "Anderes Keyfile auswählen") }
+                keyfileName?.let { name ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Keyfile: $name", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        TextButton(
+                            onClick = {
+                                keyfileBytes = null
+                                keyfileName = null
+                                preview = null
+                            },
+                            enabled = !busy,
+                        ) { Text("Entfernen") }
+                    }
+                }
+            }
             Button(
                 onClick = {
                     val bytes = pickedBytes ?: return@Button
@@ -721,7 +763,12 @@ fun ImportScreen(
                     busy = true
                     scope.launch {
                         runCatching {
-                            app.repository.importPreview(format, bytes, password)
+                            app.repository.importPreview(
+                                format,
+                                bytes,
+                                password,
+                                if (format == ImportFormat.KDBX) keyfileBytes else null,
+                            )
                         }.onSuccess { preview = it }
                             .onFailure { error = it.userMessage() }
                         busy = false

@@ -57,11 +57,17 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   Zeichen), einmalige Anzeige des Recovery-Codes mit Bestätigung, Entsperren
   per Passphrase oder Recovery-Code, optionaler biometrischer Komfort-Unlock.
 - **Vault-UI (Compose, Deutsch):** Suche über Titel/Benutzername/URL/Tags,
-  Ordnerfilter und Ordner anlegen, Item-Liste, Detailansicht mit Anzeigen/
-  Kopieren von Benutzername/Passwort/URL/TOTP (Clipboard best effort nach 30 s
-  geleert), TOTP-Code mit Restzeit, Passwort-Historie; Login- und
-  Notiz-Editor (inkl. Ordnerzuordnung, Tags, TOTP als `otpauth://`-URI oder
-  Base32), Löschen mit Rückfrage.
+  Ordnerfilter, Ordner anlegen sowie Ordner verwalten (umbenennen, in der
+  Hierarchie verschieben, löschen mit Ablehnung nicht leerer Ordner), Item-Liste,
+  Detailansicht mit Anzeigen/Kopieren von Benutzername/Passwort/URL/TOTP,
+  Karten- und Identitätsdaten (Kartennummer/CVV standardmäßig maskiert,
+  Kopieren, Clipboard best effort nach 30 s geleert), TOTP-Code mit Restzeit,
+  Passwort-Historie; Login-, Notiz-, Karten- und Identitäts-Editor (inkl.
+  Ordnerzuordnung, Tags, TOTP als `otpauth://`-URI oder Base32), Löschen mit
+  Rückfrage.
+- **Anhänge (SAF):** Dateien bis 16 MiB pro Datei (64 MiB gesamt) an Einträge
+  anhängen, verschlüsselt herunterladen und entfernen; Größe/Medientyp werden
+  angezeigt, der Blob bleibt bis zum Download nur verschlüsselt im Vault.
 - **Lokaler Speicher:** Nur der verschlüsselte `.safeky`-Container
   (`filesDir/vault.safeky`) wird atomar geschrieben; Sitzung, Schlüssel und
   Klartext bleiben im Speicher. Android-Auto-Backup/Device-Transfer ist per
@@ -76,10 +82,10 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
 - **Backup/Restore (SAF):** Verschlüsselter `.safeky`-Export und -Restore über
   den System-Dateiauswähler; Restore per Passphrase oder Recovery-Code,
   ersetzt den lokalen Vault. Import aus Bitwarden JSON (optional
-  passwortgeschützt), CSV, KeePass KDBX (Passwort; Keyfile noch nicht
-  angebunden) und 1Password 1PUX mit Vorschau/Warnungen und optionalem
-  Import-Ordner. Klartext-Export (Bitwarden JSON/CSV) nur nach erneuter
-  Passphrase-Bestätigung.
+  passwortgeschützt), CSV, KeePass KDBX (Passwort und/oder optionales Keyfile
+  über den Dateiauswähler, Keyfile bleibt flüchtig) und 1Password 1PUX mit
+  Vorschau/Warnungen und optionalem Import-Ordner. Klartext-Export (Bitwarden
+  JSON/CSV) nur nach erneuter Passphrase-Bestätigung.
 - **AutofillService:** Web-Formulare im Browser werden anhand exakter
   Host-Übereinstimmung (`webDomain` == Host einer gespeicherten Login-URL,
   Groß-/Kleinschreibung egal) mit Benutzername/Passwort gefüllt; Benutzername/
@@ -113,15 +119,14 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
 - **Kein CredentialProviderService/Passkey-Provider:** Android-14-Credential-
   Manager, Passkey-Erstellung/-Anmeldung (ES256) und Passkey-Verwaltungs-UI
   fehlen; die FFI-Schicht hat derzeit keine WebAuthn-/Signier-Bindings.
-- **Anhänge:** FFI unterstützt verschlüsselte Anhänge; die Android-UI zeigt nur
-  die Anzahl, Hinzufügen/Herunterladen fehlt noch.
-- **Karten/Identitäten:** FFI unterstützt sie; die Android-UI unterstützt
-  derzeit Login und sichere Notiz (importierte Karten/Identitäten werden
-  angezeigt, aber nicht bearbeitet).
-- **Ordner:** Anlegen, Filtern und Zuordnen funktioniert; Umbenennen,
-  Verschieben und Löschen in der UI fehlen noch.
-- **KDBX-Keyfile und verschlüsselte Bitwarden-Exporte mit Kontoschlüssel**
-  werden nicht unterstützt (klare Fehlermeldung).
+- **Anhänge:** Die UI entfernt den Blob lokal und die Referenz; gelöschte
+  Anhangs-Blobs werden (wie am Desktop) noch nicht per Tombstone im Sync-Bundle
+  bereinigt, verwaiste Blobs können auf Peers verbleiben. Download über SAF
+  schreibt die Datei an den vom Nutzer gewählten Ort.
+- **Karten/Identitäten:** Alle Modellfelder werden angezeigt und bearbeitet;
+  Validierung von Ablaufmonat/-jahr erfolgt in UI und Core.
+- **Verschlüsselte Bitwarden-Exporte mit Kontoschlüssel** werden nicht
+  unterstützt (klare Fehlermeldung).
 - **Biometrie:** Komfortfunktion; ein kompromittiertes Gerät oder Root kann
   den App-Prozess angreifen. Kein biometrisches Unlock ohne vorherige
   Einrichtung; keine Hardware-Key-/PRF-Unterstützung.
@@ -166,8 +171,9 @@ app/build/outputs/apk/debug/app-debug.apk`. Release-Signierung folgt in M7.
   falscher/richtiger Passphrase, Epochenrotation sowie abgelehnten Widerruf
   des widerrufenen Geräts ab.
 - **Android-Build (20. Dezember 2026):** Bindings neu generiert,
-  `.\gradlew.bat compileDebugKotlin` mit Android SDK 36 erfolgreich (ohne
-  native `jniLibs`).
+  `.\gradlew.bat compileDebugKotlin` und `.\gradlew.bat lintDebug` mit Android
+  SDK 36 erfolgreich (ohne native `jniLibs`); neuer UI-Umfang: Ordnerverwaltung,
+  Anhänge (SAF), Karten-/Identitäts-Editor und KDBX-Keyfile-Auswahl.
 - **Offen:** Zwei-Geräte-/Mehrgeräte-Paarung und Sync zwischen echtem
   Android-Gerät und Desktop (Cross-NAT/CGNAT), UI-/Autofill-/Biometrie-Smoke-
   Tests, Instrumentationstests, Release-Signierung.
