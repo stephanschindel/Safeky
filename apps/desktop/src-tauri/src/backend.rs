@@ -3778,6 +3778,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("unix-perms");
         let paths = AppPaths::new(dir.clone()).unwrap();
+        assert_eq!(paths.data_dir, dir);
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
