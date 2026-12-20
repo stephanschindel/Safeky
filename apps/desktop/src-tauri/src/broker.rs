@@ -14,7 +14,9 @@ use safeky_bridge::socket_path;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
-use crate::backend::{AppPaths, AppState, AppStatus};
+use crate::backend::{
+    AppPaths, AppState, AppStatus, PasskeyCreateInput, PasskeyGetInput,
+};
 
 pub fn start_broker(app: AppHandle) -> Result<(), String> {
     let paths: AppPaths = app.state::<AppState>().paths.clone();
@@ -24,6 +26,24 @@ pub fn start_broker(app: AppHandle) -> Result<(), String> {
     fs::write(&token_file, token.as_bytes())
         .map_err(|err| format!("Broker-Token schreiben: {err}"))?;
     restrict_broker_file(&paths.data_dir, &token_file)?;
+    #[cfg(target_os = "macos")]
+    if let Some(group_dir) = safeky_bridge::macos_group_dir() {
+        fs::create_dir_all(&group_dir)
+            .map_err(|err| format!("App-Group-Verzeichnis {}: {err}", group_dir.display()))?;
+        let group_token_file = token_path(&group_dir);
+        fs::write(&group_token_file, token.as_bytes())
+            .map_err(|err| format!("App-Group-Broker-Token schreiben: {err}"))?;
+        restrict_broker_file(&group_dir, &group_token_file)?;
+        let app_for_group = app.clone();
+        let token_for_group = token.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) =
+                run_unix_listener(app_for_group, token_for_group, group_dir).await
+            {
+                eprintln!("Desktop-Bridge (App Group) beendet: {err}");
+            }
+        });
+    }
     let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = run_server(app_for_task, token).await;
@@ -95,8 +115,146 @@ async fn dispatch(
                 Err(err) => BridgeResponse::err(err),
             }
         }
+        "passkey_status" => {
+            let state = app.state::<AppState>();
+            match state.passkey_status().await {
+                Ok(status) => match serde_json::to_value(status) {
+                    Ok(value) => BridgeResponse::ok(value),
+                    Err(_) => BridgeResponse::err("serialization error"),
+                },
+                Err(err) => BridgeResponse::err(err),
+            }
+        }
+        "passkeys_list" => {
+            let rp_id = match optional_str(&request.params, "rp_id") {
+                Ok(value) => value,
+                Err(err) => return BridgeResponse::err(err),
+            };
+            let state = app.state::<AppState>();
+            match state.list_passkeys(rp_id.as_deref()).await {
+                Ok(passkeys) => match serde_json::to_value(passkeys) {
+                    Ok(value) => BridgeResponse::ok(json!({ "passkeys": value })),
+                    Err(_) => BridgeResponse::err("serialization error"),
+                },
+                Err(err) => BridgeResponse::err(err),
+            }
+        }
+        "passkey_create" => {
+            let input = match parse_passkey_create(&request.params) {
+                Ok(input) => input,
+                Err(err) => return BridgeResponse::err(err),
+            };
+            let state = app.state::<AppState>();
+            match state.passkey_create(input).await {
+                Ok(output) => match serde_json::to_value(output) {
+                    Ok(value) => BridgeResponse::ok(value),
+                    Err(_) => BridgeResponse::err("serialization error"),
+                },
+                Err(err) => BridgeResponse::err(err),
+            }
+        }
+        "passkey_get" => {
+            let input = match parse_passkey_get(&request.params) {
+                Ok(input) => input,
+                Err(err) => return BridgeResponse::err(err),
+            };
+            let state = app.state::<AppState>();
+            match state.passkey_get(input).await {
+                Ok(output) => match serde_json::to_value(output) {
+                    Ok(value) => BridgeResponse::ok(value),
+                    Err(_) => BridgeResponse::err("serialization error"),
+                },
+                Err(err) => BridgeResponse::err(err),
+            }
+        }
         other => BridgeResponse::err(format!("unknown bridge method: {other}")),
     }
+}
+
+fn required_str(params: &Value, key: &str) -> Result<String, String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("invalid_passkey_request: missing {key}"))
+}
+
+fn optional_str(params: &Value, key: &str) -> Result<Option<String>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("invalid_passkey_request: {key} must be a string")),
+    }
+}
+
+fn required_bool(params: &Value, key: &str) -> Result<bool, String> {
+    params
+        .get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("invalid_passkey_request: missing {key}"))
+}
+
+fn decode_hex(value: &Value, field: &str) -> Result<Vec<u8>, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("invalid_passkey_request: {field} must be a hex string"))?;
+    safeky_passkey::hex_decode(text)
+        .map_err(|err| format!("invalid_passkey_request: {field}: {err}"))
+}
+
+fn required_hex_bytes(params: &Value, key: &str) -> Result<Vec<u8>, String> {
+    let value = params
+        .get(key)
+        .ok_or_else(|| format!("invalid_passkey_request: missing {key}"))?;
+    decode_hex(value, key)
+}
+
+fn required_hash32(params: &Value, key: &str) -> Result<[u8; 32], String> {
+    let bytes = required_hex_bytes(params, key)?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("invalid_passkey_request: {key} must be 32 bytes"))
+}
+
+fn optional_hex_array(params: &Value, key: &str) -> Result<Vec<Vec<u8>>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            if items.len() > 256 {
+                return Err(format!("invalid_passkey_request: too many {key} entries"));
+            }
+            items
+                .iter()
+                .map(|item| decode_hex(item, key))
+                .collect()
+        }
+        Some(_) => Err(format!("invalid_passkey_request: {key} must be an array")),
+    }
+}
+
+fn parse_passkey_create(params: &Value) -> Result<PasskeyCreateInput, String> {
+    Ok(PasskeyCreateInput {
+        origin: optional_str(params, "origin")?,
+        rp_id: required_str(params, "rp_id")?,
+        rp_name: optional_str(params, "rp_name")?,
+        user_handle: required_hex_bytes(params, "user_handle")?,
+        username: optional_str(params, "username")?.unwrap_or_default(),
+        user_display_name: optional_str(params, "user_display_name")?,
+        client_data_hash: required_hash32(params, "client_data_hash")?,
+        exclude_credentials: optional_hex_array(params, "exclude_credentials")?,
+        user_verified: required_bool(params, "user_verified")?,
+    })
+}
+
+fn parse_passkey_get(params: &Value) -> Result<PasskeyGetInput, String> {
+    Ok(PasskeyGetInput {
+        origin: optional_str(params, "origin")?,
+        rp_id: required_str(params, "rp_id")?,
+        client_data_hash: required_hash32(params, "client_data_hash")?,
+        allow_credentials: optional_hex_array(params, "allow_credentials")?,
+        user_verified: required_bool(params, "user_verified")?,
+    })
 }
 
 async fn serve_connection<S>(stream: S, app: AppHandle, token: String)
@@ -159,10 +317,19 @@ async fn run_server(app: AppHandle, token: String) -> std::io::Result<()> {
 #[cfg(unix)]
 async fn run_server(app: AppHandle, token: String) -> std::io::Result<()> {
     let data_dir = app.state::<AppState>().paths.data_dir.clone();
-    let path = socket_path(&data_dir);
+    run_unix_listener(app, token, data_dir).await
+}
+
+#[cfg(unix)]
+async fn run_unix_listener(
+    app: AppHandle,
+    token: String,
+    socket_dir: std::path::PathBuf,
+) -> std::io::Result<()> {
+    let path = socket_path(&socket_dir);
     let _ = fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)?;
-    restrict_broker_file(&data_dir, &path).map_err(std::io::Error::other)?;
+    restrict_broker_file(&socket_dir, &path).map_err(std::io::Error::other)?;
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {

@@ -8,7 +8,8 @@
 //! socket (macOS/Linux). No TCP/localhost port is opened.
 
 use std::env;
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,21 @@ pub const BRIDGE_PIPE_NAME: &str = r"\\.\pipe\safeky-broker";
 pub const BRIDGE_SOCKET_FILE: &str = "broker.sock";
 pub const BRIDGE_TOKEN_FILE: &str = "broker.token";
 pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1024 * 1024;
+/// macOS App Group shared with the native credential-provider extension.
+pub const MACOS_APP_GROUP: &str = "group.org.safeky.desktop";
+
+/// Methods the Native Messaging host may forward to the desktop broker. The
+/// passkey methods are used by the native OS providers and prepare the
+/// extension's passkey delegation path.
+pub const BRIDGE_METHODS: &[&str] = &[
+    "status",
+    "sync_now",
+    "lock",
+    "passkey_status",
+    "passkeys_list",
+    "passkey_create",
+    "passkey_get",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BridgeRequest {
@@ -102,6 +118,80 @@ pub fn token_path(data_dir: &Path) -> PathBuf {
 #[cfg(unix)]
 pub fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(BRIDGE_SOCKET_FILE)
+}
+
+/// Shared App Group directory on macOS (`~/Library/Group Containers/...`).
+/// The desktop broker mirrors its token and Unix socket there so the sandboxed
+/// credential-provider extension can reach the authenticated broker.
+pub fn macos_group_dir() -> Option<PathBuf> {
+    let home = env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Group Containers")
+            .join(MACOS_APP_GROUP),
+    )
+}
+
+/// Run a blocking broker request using the shared token file. Used by native
+/// passkey providers and available for small synchronous clients.
+pub fn call_blocking(data_dir: &Path, method: &str, params: Value) -> Result<Value, String> {
+    let token = fs::read_to_string(token_path(data_dir))
+        .map_err(|_| "Desktop-Bridge nicht bereit: broker.token fehlt".to_owned())?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err("Desktop-Bridge nicht bereit: leerer Broker-Token".to_owned());
+    }
+    let request = BridgeRequest {
+        token,
+        method: method.to_owned(),
+        params,
+    };
+    let response = exchange_blocking(data_dir, &request)
+        .map_err(|err| format!("Desktop-App nicht erreichbar: {err}"))?;
+    if response.ok {
+        Ok(response.data)
+    } else {
+        Err(response
+            .error
+            .unwrap_or_else(|| "Desktop-Bridge meldet einen Fehler".to_owned()))
+    }
+}
+
+/// Blocking authenticated request/response exchange over the local named pipe
+/// or Unix socket. No TCP port is involved.
+pub fn exchange_blocking(data_dir: &Path, request: &BridgeRequest) -> io::Result<BridgeResponse> {
+    let line = serde_json::to_string(request)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    #[cfg(windows)]
+    let mut stream = {
+        let _ = data_dir;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(BRIDGE_PIPE_NAME)?
+    };
+    #[cfg(unix)]
+    let mut stream = std::os::unix::net::UnixStream::connect(socket_path(data_dir))?;
+
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut reader = io::BufReader::new(stream);
+    let mut response_line = String::new();
+    if reader.read_line(&mut response_line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "leere Broker-Antwort",
+        ));
+    }
+    serde_json::from_str(response_line.trim())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -204,5 +294,21 @@ mod tests {
         assert_eq!(token_path(dir), dir.join(BRIDGE_TOKEN_FILE));
         #[cfg(unix)]
         assert_eq!(socket_path(dir), dir.join(BRIDGE_SOCKET_FILE));
+    }
+
+    #[test]
+    fn allowed_methods_cover_extension_and_passkey_bridge() {
+        for method in [
+            "status",
+            "sync_now",
+            "lock",
+            "passkey_status",
+            "passkeys_list",
+            "passkey_create",
+            "passkey_get",
+        ] {
+            assert!(BRIDGE_METHODS.contains(&method), "missing {method}");
+        }
+        assert!(!BRIDGE_METHODS.contains(&"shell"));
     }
 }

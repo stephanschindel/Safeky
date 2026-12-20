@@ -109,7 +109,7 @@ npm run build                     # alle Targets laut tauri.windows.conf.json (N
 
 Ausgabe: `apps\desktop\src-tauri\target\release\bundle\nsis\Safeky_*-setup.exe`.
 
-Hinweise: MSIX-Paketierung und der Windows-Passkey-Provider (`IPluginAuthenticator`) sind eigenständige M6-Arbeiten und nicht Teil dieses Builds. `rfd` nutzt den nativen Windows-Dateidialog.
+Hinweise: Die MSIX-Paketierung samt Windows-Passkey-Provider (`IPluginAuthenticator`, COM-`ExeServer`, Windows Hello) erfolgt über `scripts/build-windows-msix.ps1` (siehe `windows/AppxManifest.xml.template`, Provider unter `windows-provider/`). Voraussetzung: Windows 11 24H2/25H2 mit aktuellem Plugin-API-Update (Build >= 26100.6725), Windows SDK (`makeappx.exe`, `signtool.exe`), und für die Installation ein passendes Signaturzertifikat (`-CertPath`/`-CertPassword`). Nach der Installation muss der Safeky-Passkey-Provider in den Windows-Einstellungen für Passkeys/erweiterte Authentifizierung aktiviert werden; die Desktop-App startet `safeky-passkey-provider.exe --register` und synchronisiert Credential-Metadaten nach dem Entsperren (`--sync-credentials`). `rfd` nutzt den nativen Windows-Dateidialog.
 
 ## Datenverzeichnisse zur Laufzeit
 
@@ -127,7 +127,7 @@ Enthalten sind `vault.safeky`, `sync.db` und `settings.json` (Transport-Schlüss
 
 - **ubuntu-22.04:** Linux-Abhängigkeiten, Backend-Tests, Clippy, Kontrast-Check, `deb` + `AppImage`, Upload als `safeky-desktop-linux`.
 - **macos-15:** Universal-Build (`arm64` + `x86_64`), Backend-Tests, Clippy, `.app.zip` + `.dmg`, Upload als `safeky-desktop-macos`.
-- **windows-latest:** Backend-Tests, NSIS-Installer, Upload als `safeky-desktop-windows`.
+- **windows-latest:** Backend-Tests, Windows-Passkey-Provider-Tests, NSIS-Installer, MSIX-Paket (unsigned; COM-Provider), Upload als `safeky-desktop-windows`.
 
 Der Workflow läuft bei Pushes auf `main`, Pull Requests, manuell (`workflow_dispatch`) und bei Tags `v*` (Tag-Builds veröffentlichen alle Artefakte als GitHub Release).
 

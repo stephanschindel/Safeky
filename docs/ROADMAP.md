@@ -2,7 +2,7 @@
 
 # Safeky – Architektur und Roadmap
 
-Stand: 19. Dezember 2026
+Stand: 20. Dezember 2026
 
 > **Status:** Planung (M0). Verbindliche Detaildokumente: [`ARCHITECTURE.md`](ARCHITECTURE.md), [`crypto-spec.md`](crypto-spec.md), [`sync-protocol.md`](sync-protocol.md), [`threat-model.md`](threat-model.md). Entscheidungen stehen in [`adr/`](adr/README.md).
 
@@ -33,7 +33,7 @@ Stand: 19. Dezember 2026
 | [`threat-model.md`](threat-model.md) | Assets, Angreifer, Trust Boundaries, Risiken | Entwurf v0.1, interne Prüfung erfolgt; externes Audit bewusst nicht beauftragt |
 | [`vault-format.md`](vault-format.md) | Kanonisches CBOR, Item-/Ordner-Payloads v1, Container, Grenzwerte, Golden Vector | v1, intern eingefroren (ADR-0008) |
 | [`import-export.md`](import-export.md) | Import-/Exportformate, Mapping, Sicherheitsregeln, offene Formate | Entwurf v0.1 |
-| [`adr/`](adr/README.md) | ADRs 0001–0008 akzeptiert; weitere Entscheidungen offen | laufend |
+| [`adr/`](adr/README.md) | ADRs 0001–0009 akzeptiert; weitere Entscheidungen offen | laufend |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md), [`../SECURITY.md`](../SECURITY.md) | Beiträge, DCO, Schwachstellenmeldung | Entwurf |
 
 ## 2. Was P2P konkret bedeutet
@@ -339,6 +339,13 @@ Die Reihenfolge ist wichtiger als ein Kalender. Jeder Meilenstein beginnt erst, 
 
 ### M6 – Native Passkey-Provider (Windows/macOS)
 
+**Status:** umgesetzt (20. Dezember 2026, Windows-Provider/MSIX und macOS-Extension-Quellen; plattformabhängige OS-/Browser-Testmatrix, Signierung/Notarisierung und macOS-Xcode-Build bleiben offen). Details: [ADR-0009](adr/0009-native-passkey-provider.md).
+
+- **Umgesetzt (gemeinsamer Kern):** [`crates/safeky-passkey`](../crates/safeky-passkey/src/lib.rs) – ES256-Passkey-Erstellung (`fmt: none`, COSE EC2/P-256, AAGUID, UP/UV/BE/BS/AT-Flags, Backup-Flags), Assertion-Signatur mit Sign-Counter, strikte RP-ID-/Origin-Prüfung, CTAP2-CBOR-Parser/Encoder (relaxed Map-Reihenfolge, Ressourcenlimits, Mutations-/Truncation-Tests) und `authenticatorGetInfo`.
+- **Umgesetzt (Broker & Vault):** `safeky-bridge`/Broker-Methoden `passkey_status`, `passkeys_list`, `passkey_create`, `passkey_get`; Desktop-Backend erstellt/aktualisiert Passkeys im entsperrten Vault (bestehender Login nach Origin/RP + Benutzername oder neues Login), prüft `user_verified = true`, Exclusion-Listen, Sign-Counter, Persistenz und P2P-Sync. Native-Messaging-Host erlaubt die Passkey-Methoden. Backend-Test `passkey_provider_create_get_and_broker_requirements`.
+- **Umgesetzt (Windows):** [`apps/desktop/windows-provider`](../apps/desktop/windows-provider/src/main.rs) – COM-Server `IPluginAuthenticator`/`IClassFactory`, CTAP2-Request-Signaturprüfung (CNG), Windows-Hello-UV über `WebAuthNPluginPerformUserVerification` inkl. UV-Signaturprüfung, Broker-IPC (Named Pipe + Token), Lock-Status, Cancel, Credential-Metadaten-Sync (`WebAuthNPluginAuthenticatorAddCredentials`/`RemoveAllCredentials`), Plugin-Registrierung (inkl. Dev-Registry-Weg); [`AppxManifest.xml.template`](../apps/desktop/windows/AppxManifest.xml.template) mit COM-`ExeServer` und [`scripts/build-windows-msix.ps1`](../apps/desktop/scripts/build-windows-msix.ps1) für MSIX-Paketierung; Desktop-App startet Provider-Registrierung und Metadaten-Sync.
+- **Umgesetzt (macOS-Quellen):** [`apps/desktop/macos/CredentialProvider`](../apps/desktop/macos/CredentialProvider/README.md) – Swift-Credential-Provider-Extension (`ProvidesPasskeys`), `BrokerClient` über Unix-Socket/Token im App-Group-Container, Create/Get-/Assertion-Konvertierung, `provideCredentialWithoutUserInteraction` mit `user_verified = false`; Broker spiegelt Token/Socket auf macOS in den App-Group-Container.
+- **Offen (plattformabhängig):** OS-/Browser-Testmatrix (Windows 11 24H2/25H2 mit echten Browsern/Windows Hello, macOS 14+ mit Xcode-Einbettung, App-Group-Entitlements, Signierung/Notarisierung); Info.plist-/Swift-SDK-Feinanpassung beim ersten macOS-Build; MSIX-Signierung/Zertifikatsverteilung; nur ES256/`fmt: none`/keine Extensions.
 - Windows-11-Plugin (MSIX, COM, Windows Hello) und macOS-Provider-Extension (Swift).
 - Authentifizierter lokaler Broker zwischen Provider und Vault-Core.
 - Linux bleibt bei der Chromium-Extension; Firefox bleibt bei „speichern/verwalten“.

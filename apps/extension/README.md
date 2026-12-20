@@ -96,6 +96,9 @@ wie `dist/` nicht eingecheckt.
   unter Windows, Unix-Socket `broker.sock` mit `0600` unter macOS/Linux, Token in
   `broker.token`, kein TCP-Port). Die Popup-UI zeigt den Desktop-Status und kann
   den P2P-Sync der Desktop-App anstoßen (`status`, `sync_now`, `lock`). Der
+  Broker unterstützt zusätzlich die Passkey-Methoden `passkey_status`,
+  `passkeys_list`, `passkey_create` und `passkey_get` für die nativen
+  OS-Provider (M6); die Extension-UI nutzt diese Delegation noch nicht. Der
   lokale Extension-Vault bleibt eigenständig und wird nicht automatisch mit dem
   Desktop-Vault zusammengeführt; Backup/Import läuft über `.safeky`-Dateien.
   Installation: `npm run install:native-host` (baut `safeky-bridge --release`,
@@ -115,9 +118,11 @@ wie `dist/` nicht eingecheckt.
   internen/KI-gestützten Prüfung; Restrisiken siehe
   [`docs/reviews/2026-12-19-internal-deep-review.md`](../../docs/reviews/2026-12-19-internal-deep-review.md).
 - **Desktop-Brücke:** Die Brücke deckt Status, P2P-Sync-Anstoß und Sperren der
-  Desktop-App ab. Der Extension-Vault ist weiterhin ein eigener lokaler Vault;
-  eine automatische Spiegelung/Delegation des Desktop-Vaults oder ein
-  Passkey-Broker zur Desktop-App ist noch nicht ausgebaut. Die
+  Desktop-App ab; der Broker bietet zudem Passkey-Methoden für die nativen
+  OS-Provider. Der Extension-Vault ist weiterhin ein eigener lokaler Vault;
+  eine automatische Spiegelung/Delegation des Desktop-Vaults oder die
+  Verwendung des Desktop-Passkey-Brokers durch die Extension-UI ist noch nicht
+  ausgebaut. Die
   Installer-Integration (MSIX/NSIS/DEB) muss `safeky-native-host` und die
   Host-Manifeste noch mitliefern; das Skript ist der Entwicklerweg.
 - **Passkey-Provider Beta:** Der Chrome-Provider ist ein opt-in-Gerüst für

@@ -3728,6 +3728,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "safeky-passkey"
+version = "0.3.0"
+dependencies = [
+ "p256",
+ "safeky-crypto",
+ "safeky-model",
+ "sha2 0.11.3",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "safeky-sync"
 version = "0.3.0"
 dependencies = [

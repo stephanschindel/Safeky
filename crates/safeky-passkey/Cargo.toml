@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "safeky-passkey"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+safeky-crypto = { path = "../safeky-crypto" }
+safeky-model = { path = "../safeky-model" }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+sha2 = "0.11.3"
+url = "2"
+zeroize = "1.9"

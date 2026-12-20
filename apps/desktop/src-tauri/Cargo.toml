@@ -16,6 +16,7 @@ safeky-export = { path = "../../../crates/safeky-export" }
 safeky-import = { path = "../../../crates/safeky-import" }
 safeky-model = { path = "../../../crates/safeky-model" }
 safeky-otp = { path = "../../../crates/safeky-otp" }
+safeky-passkey = { path = "../../../crates/safeky-passkey" }
 safeky-p2p = { path = "../../../crates/safeky-p2p" }
 safeky-p2p-iroh = { path = "../../../crates/safeky-p2p-iroh" }
 safeky-vault = { path = "../../../crates/safeky-vault" }

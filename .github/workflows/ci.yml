@@ -195,7 +195,7 @@ jobs:
           path: dist/*
 
   desktop-windows:
-    name: Desktop Windows (NSIS)
+    name: Desktop Windows (NSIS + MSIX)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -214,14 +214,22 @@ jobs:
       - name: Backend tests
         working-directory: apps/desktop/src-tauri
         run: cargo test
+      - name: Windows passkey provider tests
+        working-directory: apps/desktop/windows-provider
+        run: cargo test
       - name: Build Windows bundle
         working-directory: apps/desktop
         run: npm run build:win
+      - name: Build Windows MSIX passkey provider package
+        working-directory: apps/desktop
+        shell: pwsh
+        run: ./scripts/build-windows-msix.ps1 -SkipDesktopBuild
       - name: Stage artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item apps/desktop/src-tauri/target/release/bundle/nsis/*.exe dist/
+          Copy-Item apps/desktop/dist/*.msix dist/
       - uses: actions/upload-artifact@v7
         with:
           name: safeky-desktop-windows

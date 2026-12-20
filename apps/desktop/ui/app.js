@@ -1042,7 +1042,7 @@ function renderItemDetailOnly() {
           : null,
         h("p", {
           class: "hint",
-          text: "Der Passkey-Private-Key bleibt verschlüsselt im Vault; die Provider-Anmeldung folgt mit M6.",
+          text: "Der Passkey-Private-Key bleibt verschlüsselt im Vault; auf Windows 11 und macOS 14+ kann die native Passkey-Provider-Anmeldung über das System verwendet werden.",
         }),
       ),
     );
@@ -1636,7 +1636,7 @@ function openPasskeyModal(item) {
     },
     h("p", {
       class: "hint",
-      text: "Passkey-Metadaten und der opaque Private Key werden verschlüsselt im Login gespeichert. Die Hex-Eingabe entspricht dem Rohformat des jeweiligen Providers; die Provider-Anmeldung folgt mit M6.",
+      text: "Passkey-Metadaten und der opaque Private Key werden verschlüsselt im Login gespeichert. Die Hex-Eingabe entspricht dem Rohformat des jeweiligen Providers; native Provider erstellen und verwenden ES256-Passkeys über den lokalen Broker.",
     }),
     h("div", { class: "field" }, h("label", { text: "Relying-Party-ID" }), rpId),
     h("div", { class: "field" }, h("label", { text: "Benutzername" }), username),

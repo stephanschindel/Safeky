@@ -9,8 +9,8 @@ use std::process::ExitCode;
 #[cfg(windows)]
 use safeky_bridge::BRIDGE_PIPE_NAME;
 use safeky_bridge::{
-    BridgeRequest, BridgeResponse, default_data_dir, read_native_message, token_path,
-    write_native_message,
+    BRIDGE_METHODS, BridgeRequest, BridgeResponse, default_data_dir, read_native_message,
+    token_path, write_native_message,
 };
 use serde_json::{Value, json};
 
@@ -63,7 +63,7 @@ fn handle_message(runtime: &tokio::runtime::Runtime, message: &Value) -> Result<
             "version": env!("CARGO_PKG_VERSION"),
         }));
     }
-    if !matches!(method, "status" | "sync_now" | "lock") {
+    if !BRIDGE_METHODS.contains(&method) {
         return Err(format!("Nicht unterstützte Bridge-Methode: {method}"));
     }
     let data_dir = default_data_dir();

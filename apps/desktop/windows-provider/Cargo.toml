@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "safeky-passkey-provider"
+version = "0.3.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.91"
+publish = false
+
+[[bin]]
+name = "safeky-passkey-provider"
+path = "src/main.rs"
+
+[dependencies]
+safeky-bridge = { path = "../../../crates/safeky-bridge" }
+safeky-passkey = { path = "../../../crates/safeky-passkey" }
+serde_json = "1"

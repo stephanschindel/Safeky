@@ -30,6 +30,31 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// Best-effort companion process for the Windows MSIX/COM passkey provider.
+#[cfg(windows)]
+fn spawn_passkey_provider(arg: &'static str) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let provider = exe.with_file_name("safeky-passkey-provider.exe");
+    if !provider.is_file() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new(provider)
+            .arg(arg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_passkey_provider(_arg: &'static str) {}
+
 async fn update_tray_and_emit(app: &AppHandle) {
     let state = app.state::<AppState>();
     if let Ok(status) = state.build_status().await {
@@ -137,15 +162,23 @@ async fn create_vault(
     device_name: String,
 ) -> Result<CreateVaultResult, String> {
     let passphrase = Zeroizing::new(passphrase);
-    state
+    let result = state
         .create_vault(&passphrase, &vault_name, &device_name)
-        .await
+        .await;
+    if result.is_ok() {
+        spawn_passkey_provider("--sync-credentials");
+    }
+    result
 }
 
 #[tauri::command]
 async fn unlock_vault(state: State<'_, AppState>, passphrase: String) -> Result<AppStatus, String> {
     let passphrase = Zeroizing::new(passphrase);
-    state.unlock_vault(&passphrase).await
+    let result = state.unlock_vault(&passphrase).await;
+    if result.is_ok() {
+        spawn_passkey_provider("--sync-credentials");
+    }
+    result
 }
 
 #[tauri::command]
@@ -420,7 +453,7 @@ async fn add_passkey(
     let private_key_hex = Zeroizing::new(private_key_hex);
     let credential_id_hex = Zeroizing::new(credential_id_hex);
     let user_handle_hex = Zeroizing::new(user_handle_hex);
-    state
+    let result = state
         .add_passkey(
             &item_id,
             &rp_id,
@@ -432,7 +465,11 @@ async fn add_passkey(
             sign_count,
             &transports,
         )
-        .await
+        .await;
+    if result.is_ok() {
+        spawn_passkey_provider("--sync-credentials");
+    }
+    result
 }
 
 #[tauri::command]
@@ -441,7 +478,11 @@ async fn remove_passkey(
     item_id: String,
     index: usize,
 ) -> Result<ItemDetail, String> {
-    state.remove_passkey(&item_id, index).await
+    let result = state.remove_passkey(&item_id, index).await;
+    if result.is_ok() {
+        spawn_passkey_provider("--sync-credentials");
+    }
+    result
 }
 
 #[tauri::command]
@@ -596,7 +637,11 @@ async fn join_start(
 
 #[tauri::command]
 async fn join_confirm(state: State<'_, AppState>, sas: String) -> Result<JoinFinishResult, String> {
-    state.join_confirm(&sas).await
+    let result = state.join_confirm(&sas).await;
+    if result.is_ok() {
+        spawn_passkey_provider("--sync-credentials");
+    }
+    result
 }
 
 #[tauri::command]
@@ -660,9 +705,13 @@ async fn restore_backup(
 ) -> Result<AppStatus, String> {
     let passphrase = Zeroizing::new(passphrase);
     let recovery_code = Zeroizing::new(recovery_code);
-    state
+    let result = state
         .restore_backup(&path, &passphrase, &recovery_code)
-        .await
+        .await;
+    if result.is_ok() {
+        spawn_passkey_provider("--sync-credentials");
+    }
+    result
 }
 
 #[tauri::command]
@@ -741,6 +790,7 @@ fn main() {
             if let Err(err) = broker::start_broker(app.handle().clone()) {
                 eprintln!("Warnung: Desktop-Bridge konnte nicht gestartet werden ({err}).");
             }
+            spawn_passkey_provider("--register");
 
             // Tray support is best-effort: minimal Linux desktops may not
             // provide an AppIndicator host. The app still works without a tray

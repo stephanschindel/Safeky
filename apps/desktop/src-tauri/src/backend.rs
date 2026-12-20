@@ -505,6 +505,79 @@ pub struct PasskeyView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct PasskeyMetadataView {
+    pub item_id: String,
+    pub item_title: String,
+    pub index: usize,
+    pub credential_id: String,
+    pub rp_id: String,
+    pub username: String,
+    pub user_display_name: String,
+    pub user_handle: String,
+    pub algorithm: i64,
+    pub sign_count: u32,
+    pub transports: Vec<String>,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub created_at: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PasskeyCreateInput {
+    pub origin: Option<String>,
+    pub rp_id: String,
+    pub rp_name: Option<String>,
+    pub user_handle: Vec<u8>,
+    pub username: String,
+    pub user_display_name: Option<String>,
+    pub client_data_hash: [u8; 32],
+    pub exclude_credentials: Vec<Vec<u8>>,
+    pub user_verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PasskeyCreateOutput {
+    pub item_id: String,
+    pub rp_id: String,
+    pub credential_id: String,
+    pub user_handle: String,
+    pub username: String,
+    pub user_display_name: String,
+    pub cose_public_key: String,
+    pub auth_data: String,
+    pub attestation_object: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PasskeyGetInput {
+    pub origin: Option<String>,
+    pub rp_id: String,
+    pub client_data_hash: [u8; 32],
+    pub allow_credentials: Vec<Vec<u8>>,
+    pub user_verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PasskeyGetOutput {
+    pub item_id: String,
+    pub rp_id: String,
+    pub credential_id: String,
+    pub auth_data: String,
+    pub signature: String,
+    pub sign_count: u32,
+    pub user_handle: String,
+    pub username: String,
+    pub user_display_name: String,
+    pub number_of_credentials: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PasskeyStatusView {
+    pub unlocked: bool,
+    pub passkeys_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AttachmentView {
     pub id: String,
     pub name: String,
@@ -776,6 +849,36 @@ fn transport_label(transport: &safeky_model::PasskeyTransport) -> String {
         safeky_model::PasskeyTransport::Hybrid => "hybrid",
     }
     .to_owned()
+}
+
+fn passkey_error(err: safeky_passkey::PasskeyError) -> String {
+    match err {
+        safeky_passkey::PasskeyError::PasskeyNotFound => "passkey_not_found".into(),
+        safeky_passkey::PasskeyError::PasskeyAlreadyExists => "passkey_already_exists".into(),
+        other => format!("invalid_passkey_request: {other}"),
+    }
+}
+
+fn host_matches_rp(url: &str, rp_id: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or(stripped)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == rp_id || host.ends_with(&format!(".{rp_id}"))
+}
+
+fn origin_matches_url(url: &str, origin: &str) -> bool {
+    let Some(rest) = url.strip_prefix(origin) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(['/', '?', '#'])
 }
 
 fn item_detail(item: &Item) -> ItemDetail {
@@ -1984,6 +2087,330 @@ impl AppState {
             .map_err(p2p_err)?;
         persist_session(&self.paths, session).await?;
         Ok(item_detail(&updated))
+    }
+
+    // -----------------------------------------------------------------------
+    // Native passkey provider (Windows plugin / macOS credential provider)
+    // -----------------------------------------------------------------------
+
+    pub async fn passkey_status(&self) -> Result<PasskeyStatusView, String> {
+        let inner = self.inner.lock().await;
+        let Some(session) = inner.session.as_ref() else {
+            return Ok(PasskeyStatusView {
+                unlocked: false,
+                passkeys_count: 0,
+            });
+        };
+        let passkeys_count = session
+            .unlocked
+            .items()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Login(login) => Some(login.passkeys.len()),
+                _ => None,
+            })
+            .sum();
+        Ok(PasskeyStatusView {
+            unlocked: true,
+            passkeys_count,
+        })
+    }
+
+    pub async fn list_passkeys(
+        &self,
+        rp_id: Option<&str>,
+    ) -> Result<Vec<PasskeyMetadataView>, String> {
+        let filter = match rp_id {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(safeky_passkey::validate_rp_id(raw).map_err(passkey_error)?)
+            }
+            _ => None,
+        };
+        let inner = self.inner.lock().await;
+        let session = inner
+            .session
+            .as_ref()
+            .ok_or_else(|| "vault_locked".to_owned())?;
+        let mut out = Vec::new();
+        for item in session.unlocked.items() {
+            let ItemKind::Login(login) = &item.kind else {
+                continue;
+            };
+            for (index, passkey) in login.passkeys.iter().enumerate() {
+                if filter
+                    .as_deref()
+                    .is_some_and(|expected| passkey.rp_id != expected)
+                {
+                    continue;
+                }
+                out.push(PasskeyMetadataView {
+                    item_id: hex_encode(item.id.as_bytes()),
+                    item_title: item.title.clone(),
+                    index,
+                    credential_id: hex_encode(&passkey.credential_id),
+                    rp_id: passkey.rp_id.clone(),
+                    username: passkey.username.clone().unwrap_or_default(),
+                    user_display_name: passkey.user_display_name.clone().unwrap_or_default(),
+                    user_handle: hex_encode(passkey.user_handle.as_deref().unwrap_or(&[])),
+                    algorithm: passkey.algorithm,
+                    sign_count: passkey.sign_count,
+                    transports: passkey.transports.iter().map(transport_label).collect(),
+                    backup_eligible: passkey.backup_eligible,
+                    backup_state: passkey.backup_state,
+                    created_at: passkey.created_at,
+                });
+            }
+        }
+        out.sort_by(|left, right| {
+            left.rp_id
+                .cmp(&right.rp_id)
+                .then_with(|| left.username.cmp(&right.username))
+                .then_with(|| left.credential_id.cmp(&right.credential_id))
+        });
+        Ok(out)
+    }
+
+    pub async fn passkey_create(
+        &self,
+        input: PasskeyCreateInput,
+    ) -> Result<PasskeyCreateOutput, String> {
+        if !input.user_verified {
+            return Err("user_verification_required".into());
+        }
+        let rp_id = safeky_passkey::validate_rp_id(&input.rp_id).map_err(passkey_error)?;
+        let origin_string = match input.origin.as_deref() {
+            Some(origin) => {
+                let (origin, rp) =
+                    safeky_passkey::validate_origin_for_rp_id(origin, &rp_id).map_err(passkey_error)?;
+                if rp != rp_id {
+                    return Err("invalid_passkey_request: RP ID mismatch".into());
+                }
+                origin
+            }
+            None => format!("https://{rp_id}"),
+        };
+        let username = input.username.trim().to_owned();
+        let now = now_secs();
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner).map_err(|_| "vault_locked".to_owned())?;
+        if input.exclude_credentials.iter().any(|excluded| {
+            session.unlocked.items().any(|item| match &item.kind {
+                ItemKind::Login(login) => login.passkeys.iter().any(|passkey| {
+                    passkey.rp_id == rp_id && &passkey.credential_id == excluded
+                }),
+                _ => false,
+            })
+        }) {
+            return Err("passkey_already_exists".into());
+        }
+        let created = safeky_passkey::create_credential(
+            &safeky_passkey::CreateRequest {
+                rp_id: rp_id.clone(),
+                rp_name: input.rp_name.clone(),
+                user_handle: input.user_handle.clone(),
+                username: username.clone(),
+                user_display_name: input.user_display_name.clone(),
+                client_data_hash: input.client_data_hash,
+                user_verified: true,
+            },
+            now,
+        )
+        .map_err(passkey_error)?;
+        let existing_id = session.unlocked.items().find_map(|item| {
+            let ItemKind::Login(login) = &item.kind else {
+                return None;
+            };
+            if login.username != username {
+                return None;
+            }
+            let matches = if input.origin.is_some() {
+                login
+                    .urls
+                    .iter()
+                    .any(|url| origin_matches_url(url, &origin_string))
+            } else {
+                login
+                    .passkeys
+                    .iter()
+                    .any(|passkey| passkey.rp_id == rp_id)
+                    || login
+                        .urls
+                        .iter()
+                        .any(|url| host_matches_rp(url, &rp_id))
+            };
+            matches.then_some(item.id)
+        });
+        let existed = existing_id.is_some();
+        let (item_id, mut item) = if let Some(id) = existing_id {
+            let mut item = session
+                .unlocked
+                .get_item(&id)
+                .cloned()
+                .ok_or("Eintrag nicht gefunden")?;
+            let ItemKind::Login(login) = &mut item.kind else {
+                return Err("Passkeys können nur bei Logins gespeichert werden".into());
+            };
+            if login.passkeys.len() >= 64 {
+                return Err("invalid_passkey_request: too many passkeys on item".into());
+            }
+            login.passkeys.push(created.passkey.clone());
+            (id, item)
+        } else {
+            let id = ItemId::from_bytes(
+                random_array::<16>().map_err(|err| format!("RNG: {err}"))?,
+            );
+            let title = input
+                .rp_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&rp_id)
+                .to_owned();
+            let item = Item {
+                id,
+                title,
+                folder_id: None,
+                favorite: false,
+                notes: String::new(),
+                tags: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                kind: ItemKind::Login(LoginData {
+                    username: username.clone(),
+                    password: String::new(),
+                    urls: vec![origin_string],
+                    totp: None,
+                    passkeys: vec![created.passkey.clone()],
+                    password_history: Vec::new(),
+                }),
+                custom_fields: Vec::new(),
+                attachments: Vec::new(),
+            };
+            (id, item)
+        };
+        item.updated_at = now;
+        item.validate()
+            .map_err(|err| format!("invalid_passkey_request: {err}"))?;
+        if existed {
+            session
+                .unlocked
+                .update_item(item.clone())
+                .map_err(|err| format!("invalid_passkey_request: {err}"))?;
+        } else {
+            session
+                .unlocked
+                .add_item(item.clone())
+                .map_err(|err| format!("invalid_passkey_request: {err}"))?;
+        }
+        let item_for_node = item;
+        session
+            .iroh
+            .with_node(move |node| node.set_item(&item_for_node))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(PasskeyCreateOutput {
+            item_id: hex_encode(item_id.as_bytes()),
+            rp_id,
+            credential_id: hex_encode(&created.passkey.credential_id),
+            user_handle: hex_encode(created.passkey.user_handle.as_deref().unwrap_or(&[])),
+            username: created.passkey.username.clone().unwrap_or_default(),
+            user_display_name: created.passkey.user_display_name.clone().unwrap_or_default(),
+            cose_public_key: hex_encode(&created.cose_public_key),
+            auth_data: hex_encode(&created.auth_data),
+            attestation_object: hex_encode(&created.attestation_object),
+        })
+    }
+
+    pub async fn passkey_get(&self, input: PasskeyGetInput) -> Result<PasskeyGetOutput, String> {
+        if !input.user_verified {
+            return Err("user_verification_required".into());
+        }
+        let rp_id = safeky_passkey::validate_rp_id(&input.rp_id).map_err(passkey_error)?;
+        if let Some(origin) = input.origin.as_deref() {
+            let (_, rp) =
+                safeky_passkey::validate_origin_for_rp_id(origin, &rp_id).map_err(passkey_error)?;
+            if rp != rp_id {
+                return Err("invalid_passkey_request: RP ID mismatch".into());
+            }
+        }
+        let now = now_secs();
+        let mut inner = self.inner.lock().await;
+        let session = Self::require_session_mut(&mut inner).map_err(|_| "vault_locked".to_owned())?;
+        let mut candidates: Vec<(ItemId, usize)> = Vec::new();
+        for item in session.unlocked.items() {
+            let ItemKind::Login(login) = &item.kind else {
+                continue;
+            };
+            for (index, passkey) in login.passkeys.iter().enumerate() {
+                if passkey.rp_id == rp_id
+                    && (input.allow_credentials.is_empty()
+                        || input
+                            .allow_credentials
+                            .iter()
+                            .any(|allowed| allowed == &passkey.credential_id))
+                {
+                    candidates.push((item.id, index));
+                }
+            }
+        }
+        candidates.sort_by(|left, right| {
+            left.0
+                .as_bytes()
+                .cmp(right.0.as_bytes())
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        let number_of_credentials = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+        let (item_id, index) = candidates.into_iter().next().ok_or("passkey_not_found")?;
+        let mut item = session
+            .unlocked
+            .get_item(&item_id)
+            .cloned()
+            .ok_or("Eintrag nicht gefunden")?;
+        let assertion = {
+            let ItemKind::Login(login) = &mut item.kind else {
+                return Err("Passkeys können nur bei Logins gespeichert werden".into());
+            };
+            let passkey = login
+                .passkeys
+                .get_mut(index)
+                .ok_or("passkey_not_found")?;
+            safeky_passkey::sign_assertion(
+                passkey,
+                &safeky_passkey::GetRequest {
+                    rp_id: rp_id.clone(),
+                    client_data_hash: input.client_data_hash,
+                    allow_credentials: input.allow_credentials.clone(),
+                    user_verified: true,
+                },
+            )
+            .map_err(passkey_error)?
+        };
+        item.updated_at = now;
+        item.validate()
+            .map_err(|err| format!("invalid_passkey_request: {err}"))?;
+        session
+            .unlocked
+            .update_item(item.clone())
+            .map_err(|err| format!("invalid_passkey_request: {err}"))?;
+        let item_for_node = item;
+        session
+            .iroh
+            .with_node(move |node| node.set_item(&item_for_node))
+            .await
+            .map_err(p2p_err)?;
+        persist_session(&self.paths, session).await?;
+        Ok(PasskeyGetOutput {
+            item_id: hex_encode(item_id.as_bytes()),
+            rp_id: assertion.rp_id,
+            credential_id: hex_encode(&assertion.credential_id),
+            auth_data: hex_encode(&assertion.auth_data),
+            signature: hex_encode(&assertion.signature),
+            sign_count: assertion.sign_count,
+            user_handle: hex_encode(assertion.user_handle.as_deref().unwrap_or(&[])),
+            username: assertion.username.unwrap_or_default(),
+            user_display_name: assertion.user_display_name.unwrap_or_default(),
+            number_of_credentials,
+        })
     }
 
     pub async fn add_attachment(
@@ -4750,6 +5177,121 @@ mod tests {
         );
 
         state.lock_session().await.unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn passkey_provider_create_get_and_broker_requirements() {
+        let dir = temp_dir("passkey-provider");
+        let state = AppState::new(AppPaths::new(dir.clone()).unwrap()).unwrap();
+        state
+            .create_vault("correct-horse-battery", "Passkey Vault", "Alice")
+            .await
+            .unwrap();
+        let login = state
+            .add_login(
+                "Example",
+                "alice",
+                "secret-pw",
+                "https://login.example.com",
+                "",
+                "",
+                "",
+            )
+            .await
+            .unwrap();
+        let status = state.passkey_status().await.unwrap();
+        assert!(status.unlocked);
+        assert_eq!(status.passkeys_count, 0);
+
+        // Native providers must attest user verification.
+        let make_input = |user_verified: bool| PasskeyCreateInput {
+            origin: Some("https://login.example.com".into()),
+            rp_id: "example.com".into(),
+            rp_name: Some("Example".into()),
+            user_handle: vec![1, 2, 3, 4],
+            username: "alice".into(),
+            user_display_name: Some("Alice".into()),
+            client_data_hash: [0x42; 32],
+            exclude_credentials: Vec::new(),
+            user_verified,
+        };
+        assert_eq!(
+            state.passkey_create(make_input(false)).await.unwrap_err(),
+            "user_verification_required"
+        );
+        let created = state.passkey_create(make_input(true)).await.unwrap();
+        assert_eq!(created.item_id, login.id);
+        assert_eq!(created.rp_id, "example.com");
+        assert_eq!(created.credential_id.len(), 64);
+        assert!(!created.auth_data.is_empty());
+        assert!(!created.attestation_object.is_empty());
+        assert!(!created.cose_public_key.is_empty());
+        let detail = state.get_item(&login.id).await.unwrap();
+        assert_eq!(detail.passkeys.len(), 1);
+        assert_eq!(detail.passkeys[0].rp_id, "example.com");
+        assert_eq!(detail.passkeys[0].sign_count, 0);
+
+        let metadata = state.list_passkeys(Some("example.com")).await.unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].credential_id, created.credential_id);
+        assert_eq!(metadata[0].username, "alice");
+        assert!(metadata[0].backup_eligible && metadata[0].backup_state);
+        assert!(state.list_passkeys(Some("https://bad")).await.is_err());
+
+        // Excluding an existing credential prevents duplicate creation.
+        let mut duplicate = make_input(true);
+        duplicate.exclude_credentials = vec![safeky_passkey::hex_decode(&created.credential_id).unwrap()];
+        assert_eq!(
+            state.passkey_create(duplicate).await.unwrap_err(),
+            "passkey_already_exists"
+        );
+
+        // Assertions require user verification and matching origin/RP.
+        let get_input = |user_verified: bool| PasskeyGetInput {
+            origin: Some("https://login.example.com".into()),
+            rp_id: "example.com".into(),
+            client_data_hash: [0x24; 32],
+            allow_credentials: vec![safeky_passkey::hex_decode(&created.credential_id).unwrap()],
+            user_verified,
+        };
+        assert_eq!(
+            state.passkey_get(get_input(false)).await.unwrap_err(),
+            "user_verification_required"
+        );
+        let first = state.passkey_get(get_input(true)).await.unwrap();
+        assert_eq!(first.credential_id, created.credential_id);
+        assert_eq!(first.sign_count, 1);
+        assert_eq!(first.number_of_credentials, 1);
+        assert_eq!(first.username, "alice");
+        assert!(!safeky_passkey::hex_decode(&first.signature).unwrap().is_empty());
+        let second = state.passkey_get(get_input(true)).await.unwrap();
+        assert_eq!(second.sign_count, 2);
+        assert_eq!(state.get_item(&login.id).await.unwrap().passkeys[0].sign_count, 2);
+
+        let mut wrong_allow = get_input(true);
+        wrong_allow.allow_credentials = vec![vec![9; 32]];
+        assert_eq!(
+            state.passkey_get(wrong_allow).await.unwrap_err(),
+            "passkey_not_found"
+        );
+        let mut wrong_origin = get_input(true);
+        wrong_origin.origin = Some("https://evil.example".into());
+        assert!(state.passkey_get(wrong_origin).await.is_err());
+
+        // A new username creates a separate login item with the new passkey.
+        let mut bob_input = make_input(true);
+        bob_input.username = "bob@example.com".into();
+        let bob = state.passkey_create(bob_input).await.unwrap();
+        assert_ne!(bob.item_id, login.id);
+        assert_eq!(state.list_passkeys(None).await.unwrap().len(), 2);
+
+        state.lock_session().await.unwrap();
+        assert!(!state.passkey_status().await.unwrap().unlocked);
+        assert_eq!(
+            state.passkey_get(get_input(true)).await.unwrap_err(),
+            "vault_locked"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
