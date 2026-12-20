@@ -14,7 +14,14 @@ Run from the repository root (Rust workspace; edition 2024, MSRV 1.91):
 - Crypto benchmark: `cargo run --release -p safeky-crypto --example benchmark`
 - Golden-vector inspection: `cargo run -p safeky-model --example encode_secure_note`
 
-There is no CI workflow, rustfmt config, or clippy config in the repo; `cargo test --workspace` is the primary verification step.
+CI runs via `.github/workflows/ci.yml` on pushes to `main`, pull requests, manual `workflow_dispatch`, and `v*` tags (tags build all artifacts and publish a GitHub Release). There is no rustfmt or clippy config; `cargo test --workspace` is the primary local verification step.
+
+## Releases (mandatory after features and bugfixes)
+
+- After finishing and pushing any `feat:` or `fix:` change, the agent MUST immediately cut and push the next release; do not leave a completed feature or bugfix unreleased.
+- Semantic versioning (tags `vX.Y.Z`, currently `v0.1.0`): bugfix only → patch bump (`v0.1.0` → `v0.1.1`); new feature or user-visible capability → minor bump (`v0.1.1` → `v0.2.0`); breaking change → major bump (or minor before 1.0 only if explicitly agreed). `docs:`, `test:`, `chore:`, and `ci:`-only changes do not require a release unless the user asks for one.
+- Before tagging, bump the version consistently in `Cargo.toml` (`[workspace.package] version`), `apps/desktop/src-tauri/Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json`, `apps/desktop/package.json` (and its lockfile), `apps/extension/package.json` (and its lockfile), and `apps/android/app/build.gradle.kts` (`versionName` and incremented `versionCode`); refresh `Cargo.lock`/lockfiles by building or running `cargo check`/`npm install --package-lock-only`. Commit the version bump with DCO sign-off (`git commit -s`), e.g. `chore(release): vX.Y.Z`, and push `main`.
+- Verify tests locally where possible, then create and push the tag: `git tag -a vX.Y.Z -m "Safeky vX.Y.Z"`, `git push origin main`, `git push origin vX.Y.Z`. The tag triggers `.github/workflows/ci.yml`; when all jobs pass, the `release` job automatically publishes all build artifacts as a GitHub Release. Check the tag workflow run and release; if the pipeline fails, fix it before continuing. Never move or reuse a published tag; ship a follow-up patch release instead.
 
 ## Workspace and spikes
 
