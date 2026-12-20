@@ -726,7 +726,7 @@ async fn sync_now(state: State<'_, AppState>) -> Result<AppStatus, String> {
 
 fn main() {
     #[cfg(target_os = "macos")]
-    let builder = tauri::Builder::default().menu(|app| Menu::default(app));
+    let builder = tauri::Builder::default().menu(Menu::default);
     #[cfg(not(target_os = "macos"))]
     let builder = tauri::Builder::default();
     builder
