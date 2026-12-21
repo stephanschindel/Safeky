@@ -22,14 +22,15 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROVIDER_DIR="$SCRIPT_DIR/../macos/CredentialProvider"
-PROJECT_SPEC="$SCRIPT_DIR/../macos/project.yml"
+MACOS_DIR="$SCRIPT_DIR/../macos"
+PROJECT_SPEC="$MACOS_DIR/project.yml"
 OUTPUT_DIR="${1:-${TMPDIR:-/tmp}/safeky-credential-provider-build}"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
-PROJECT_PATH="$OUTPUT_DIR/SafekyCredentialProvider.xcodeproj"
+PROJECT_PATH="$MACOS_DIR/SafekyCredentialProvider.xcodeproj"
 DERIVED_DATA="$OUTPUT_DIR/DerivedData"
 
-xcodegen generate --spec "$PROJECT_SPEC" --project "$OUTPUT_DIR"
+xcodegen generate --spec "$PROJECT_SPEC" --project "$MACOS_DIR"
 xcodebuild \
   -project "$PROJECT_PATH" \
   -scheme SafekyCredentialProvider \
