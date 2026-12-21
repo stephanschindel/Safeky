@@ -99,7 +99,7 @@ final class BrokerClient {
         guard let newlineIndex = responseData.firstIndex(of: 0x0A) else {
             throw BrokerClientError(message: "Leere Broker-Antwort")
         }
-        let line = responseData[..<newlineIndex]
+        let line = Data(responseData[..<newlineIndex])
         guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
             throw BrokerClientError(message: "Ungültige Broker-Antwort")
         }

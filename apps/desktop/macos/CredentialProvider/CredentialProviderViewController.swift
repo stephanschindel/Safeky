@@ -11,7 +11,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     // MARK: - Passkey registration
 
-    override func prepareInterface(forPasskeyRegistration registrationRequest: ASCredentialRequest) {
+    override func prepareInterface(forPasskeyRegistration registrationRequest: any ASCredentialRequest) {
         guard let request = registrationRequest as? ASPasskeyCredentialRequest,
               let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else {
             cancel(.failed)
@@ -68,7 +68,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     // MARK: - Passkey assertion
 
-    override func provideCredentialWithoutUserInteraction(for credentialRequest: ASCredentialRequest) {
+    override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
         guard let request = credentialRequest as? ASPasskeyCredentialRequest else {
             cancel(.failed)
             return
@@ -77,7 +77,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         requestAssertion(request, userVerified: false, interactive: false)
     }
 
-    override func prepareInterfaceToProvideCredential(for credentialRequest: ASCredentialRequest) {
+    override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
         guard let request = credentialRequest as? ASPasskeyCredentialRequest else {
             cancel(.failed)
             return
