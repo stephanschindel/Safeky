@@ -50,7 +50,8 @@ if ($Uninstall) {
 $os = Get-CimInstance Win32_OperatingSystem
 $build = [int]$os.BuildNumber
 $ubr = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").UBR
-Write-Output "Windows build: $build.$ubr"
+$productType = [int]$os.ProductType
+Write-Output "Windows: $($os.Caption) build $build.$ubr ProductType=$productType"
 if ($build -lt 26100) {
     throw "Windows 11 24H2/25H2 or newer is required for IPluginAuthenticator."
 }
@@ -88,11 +89,15 @@ $status = @{ Registered = $false; HResult = "not queried"; State = $null }
 for ($attempt = 0; $attempt -lt 12; $attempt++) {
     Start-Sleep -Seconds 5
     $status = Get-PluginState
-    if ($status.Registered) { break }
+    if ($status.Registered -or $status.HResult -eq "0x80004001") { break }
 }
 Write-Output ("Plugin state: " + ($status | ConvertTo-Json -Compress))
-if (-not $status.Registered) {
-    Write-Output "Hint: Start the packaged Safeky app once (or check the provider log) and verify package identity."
+
+$pluginSupported = ($productType -eq 1) -and ($status.HResult -ne "0x80004001")
+if (-not $pluginSupported) {
+    Write-Output "SKIP: Windows passkey plugin API is not available on this OS edition/build (Windows Server or missing Plugin-API update). Package installation and manifest are valid; run this check on a Windows 11 client desktop for OS-dialog verification."
+} elseif (-not $status.Registered) {
+    Write-Output "Hint: Start the packaged Safeky app once (or check the provider log and package identity)."
 }
 
 $token = Join-Path $env:APPDATA "org.safeky.desktop\broker.token"
@@ -117,7 +122,7 @@ if ($OpenTestPage) {
     }
 }
 
-if (-not $status.Registered) {
+if ($pluginSupported -and -not $status.Registered) {
     exit 2
 }
 Get-Process -Name "safeky-desktop", "safeky-passkey-provider" -ErrorAction SilentlyContinue | Stop-Process -Force

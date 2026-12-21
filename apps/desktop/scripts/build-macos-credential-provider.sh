@@ -29,7 +29,7 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 PROJECT_PATH="$OUTPUT_DIR/SafekyCredentialProvider.xcodeproj"
 DERIVED_DATA="$OUTPUT_DIR/DerivedData"
 
-xcodegen generate --spec "$PROJECT_SPEC" --project "$PROJECT_PATH"
+xcodegen generate --spec "$PROJECT_SPEC" --project "$OUTPUT_DIR"
 xcodebuild \
   -project "$PROJECT_PATH" \
   -scheme SafekyCredentialProvider \
