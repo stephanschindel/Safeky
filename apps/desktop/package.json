@@ -13,6 +13,8 @@
     "build:mac:host": "tauri build",
     "build:win": "tauri build --bundles nsis",
     "build:win:msix": "powershell -ExecutionPolicy Bypass -File scripts/build-windows-msix.ps1",
+    "build:mac:provider": "bash scripts/build-macos-credential-provider.sh",
+    "embed:mac:provider": "bash scripts/embed-macos-credential-provider.sh",
     "check:contrast": "node scripts/check-contrast.mjs",
     "check:a11y": "node scripts/check-accessibility.mjs"
   },

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Safeky Passkey OS/Test-RP</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    button { margin: 0.25rem 0.5rem 0.25rem 0; padding: 0.6rem 1rem; font: inherit; cursor: pointer; }
+    pre { background: #f3f3f3; padding: 1rem; overflow: auto; white-space: pre-wrap; }
+    .warn { border-left: 4px solid #b45309; padding-left: 0.75rem; }
+  </style>
+</head>
+<body>
+  <h1>Safeky Passkey OS/Test-RP</h1>
+  <p class="warn">
+    Nur für lokale Tests: Die Seite muss über <code>http://localhost:PORT</code> geladen werden
+    (kein <code>file://</code>). Der Safeky-Desktop-Vault muss entsperrt und der native
+    Provider im Betriebssystem aktiviert sein. Private Keys verlassen den Vault nie.
+  </p>
+  <p>
+    <button id="create">Passkey erstellen (navigator.credentials.create)</button>
+    <button id="get">Mit Passkey anmelden (navigator.credentials.get)</button>
+    <button id="clear">Ausgabe leeren</button>
+  </p>
+  <pre id="out">Bereit. RP ID: localhost</pre>
+  <script>
+    const out = document.getElementById("out");
+    const rpId = "localhost";
+    let lastCredentialId = null;
+
+    function b64url(bytes) {
+      let binary = "";
+      const view = new Uint8Array(bytes);
+      for (const byte of view) binary += String.fromCharCode(byte);
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    }
+
+    function b64urlDecode(text) {
+      const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4);
+      const binary = atob(padded);
+      return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    }
+
+    function show(label, value) {
+      out.textContent = label + "\n" + JSON.stringify(value, null, 2);
+    }
+
+    document.getElementById("clear").onclick = () => { out.textContent = "Bereit."; };
+
+    document.getElementById("create").onclick = async () => {
+      try {
+        if (!window.PublicKeyCredential) throw new Error("WebAuthn nicht verfügbar");
+        const challenge = crypto.getRandomValues(new Uint8Array(32));
+        const userId = crypto.getRandomValues(new Uint8Array(16));
+        const credential = await navigator.credentials.create({
+          publicKey: {
+            rp: { id: rpId, name: "Safeky Test-RP" },
+            user: { id: userId, name: "test-user@localhost", displayName: "Test User" },
+            challenge,
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+            authenticatorSelection: { residentKey: "required", userVerification: "required" },
+            timeout: 120000,
+            attestation: "none",
+          },
+        });
+        lastCredentialId = b64url(credential.rawId);
+        show("Passkey erstellt", {
+          id: credential.id,
+          rawId: lastCredentialId,
+          type: credential.type,
+          authenticatorAttachment: credential.authenticatorAttachment,
+          clientExtensionResults: credential.getClientExtensionResults(),
+          response: {
+            clientDataJSON: b64url(credential.response.clientDataJSON),
+            authenticatorData: b64url(credential.response.getAuthenticatorData()),
+            publicKeyAlgorithm: credential.response.getPublicKeyAlgorithm(),
+            transports: credential.response.getTransports
+              ? credential.response.getTransports()
+              : [],
+          },
+        });
+      } catch (error) {
+        show("Erstellung fehlgeschlagen", { name: error.name, message: error.message });
+      }
+    };
+
+    document.getElementById("get").onclick = async () => {
+      try {
+        const challenge = crypto.getRandomValues(new Uint8Array(32));
+        const allowCredentials = lastCredentialId
+          ? [{ type: "public-key", id: b64urlDecode(lastCredentialId), transports: ["internal"] }]
+          : [];
+        const assertion = await navigator.credentials.get({
+          publicKey: {
+            rpId,
+            challenge,
+            allowCredentials,
+            userVerification: "required",
+            timeout: 120000,
+          },
+        });
+        show("Anmeldung erfolgreich", {
+          id: assertion.id,
+          type: assertion.type,
+          authenticatorAttachment: assertion.authenticatorAttachment,
+          clientExtensionResults: assertion.getClientExtensionResults(),
+          response: {
+            clientDataJSON: b64url(assertion.response.clientDataJSON),
+            authenticatorData: b64url(assertion.response.authenticatorData),
+            signature: b64url(assertion.response.signature),
+            userHandle: assertion.response.userHandle
+              ? b64url(assertion.response.userHandle)
+              : null,
+          },
+        });
+      } catch (error) {
+        show("Anmeldung fehlgeschlagen", { name: error.name, message: error.message });
+      }
+    };
+  </script>
+</body>
+</html>

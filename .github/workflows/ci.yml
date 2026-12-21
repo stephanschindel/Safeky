@@ -181,6 +181,22 @@ jobs:
       - name: Build macOS bundles
         working-directory: apps/desktop
         run: npm run build:mac
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build and embed macOS credential provider extension
+        working-directory: apps/desktop
+        run: |
+          set +e
+          bash scripts/embed-macos-credential-provider.sh \
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/Safeky.app \
+            > "$RUNNER_TEMP/provider-build.log" 2>&1
+          code=$?
+          cat "$RUNNER_TEMP/provider-build.log"
+          if [ $code -ne 0 ]; then
+            msg=$(tail -n 60 "$RUNNER_TEMP/provider-build.log" | tr '\n' ' ' | cut -c1-12000)
+            echo "::error title=macOS credential provider build failed::$msg"
+            exit $code
+          fi
       - name: Stage artifacts
         run: |
           mkdir -p dist
@@ -220,10 +236,35 @@ jobs:
       - name: Build Windows bundle
         working-directory: apps/desktop
         run: npm run build:win
-      - name: Build Windows MSIX passkey provider package
+      - name: Create development MSIX signing certificate
         working-directory: apps/desktop
         shell: pwsh
-        run: ./scripts/build-windows-msix.ps1 -SkipDesktopBuild
+        run: |
+          ./scripts/new-windows-dev-cert.ps1 -OutDir "$env:RUNNER_TEMP\safeky-dev-cert" |
+            Set-Content "$env:RUNNER_TEMP\safeky-dev-cert\env.txt"
+      - name: Build signed Windows MSIX passkey provider package
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $envData = Get-Content "$env:RUNNER_TEMP\safeky-dev-cert\env.txt"
+          $pfx = (($envData | Where-Object { $_ -like 'Pfx=*' }) -replace '^Pfx=', '')
+          $pwd = (($envData | Where-Object { $_ -like 'Password=*' }) -replace '^Password=', '')
+          ./scripts/build-windows-msix.ps1 -SkipDesktopBuild -CertPath $pfx -CertPassword $pwd
+      - name: Smoke-test packaged Windows passkey provider
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem "dist\Safeky-*-x64.msix" | Select-Object -First 1
+          try {
+            ./scripts/test-windows-provider.ps1 `
+              -MsixPath $msix.FullName `
+              -CerPath "$env:RUNNER_TEMP\safeky-dev-cert\safeky-dev.cer"
+          } catch {
+            $msg = (($_ | Out-String) -replace "`r?`n", " ")
+            $msg = $msg.Substring(0, [Math]::Min(2000, $msg.Length))
+            Write-Host "::error title=Windows MSIX smoke test failed::$msg"
+            throw
+          }
       - name: Stage artifacts
         shell: pwsh
         run: |

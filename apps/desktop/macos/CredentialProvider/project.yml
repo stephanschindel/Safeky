@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# XcodeGen specification for the Safeky macOS Credential Provider Extension.
+# Generate with: xcodegen generate --spec project.yml --project <out>.xcodeproj
+name: SafekyCredentialProvider
+options:
+  minimumXcodeGenVersion: "2.38.0"
+  deploymentTarget:
+    macOS: "14.0"
+targets:
+  SafekyCredentialProvider:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: CredentialProvider
+        excludes:
+          - Info.plist
+          - CredentialProvider.entitlements
+          - README.md
+    settings:
+      base:
+        PRODUCT_NAME: SafekyCredentialProvider
+        PRODUCT_BUNDLE_IDENTIFIER: org.safeky.desktop.credential-provider
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: CredentialProvider/Info.plist
+        CODE_SIGN_ENTITLEMENTS: CredentialProvider/CredentialProvider.entitlements
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SWIFT_VERSION: "5.0"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+schemes:
+  SafekyCredentialProvider:
+    build:
+      targets:
+        SafekyCredentialProvider: all
+    archive:
+      customArchiveName: SafekyCredentialProvider

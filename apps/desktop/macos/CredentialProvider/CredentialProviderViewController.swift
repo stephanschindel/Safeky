@@ -18,7 +18,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return
         }
         let rpId = identity.relyingPartyIdentifier
-        let excluded = request.excludedCredentials?.map { Self.hex($0.credentialID) } ?? []
+        let excluded: [Data]
+        if #available(macOS 15.0, *) {
+            excluded = request.excludedCredentials?.map { Self.hex($0.credentialID) } ?? []
+        } else {
+            excluded = []
+        }
         let params: [String: Any] = [
             "rp_id": rpId,
             "rp_name": rpId,
