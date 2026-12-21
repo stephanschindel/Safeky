@@ -91,7 +91,7 @@ final class BrokerClient {
             if readCount <= 0 {
                 break
             }
-            responseData.append(buffer, count: readCount)
+            responseData.append(contentsOf: buffer[0..<readCount])
             if responseData.count > maxResponseBytes {
                 throw BrokerClientError(message: "Broker-Antwort zu groß")
             }
