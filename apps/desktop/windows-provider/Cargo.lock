@@ -829,7 +829,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "safeky-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-crypto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -855,14 +855,14 @@ dependencies = [
 
 [[package]]
 name = "safeky-model"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "safeky-passkey"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "p256",
  "safeky-crypto",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-passkey-provider"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "safeky-bridge",
  "safeky-passkey",

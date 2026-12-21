@@ -4657,7 +4657,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safeky-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4666,7 +4666,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-crypto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4683,7 +4683,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "qrcode",
  "rfd",
@@ -4708,7 +4708,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-export"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "csv",
  "safeky-model",
@@ -4717,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-import"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "argon2",
@@ -4737,14 +4737,14 @@ dependencies = [
 
 [[package]]
 name = "safeky-model"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "safeky-otp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hmac 0.13.0",
  "safeky-model",
@@ -4754,7 +4754,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-p2p"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusqlite",
  "safeky-crypto",
@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-p2p-iroh"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iroh",
  "iroh-mdns-address-lookup",
@@ -4779,7 +4779,7 @@ dependencies = [
 
 [[package]]
 name = "safeky-passkey"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "p256",
  "safeky-crypto",
@@ -4791,14 +4791,14 @@ dependencies = [
 
 [[package]]
 name = "safeky-sync"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "safeky-vault"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "safeky-crypto",
  "safeky-model",
