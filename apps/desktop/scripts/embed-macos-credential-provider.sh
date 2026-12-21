@@ -26,7 +26,7 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUTPUT_DIR="${TMPDIR:-/tmp}/safeky-credential-provider-build"
-"$SCRIPT_DIR/build-macos-credential-provider.sh" "$OUTPUT_DIR"
+bash "$SCRIPT_DIR/build-macos-credential-provider.sh" "$OUTPUT_DIR"
 APPEX="$OUTPUT_DIR/DerivedData/Build/Products/Release/SafekyCredentialProvider.appex"
 
 PLUGINS="$APP/Contents/PlugIns"

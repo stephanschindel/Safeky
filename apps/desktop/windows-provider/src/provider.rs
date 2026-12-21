@@ -141,6 +141,24 @@ pub fn broker_call(method: &str, params: Value) -> Result<Value, String> {
     safeky_bridge::call_blocking(&default_data_dir(), method, params)
 }
 
+/// Append a secret-free diagnostic line to `passkey-provider.log` in the app
+/// data directory. Only action names, registration state and error messages
+/// are recorded; never passkey material, usernames or vault contents.
+pub fn log_provider(message: &str) {
+    use std::io::Write;
+    let dir = default_data_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("passkey-provider.log"))
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 pub fn map_broker_error(error: &str) -> HRESULT {
     if error == "vault_locked" {
         NTE_DEVICE_NOT_READY

@@ -249,22 +249,34 @@ jobs:
           $envData = Get-Content "$env:RUNNER_TEMP\safeky-dev-cert\env.txt"
           $pfx = (($envData | Where-Object { $_ -like 'Pfx=*' }) -replace '^Pfx=', '')
           $pwd = (($envData | Where-Object { $_ -like 'Password=*' }) -replace '^Password=', '')
-          ./scripts/build-windows-msix.ps1 -SkipDesktopBuild -CertPath $pfx -CertPassword $pwd
+          ./scripts/build-windows-msix.ps1 -SkipDesktopBuild -CertPath $pfx -CertPassword $pwd `
+            -OutputPath "$env:RUNNER_TEMP\safeky-msix-test\Safeky-test.msix"
       - name: Smoke-test packaged Windows passkey provider
         working-directory: apps/desktop
         shell: pwsh
         run: |
-          $msix = Get-ChildItem "dist\Safeky-*-x64.msix" | Select-Object -First 1
+          $log = "$env:RUNNER_TEMP\smoke-test.log"
           try {
-            ./scripts/test-windows-provider.ps1 `
-              -MsixPath $msix.FullName `
-              -CerPath "$env:RUNNER_TEMP\safeky-dev-cert\safeky-dev.cer"
+            & ./scripts/test-windows-provider.ps1 `
+              -MsixPath "$env:RUNNER_TEMP\safeky-msix-test\Safeky-test.msix" `
+              -CerPath "$env:RUNNER_TEMP\safeky-dev-cert\safeky-dev.cer" *>&1 |
+              Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) {
+              throw "test-windows-provider.ps1 exited with $LASTEXITCODE"
+            }
           } catch {
             $msg = (($_ | Out-String) -replace "`r?`n", " ")
-            $msg = $msg.Substring(0, [Math]::Min(2000, $msg.Length))
+            if (Test-Path $log) {
+              $msg = (((Get-Content $log -Tail 30) -join " ") -replace "`r?`n", " ") + " :: " + $msg
+            }
+            $msg = $msg.Substring(0, [Math]::Min(3500, $msg.Length))
             Write-Host "::error title=Windows MSIX smoke test failed::$msg"
             throw
           }
+      - name: Build unsigned Windows MSIX passkey provider package
+        working-directory: apps/desktop
+        shell: pwsh
+        run: ./scripts/build-windows-msix.ps1 -SkipDesktopBuild
       - name: Stage artifacts
         shell: pwsh
         run: |

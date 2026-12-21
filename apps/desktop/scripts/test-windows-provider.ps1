@@ -77,9 +77,19 @@ Write-Output "Installed: $($pkg.PackageFullName)"
 # Launch via shell activation so the process receives package identity.
 $family = $pkg.PackageFamilyName
 Start-Process "explorer.exe" "shell:AppsFolder\$family!Safeky"
-Start-Sleep -Seconds 8
+Start-Sleep -Seconds 5
+if (-not (Get-Process -Name "safeky-desktop" -ErrorAction SilentlyContinue)) {
+    $exe = Join-Path $pkg.InstallLocation "safeky-desktop.exe"
+    Write-Output "Explorer activation did not start the app; starting $exe directly."
+    Start-Process $exe
+}
 
-$status = Get-PluginState
+$status = @{ Registered = $false; HResult = "not queried"; State = $null }
+for ($attempt = 0; $attempt -lt 12; $attempt++) {
+    Start-Sleep -Seconds 5
+    $status = Get-PluginState
+    if ($status.Registered) { break }
+}
 Write-Output ("Plugin state: " + ($status | ConvertTo-Json -Compress))
 if (-not $status.Registered) {
     Write-Output "Hint: Start the packaged Safeky app once (or check the provider log) and verify package identity."

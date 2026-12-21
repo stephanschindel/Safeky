@@ -34,8 +34,12 @@ fn main() -> ExitCode {
         }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            provider::log_provider(&format!("{action}: ok"));
+            ExitCode::SUCCESS
+        }
         Err(err) => {
+            provider::log_provider(&format!("{action}: failed: {err}"));
             eprintln!("safeky-passkey-provider: {err}");
             ExitCode::from(1)
         }
