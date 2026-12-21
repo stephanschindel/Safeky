@@ -193,9 +193,9 @@ jobs:
           code=$?
           cat "$RUNNER_TEMP/provider-build.log"
           if [ $code -ne 0 ]; then
-            msg=$(grep -E "error:|fatal error:|BUILD FAILED|BUILD ERROR|SwiftCompile|SwiftDriver" "$RUNNER_TEMP/provider-build.log" | tail -n 40 | tr '\n' ' ' | cut -c1-8000)
+            msg=$(grep -E "error:|fatal error:|BUILD FAILED|warning:|note:" "$RUNNER_TEMP/provider-build.log" | tail -n 30 | cut -c1-1000 | tr '\n' ' ' | cut -c1-8000)
             if [ -z "$msg" ]; then
-              msg=$(tail -n 25 "$RUNNER_TEMP/provider-build.log" | tr '\n' ' ' | cut -c1-8000)
+              msg=$(tail -n 25 "$RUNNER_TEMP/provider-build.log" | cut -c1-1000 | tr '\n' ' ' | cut -c1-8000)
             fi
             echo "::error title=macOS credential provider build failed::$msg"
             exit $code
